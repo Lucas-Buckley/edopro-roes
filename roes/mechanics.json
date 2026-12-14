@@ -1,0 +1,103 @@
+{
+  "schema_version": 1,
+  "pack_id": "roes",
+  "creator_id": "lucas-buckley",
+  "set_title": "Rocks of the Eternal Shore",
+  "set_code": "ROES",
+  "custom_types": [
+    {
+      "name": "Undying",
+      "setcode": "0x0e02",
+      "setcode_int": 3586,
+      "category": "monster_subtype",
+      "label": "[Psychic / Undying / Effect]",
+      "helper_module": "roes_mantle.lua",
+      "register_call": "ROES.RegisterUndying(c,2,true)",
+      "summary": "When this face-up monster leaves the field for the GY or face-up banishment, schedule its non-Chain Special Summon during the Standby Phase of the turn after next (default 2 turns later); this effect and its activation cannot be negated."
+    },
+    {
+      "name": "Transcendent",
+      "setcode": "0x0e03",
+      "setcode_int": 3587,
+      "category": "monster_subtype",
+      "label": "[Celestial / Pendulum / Transcendent / Effect]",
+      "helper_module": "roes_lib.lua",
+      "register_call": "ROES.RegisterTranscendent(c)",
+      "summary": "Cannot be Normal/Special Summoned or Set. Locks itself in the face-up Extra Deck while face-up there, and at most 1 copy of the same Transcendent name can exist face-up across both Extra Decks."
+    },
+    {
+      "name": "Mantle",
+      "setcode": "0x0e01",
+      "setcode_int": 3585,
+      "category": "spell_sub_property",
+      "card_type": "Equip Spell",
+      "type_mask": 262146,
+      "label": "[Equip Spell (Mantle)]",
+      "helper_module": "roes_mantle.lua",
+      "register_call": "ROES.RegisterMantle(c)",
+      "summary": "Equip Spell sub-property: Activate and resolve only while you control \"Apocalypse\". Special Summon 1 non-\"Apocalypse\" monster from either GY in Attack Position and equip it; max 1 Mantle per monster, bearer cannot be Summon material, and bearer is destroyed if the Mantle leaves the field."
+    }
+  ],
+  "custom_races": [
+    {
+      "name": "Celestial",
+      "bit": 33,
+      "system_id": 2503,
+      "hex": "0x200000000",
+      "value": 8589934592,
+      "summary": "Custom monster race (bit 33, !system 2503 Celestial)."
+    }
+  ],
+  "custom_counters": [
+    {
+      "name": "Plague Counter",
+      "counter": "0x1e00",
+      "hex": "0x1e00",
+      "value": 7680,
+      "summary": "Global counter (0x1e00 / 7680) placed by Apocalyptic Mantle of Pestilence; spreads on effect activation, carries over on material use, and destroys monsters with 5+ Plague Counters during the End Phase."
+    }
+  ],
+  "custom_setcodes": [
+    {
+      "name": "Apocalyptic",
+      "setcode": "0x0e00",
+      "value": 3584,
+      "summary": "Core ROES archetype setcode (0x0e00)."
+    },
+    {
+      "name": "Mantle",
+      "setcode": "0x0e01",
+      "value": 3585,
+      "summary": "Equip Spell sub-property setcode for Apocalyptic Mantles (0x0e01)."
+    },
+    {
+      "name": "Undying",
+      "setcode": "0x0e02",
+      "value": 3586,
+      "summary": "Custom monster functional class setcode for Undying monsters (0x0e02)."
+    },
+    {
+      "name": "Transcendent",
+      "setcode": "0x0e03",
+      "value": 3587,
+      "summary": "Custom monster functional class setcode for Transcendent monsters (0x0e03)."
+    }
+  ],
+  "keywords": [
+    {
+      "name": "Seal",
+      "helper_module": "roes_lib.lua",
+      "helper_call": "ROES.Seal",
+      "summary": "Banish target card(s) face-down (POS_FACEDOWN), bypassing destruction protection unless otherwise bypassed/redirected, and lock them in banishment (cannot return to hand, Deck, GY, be removed, or Special Summoned) without leaking identity via public hints."
+    },
+    {
+      "name": "Ascension",
+      "helper_module": "roes_lib.lua",
+      "helper_calls": [
+        "ROES.PrepareNur",
+        "ROES.ResolveAscensions"
+      ],
+      "summary": "Quick Effect preparation of \"En Sabah Nur\" while controlling \"SHIP\", redirecting \"SHIP\" or \"Eson the Searcher\" Seal costs/requirements to \"En Sabah Nur\" even without \"Apocalypse\", and chaining an optional Special Summon of \"Apocalypse\" from the hand at resolution."
+    }
+  ]
+}

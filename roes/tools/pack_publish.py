@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Deterministic EDOPro-native ROES pack publisher (Pack Schema v1)."""
+"""Deterministic EDOPro-native ROES pack publisher (Pack Schema v2)."""
 
 from __future__ import annotations
 
@@ -15,9 +15,21 @@ from pathlib import Path
 from typing import Any
 
 ROOT = Path(__file__).resolve().parent.parent
+REPO_ROOT = ROOT.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+if str(REPO_ROOT) not in sys.path:
+    sys.path.append(str(REPO_ROOT))
 
+from studio.core.crypto_tofu import ed25519_keygen, hex_to_bytes, sign_pack_descriptor
+from studio.core.schemas import (
+    ART_FALLBACK_MODES,
+    ART_PRIVACY_MODES,
+    PACK_SCHEMA_VERSION,
+    validate_block_descriptor,
+    validate_mechanics_descriptor,
+    validate_pack_descriptor,
+)
 from tools import build_cdb
 
 
@@ -78,12 +90,51 @@ def _extract_counters(manifest: dict[str, Any]) -> list[int]:
     return sorted(counters)
 
 
+def _resolve_creator_keypair(
+    creator_keypair: dict[str, Any] | Path | str,
+) -> tuple[str, str]:
+    """Extract (private_key_hex, public_key_hex) from a dict or JSON file path."""
+    if isinstance(creator_keypair, (str, Path)):
+        kp_path = Path(creator_keypair)
+        loaded = json.loads(kp_path.read_text(encoding="utf-8"))
+        if not isinstance(loaded, dict):
+            raise ValueError(f"creator_keypair file must contain a JSON object: {kp_path}")
+        kp = loaded
+    elif isinstance(creator_keypair, dict):
+        kp = creator_keypair
+    else:
+        raise TypeError("creator_keypair must be a dict or path to a keypair JSON file")
+
+    priv_hex = str(kp.get("private_key", "")).strip().lower()
+    if not priv_hex:
+        raise ValueError("creator_keypair must include 'private_key'")
+    pub_hex = str(kp.get("public_key", "")).strip().lower()
+    if not pub_hex:
+        _, pub_bytes = ed25519_keygen(hex_to_bytes(priv_hex, expected_len=32))
+        pub_hex = pub_bytes.hex()
+    return priv_hex, pub_hex
+
+
 def build_pack_entries(
     root: Path = ROOT,
     include_pics_dir: Path | None = None,
     pic_url_template: str | None = None,
+    art_revision: int = 1,
+    art_substantive: bool | None = None,
+    art_privacy: str = "public",
+    art_fallback_mode: str = "procedural",
+    creator_keypair: dict[str, Any] | Path | str | None = None,
 ) -> tuple[dict[str, Any], list[tuple[str, bytes]]]:
-    """Collect EDOPro-native GitRepo layout entries and Pack Schema v1 metadata."""
+    """Collect EDOPro-native GitRepo layout entries and Pack Schema v2 metadata."""
+    if isinstance(art_revision, bool) or not isinstance(art_revision, int) or art_revision < 0:
+        raise ValueError(f"art_revision must be a non-negative integer, got {art_revision!r}")
+    if art_privacy not in ART_PRIVACY_MODES:
+        raise ValueError(f"art_privacy must be one of {ART_PRIVACY_MODES}, got {art_privacy!r}")
+    if art_fallback_mode not in ART_FALLBACK_MODES:
+        raise ValueError(
+            f"art_fallback_mode must be one of {ART_FALLBACK_MODES}, got {art_fallback_mode!r}"
+        )
+
     build_dir = root / "build"
     if (
         not (build_dir / "roes.cdb").is_file()
@@ -112,6 +163,29 @@ def build_pack_entries(
         for ydk_path in sorted(decks_dir.glob("*.ydk")):
             gameplay_entries[f"decks/{ydk_path.name}"] = ydk_path.read_bytes()
 
+    blocks_meta: list[dict[str, Any]] = []
+    blocks_dir = root / "blocks"
+    if blocks_dir.is_dir():
+        for blk_path in sorted(blocks_dir.glob("*.block.json")):
+            raw_blk = blk_path.read_bytes()
+            parsed_blk = json.loads(raw_blk.decode("utf-8"))
+            blk_errs = validate_block_descriptor(parsed_blk)
+            if blk_errs:
+                raise ValueError(f"Invalid block descriptor {blk_path.name}: {'; '.join(blk_errs)}")
+            gameplay_entries[f"blocks/{blk_path.name}"] = raw_blk
+            blocks_meta.append(parsed_blk)
+
+    mechanics_meta: dict[str, Any] | None = None
+    mechanics_path = root / "mechanics.json"
+    if mechanics_path.is_file():
+        raw_mech = mechanics_path.read_bytes()
+        parsed_mech = json.loads(raw_mech.decode("utf-8"))
+        mech_errs = validate_mechanics_descriptor(parsed_mech)
+        if mech_errs:
+            raise ValueError(f"Invalid mechanics.json: {'; '.join(mech_errs)}")
+        gameplay_entries["mechanics.json"] = raw_mech
+        mechanics_meta = parsed_mech
+
     passcodes = sorted(int(c["passcode"]) for c in cards)
     setcodes = _extract_setcodes(manifest)
     race_bits = _extract_race_bits(manifest)
@@ -125,7 +199,7 @@ def build_pack_entries(
     art_hashes: dict[str, str] = {}
     if include_pics_dir is not None and include_pics_dir.is_dir():
         for passcode in passcodes:
-            for ext in (".png", ".jpg"):
+            for ext in (".png", ".jpg", ".jpeg"):
                 pic_path = include_pics_dir / f"{passcode}{ext}"
                 if pic_path.is_file():
                     rel_pic = f"pics/{pic_path.name}"
@@ -133,8 +207,14 @@ def build_pack_entries(
                     art_entries[rel_pic] = pic_bytes
                     art_hashes[rel_pic] = _sha256_bytes(pic_bytes)
 
+    sorted_art_hashes = dict(sorted(art_hashes.items()))
+    art_sha256 = _sha256_bytes(json.dumps(sorted_art_hashes, sort_keys=True).encode("utf-8"))
+    resolved_art_substantive = (
+        bool(art_substantive) if art_substantive is not None else bool(sorted_art_hashes)
+    )
+
     pack_desc: dict[str, Any] = {
-        "schema_version": 1,
+        "schema_version": PACK_SCHEMA_VERSION,
         "creator_id": creator["creator_id"],
         "display_name": creator.get("display_name", creator["creator_id"]),
         "pack_id": creator["pack_id"],
@@ -149,16 +229,34 @@ def build_pack_entries(
         "system_ids": system_ids,
         "counters": counters,
         "files": file_hashes,
+        "art_files": sorted_art_hashes,
+        "art_sha256": art_sha256,
+        "art_revision": int(art_revision),
+        "art_substantive": resolved_art_substantive,
+        "art_privacy": art_privacy,
+        "art_fallback_mode": art_fallback_mode,
     }
     if pic_url_template:
         pack_desc["pic_url_template"] = pic_url_template
-    if art_hashes:
-        pack_desc["art_files"] = dict(sorted(art_hashes.items()))
+    if blocks_meta:
+        pack_desc["blocks"] = blocks_meta
+    if mechanics_meta is not None:
+        pack_desc["mechanics"] = mechanics_meta
+
+    if creator_keypair is not None:
+        priv_hex, pub_hex = _resolve_creator_keypair(creator_keypair)
+        pack_desc = sign_pack_descriptor(pack_desc, priv_hex, pub_hex)
+
+    desc_errs = validate_pack_descriptor(pack_desc)
+    if desc_errs:
+        raise ValueError(f"Generated pack.json failed schema validation: {'; '.join(desc_errs)}")
 
     all_entries: dict[str, bytes] = {}
     all_entries.update(gameplay_entries)
     all_entries.update(art_entries)
-    all_entries["pack.json"] = (json.dumps(pack_desc, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    all_entries["pack.json"] = (
+        json.dumps(pack_desc, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
+    ).encode("utf-8")
 
     sorted_entries = sorted(all_entries.items(), key=lambda kv: kv[0])
     return pack_desc, sorted_entries
@@ -169,6 +267,11 @@ def publish_pack(
     out_dir: Path | None = None,
     include_pics_dir: Path | None = None,
     pic_url_template: str | None = None,
+    art_revision: int = 1,
+    art_substantive: bool | None = None,
+    art_privacy: str = "public",
+    art_fallback_mode: str = "procedural",
+    creator_keypair: dict[str, Any] | Path | str | None = None,
 ) -> dict[str, Any]:
     """Stage an EDOPro-native pack directory, pack.json, and deterministic tarball."""
     target_dir = out_dir or (root / "build" / "pack")
@@ -178,6 +281,11 @@ def publish_pack(
         root,
         include_pics_dir=include_pics_dir,
         pic_url_template=pic_url_template,
+        art_revision=art_revision,
+        art_substantive=art_substantive,
+        art_privacy=art_privacy,
+        art_fallback_mode=art_fallback_mode,
+        creator_keypair=creator_keypair,
     )
     creator_id = pack_desc["creator_id"]
     pack_id = pack_desc["pack_id"]
@@ -221,6 +329,7 @@ def publish_pack(
     pack_json_path.write_bytes(dict(entries)["pack.json"])
 
     return {
+        "schema_version": pack_desc["schema_version"],
         "creator_id": creator_id,
         "pack_id": pack_id,
         "pack_dir": stage_dir.as_posix(),
@@ -229,6 +338,8 @@ def publish_pack(
         "sha256_path": sha_path.as_posix(),
         "archive_sha256": archive_sha,
         "compat_sha256": pack_desc["compat_sha256"],
+        "art_sha256": pack_desc["art_sha256"],
+        "signed": "signature" in pack_desc,
         "file_count": len(entries),
     }
 
@@ -239,6 +350,31 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--out-dir", type=Path, default=None, help="Output directory (defaults to <root>/build/pack)")
     parser.add_argument("--include-pics", type=Path, default=None, help="Optional directory of {passcode}.{png,jpg} art")
     parser.add_argument("--pic-url", type=str, default=None, help="Optional pic_url_template metadata string")
+    parser.add_argument("--art-revision", type=int, default=1, help="Monotonic art revision counter (default: 1)")
+    parser.add_argument(
+        "--art-substantive",
+        action="store_true",
+        default=None,
+        help="Mark art update as substantive (defaults to true when pics are included)",
+    )
+    parser.add_argument(
+        "--art-privacy",
+        choices=ART_PRIVACY_MODES,
+        default="public",
+        help="Artwork privacy mode (default: public)",
+    )
+    parser.add_argument(
+        "--art-fallback-mode",
+        choices=ART_FALLBACK_MODES,
+        default="procedural",
+        help="Artwork fallback mode (default: procedural)",
+    )
+    parser.add_argument(
+        "--keypair",
+        type=Path,
+        default=None,
+        help="Optional creator Ed25519 keypair JSON file for signing pack.json",
+    )
     args = parser.parse_args(argv)
 
     info = publish_pack(
@@ -246,6 +382,11 @@ def main(argv: list[str] | None = None) -> int:
         out_dir=args.out_dir,
         include_pics_dir=args.include_pics,
         pic_url_template=args.pic_url,
+        art_revision=args.art_revision,
+        art_substantive=args.art_substantive,
+        art_privacy=args.art_privacy,
+        art_fallback_mode=args.art_fallback_mode,
+        creator_keypair=args.keypair,
     )
     print(json.dumps(info, indent=2))
     return 0
