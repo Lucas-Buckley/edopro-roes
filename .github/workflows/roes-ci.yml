@@ -1,0 +1,61 @@
+name: ROES CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+    branches: [master]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: roes-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify-linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: roes
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: "3.12"
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake ninja-build libsqlite3-dev
+
+      - name: Cache pinned upstream dependencies
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: roes/vendor
+          key: roes-vendor-${{ hashFiles('roes/deps/pins.json') }}
+
+      - name: Fetch pinned upstream dependencies (headless)
+        run: python3.12 tools/setup_deps.py setup --skip-client
+
+      - name: Build ocgcore, bridge, CDB, and expansion bundle
+        run: |
+          python3.12 tools/setup_deps.py build
+          python3.12 tools/build_cdb.py
+          python3.12 tools/package_expansion.py
+
+      - name: Run ROES unit and duel tests
+        run: python3.12 -m unittest discover -s tests -p "test_*.py" -v
+
+      - name: Upload packaged expansion bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: roes-expansion
+          path: |
+            roes/build/dist/roes-expansion.tar.gz
+            roes/build/dist/roes-expansion.sha256
