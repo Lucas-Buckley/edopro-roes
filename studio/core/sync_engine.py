@@ -1,0 +1,2191 @@
+"""Unified pack sync engine, source resolution, TOFU verification, and incremental artwork sync."""
+
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+import os
+import re
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tarfile
+import tempfile
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Callable
+
+from studio.core.crypto_tofu import verify_pack_tofu
+from studio.core.paths import (
+    DEFAULT_PROFILE,
+    LEGACY_ROES_STATE_REL,
+    PACKS_DIR_REL,
+    REPO_ROOT,
+    ROES_ROOT,
+    STUDIO_STATE_REL,
+    USER_CONFIGS_BACKUP_REL,
+    USER_CONFIGS_REL,
+    ensure_safe_profile,
+)
+from studio.core.registry import (
+    compute_profile_compat_sha256,
+    inspect_pack_dir,
+    pack_dir_name,
+    pack_key,
+)
+from studio.core.remapper import apply_conflict_policy
+from studio.core.schemas import (
+    CONFLICT_POLICIES,
+    STUDIO_STATE_SCHEMA_VERSION,
+    normalize_id,
+    validate_id,
+)
+from studio.publish.art_vault import ArtVaultError, decode_vault_invite, fetch_vault_art_file
+from studio.publish.card_renderer import render_procedural_card_png
+from studio.publish.github_auth import GitHubAuthError, HttpFn, github_http_request
+
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from roes.tools import build_cdb
+
+DEFAULT_VENDOR = ROES_ROOT / "vendor"
+DEFAULT_GITHUB_PACK_REPO = "edopro-custom-packs"
+
+_GITHUB_HANDLE_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$")
+_GITHUB_SHORTHAND_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+_SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+_ART_SUFFIXES = (".png", ".jpg", ".jpeg")
+_IGNORED_COPY_NAMES = {".git", "__pycache__"}
+_MAX_HTTP_BYTES = 256 * 1024 * 1024
+_GIT_TIMEOUT_SECONDS = 120
+
+
+class SecurityError(PermissionError):
+    """Raised when Ed25519 signature verification or TOFU key pinning fails."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        reason: str = "security_error",
+        pack_key_str: str = "",
+    ) -> None:
+        super().__init__(message)
+        self.reason = reason
+        self.pack_key = pack_key_str
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def _atomic_write_text(path: Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent)
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(content)
+        os.replace(tmp_path, path)
+    except Exception:
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _atomic_write_json(path: Path, data: Any) -> None:
+    _atomic_write_text(path, json.dumps(data, indent=2, sort_keys=False) + "\n")
+
+
+def _atomic_write_bytes(path: Path, payload: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent)
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(payload)
+        os.replace(tmp_path, path)
+    except Exception:
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _default_state() -> dict[str, Any]:
+    return {
+        "schema_version": STUDIO_STATE_SCHEMA_VERSION,
+        "friends": {},
+        "subscriptions": {},
+        "tofu_pins": {},
+        "trusted_creators": {},
+        "vault_credentials": {},
+        "conflict_policy": "auto_remap",
+        "manual_conflict_overrides": {},
+        "github_auth": {},
+        "managed_repo_paths": [],
+        "managed_pic_urls": [],
+        "user_configs_backup": None,
+        "last_sync_summary": None,
+    }
+
+
+def _normalize_loaded_state(raw: dict[str, Any]) -> dict[str, Any]:
+    state = _default_state()
+    if isinstance(raw.get("friends"), dict):
+        state["friends"] = dict(raw["friends"])
+    if isinstance(raw.get("subscriptions"), dict):
+        state["subscriptions"] = dict(raw["subscriptions"])
+    if isinstance(raw.get("tofu_pins"), dict):
+        state["tofu_pins"] = {
+            str(k): str(v).strip().lower()
+            for k, v in raw["tofu_pins"].items()
+            if isinstance(k, str) and isinstance(v, str) and v.strip()
+        }
+    if isinstance(raw.get("trusted_creators"), dict):
+        state["trusted_creators"] = dict(raw["trusted_creators"])
+    if isinstance(raw.get("vault_credentials"), dict):
+        state["vault_credentials"] = dict(raw["vault_credentials"])
+
+    policy = raw.get("conflict_policy", "auto_remap")
+    if policy in CONFLICT_POLICIES:
+        state["conflict_policy"] = policy
+
+    if isinstance(raw.get("manual_conflict_overrides"), dict):
+        state["manual_conflict_overrides"] = dict(raw["manual_conflict_overrides"])
+    if isinstance(raw.get("github_auth"), dict):
+        state["github_auth"] = dict(raw["github_auth"])
+    if isinstance(raw.get("managed_repo_paths"), list):
+        state["managed_repo_paths"] = [str(p) for p in raw["managed_repo_paths"] if p]
+    if isinstance(raw.get("managed_pic_urls"), list):
+        state["managed_pic_urls"] = [str(u) for u in raw["managed_pic_urls"] if u]
+    if "user_configs_backup" in raw:
+        val = raw["user_configs_backup"]
+        state["user_configs_backup"] = str(val) if val is not None else None
+    if isinstance(raw.get("last_sync_summary"), dict):
+        state["last_sync_summary"] = dict(raw["last_sync_summary"])
+    return state
+
+
+def load_state(profile: Path | str) -> dict[str, Any]:
+    """Load config/edopro_studio.json, auto-migrating legacy config/roes_packs.json if present."""
+    safe_profile = ensure_safe_profile(profile)
+    state_path = safe_profile / STUDIO_STATE_REL
+    if state_path.is_file():
+        raw = json.loads(state_path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            raise ValueError(f"Invalid state file (expected JSON object): {state_path}")
+        sv = raw.get("schema_version")
+        if sv not in (None, STUDIO_STATE_SCHEMA_VERSION):
+            raise ValueError(f"Unsupported edopro_studio.json schema_version: {sv!r}")
+        return _normalize_loaded_state(raw)
+
+    legacy_path = safe_profile / LEGACY_ROES_STATE_REL
+    if legacy_path.is_file():
+        raw_legacy = json.loads(legacy_path.read_text(encoding="utf-8"))
+        if not isinstance(raw_legacy, dict):
+            raise ValueError(f"Invalid legacy state file (expected JSON object): {legacy_path}")
+        migrated = _normalize_loaded_state(raw_legacy)
+        save_state(safe_profile, migrated)
+        return migrated
+
+    return _default_state()
+
+
+def save_state(profile: Path | str, state: dict[str, Any]) -> Path:
+    """Atomically write config/edopro_studio.json inside profile."""
+    safe_profile = ensure_safe_profile(profile)
+    state_path = safe_profile / STUDIO_STATE_REL
+    policy = state.get("conflict_policy", "auto_remap")
+    if policy not in CONFLICT_POLICIES:
+        policy = "auto_remap"
+    payload = {
+        "schema_version": STUDIO_STATE_SCHEMA_VERSION,
+        "friends": dict(sorted((state.get("friends") or {}).items())),
+        "subscriptions": dict(sorted((state.get("subscriptions") or {}).items())),
+        "tofu_pins": dict(sorted((state.get("tofu_pins") or {}).items())),
+        "trusted_creators": dict(sorted((state.get("trusted_creators") or {}).items())),
+        "vault_credentials": dict(sorted((state.get("vault_credentials") or {}).items())),
+        "conflict_policy": policy,
+        "manual_conflict_overrides": dict(state.get("manual_conflict_overrides") or {}),
+        "github_auth": dict(state.get("github_auth") or {}),
+        "managed_repo_paths": list(state.get("managed_repo_paths") or []),
+        "managed_pic_urls": list(state.get("managed_pic_urls") or []),
+        "user_configs_backup": state.get("user_configs_backup"),
+        "last_sync_summary": state.get("last_sync_summary"),
+    }
+    _atomic_write_json(state_path, payload)
+    return state_path
+
+
+def normalize_pic_url(pic_url: str | None) -> str:
+    """Normalize a card picture URL template so it contains '{}'."""
+    if pic_url is None:
+        return ""
+    cleaned = pic_url.strip()
+    if not cleaned:
+        return ""
+    if "{}" in cleaned:
+        return cleaned
+    if cleaned.endswith("/"):
+        return f"{cleaned}{{}}.png"
+    if cleaned.endswith("/pics"):
+        return f"{cleaned}/{{}}.png"
+    raise ValueError(
+        f"pic_url must contain '{{}}' placeholder or end with '/' or '/pics': {pic_url!r}"
+    )
+
+
+def _is_http_url(value: str) -> bool:
+    parsed = urllib.parse.urlsplit(value)
+    return parsed.scheme.lower() in ("http", "https") and bool(parsed.netloc)
+
+
+def _http_get(
+    url: str,
+    *,
+    headers: dict[str, str] | None = None,
+    http_fn: HttpFn | None = None,
+) -> tuple[int, dict[str, str], bytes]:
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+        raise ValueError(f"Unsupported HTTP URL: {url!r}")
+
+    if http_fn is not None:
+        req = urllib.request.Request(
+            url,
+            headers={"User-Agent": "EDOPro-Custom-Studio/1.0", **(headers or {})},
+            method="GET",
+        )
+        # Support both urllib-style http_fn(req) -> response and tuple-returning mocks.
+        try:
+            probe = http_fn(req)
+        except urllib.error.HTTPError as exc:
+            raw_err = exc.read() if hasattr(exc, "read") else b""
+            err_headers = dict(getattr(exc, "headers", {}) or {})
+            return int(getattr(exc, "code", 500)), err_headers, raw_err
+        except urllib.error.URLError as exc:
+            raise GitHubAuthError(f"Network error contacting {url}: {exc.reason}") from exc
+
+        if isinstance(probe, tuple):
+            if len(probe) == 3:
+                st, hdrs, body = probe
+                raw_body = body.encode("utf-8") if isinstance(body, str) else bytes(body)
+                return int(st), dict(hdrs or {}), raw_body
+            if len(probe) == 2:
+                st, body = probe
+                raw_body = body.encode("utf-8") if isinstance(body, str) else bytes(body)
+                return int(st), {}, raw_body
+        if isinstance(probe, (bytes, bytearray)):
+            return 200, {}, bytes(probe)
+        if hasattr(probe, "read"):
+            if hasattr(probe, "__enter__"):
+                with probe as handle:
+                    st = getattr(handle, "status", None)
+                    if st is None and callable(getattr(handle, "getcode", None)):
+                        st = handle.getcode()
+                    hdrs = dict(getattr(handle, "headers", {}) or {})
+                    raw = handle.read()
+            else:
+                st = getattr(probe, "status", None)
+                if st is None and callable(getattr(probe, "getcode", None)):
+                    st = probe.getcode()
+                hdrs = dict(getattr(probe, "headers", {}) or {})
+                raw = probe.read()
+            if isinstance(raw, str):
+                raw = raw.encode("utf-8")
+            if len(raw) > _MAX_HTTP_BYTES:
+                raise ValueError(f"HTTP response exceeds {_MAX_HTTP_BYTES} byte limit: {url}")
+            return int(st or 200), hdrs, raw
+
+    status, resp_headers, raw = github_http_request(
+        url, method="GET", headers=headers, http_fn=http_fn
+    )
+    if len(raw) > _MAX_HTTP_BYTES:
+        raise ValueError(f"HTTP response exceeds {_MAX_HTTP_BYTES} byte limit: {url}")
+    return status, resp_headers, raw
+
+
+def _http_get_bytes(url: str, *, http_fn: HttpFn | None = None) -> bytes:
+    status, _, raw = _http_get(url, http_fn=http_fn)
+    if status >= 400:
+        raise urllib.error.HTTPError(url, status, f"HTTP {status}", {}, None)  # type: ignore[arg-type]
+    return raw
+
+
+def _http_get_json(url: str, *, http_fn: HttpFn | None = None) -> dict[str, Any]:
+    raw = _http_get_bytes(url, http_fn=http_fn)
+    loaded = json.loads(raw.decode("utf-8"))
+    if not isinstance(loaded, dict):
+        raise ValueError(f"Expected JSON object from {url}")
+    return loaded
+
+
+def _try_fetch_pack_json(
+    url: str, *, http_fn: HttpFn | None = None
+) -> dict[str, Any] | None:
+    try:
+        status, _, raw = _http_get(
+            url, headers={"Accept": "application/json"}, http_fn=http_fn
+        )
+    except (GitHubAuthError, urllib.error.URLError, OSError, ValueError):
+        return None
+    if status >= 400 or not raw:
+        return None
+    try:
+        loaded = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    return loaded if isinstance(loaded, dict) else None
+
+
+def _looks_like_hosted_git_repo_url(url: str) -> bool:
+    parsed = urllib.parse.urlsplit(url.rstrip("/"))
+    if parsed.scheme.lower() not in ("http", "https"):
+        return False
+    if parsed.netloc.lower() not in ("github.com", "gitlab.com", "codeberg.org", "bitbucket.org"):
+        return False
+    parts = [p for p in parsed.path.split("/") if p]
+    return len(parts) == 2
+
+
+def resolve_source(
+    source: str,
+    state: dict[str, Any] | None = None,
+    *,
+    http_fn: HttpFn | None = None,
+    default_repo: str = DEFAULT_GITHUB_PACK_REPO,
+    _visited_friends: set[str] | None = None,
+) -> dict[str, Any]:
+    """Resolve a friend alias, local dir/tarball, URL, GitHub handle, or owner/repo shorthand."""
+    raw = str(source or "").strip()
+    if not raw:
+        raise ValueError("Pack source cannot be empty")
+
+    friends = (state or {}).get("friends", {}) if isinstance(state, dict) else {}
+    visited = set(_visited_friends or ())
+
+    # 1. Friend alias lookup
+    friend_key: str | None = None
+    if raw in friends:
+        friend_key = raw
+    else:
+        norm = normalize_id(raw)
+        if norm and norm in friends:
+            friend_key = norm
+
+    if friend_key is not None and friend_key not in visited:
+        visited.add(friend_key)
+        entry = friends[friend_key]
+        if not isinstance(entry, dict) or not str(entry.get("source") or "").strip():
+            raise ValueError(f"Friend entry for {friend_key!r} has an empty source")
+        inner = resolve_source(
+            str(entry["source"]).strip(),
+            state,
+            http_fn=http_fn,
+            default_repo=default_repo,
+            _visited_friends=visited,
+        )
+        inner["friend_id"] = friend_key
+        if entry.get("pic_url") and not inner.get("pic_url"):
+            inner["pic_url"] = str(entry["pic_url"])
+        return inner
+
+    # 2. Local directory or .tar.gz / .tgz archive
+    local_candidate = Path(raw).expanduser()
+    if local_candidate.is_dir():
+        resolved_dir = str(local_candidate.resolve())
+        return {
+            "input": raw,
+            "kind": "local_dir",
+            "resolved_source": resolved_dir,
+            "pack_meta": None,
+        }
+    if local_candidate.is_file() and local_candidate.name.endswith((".tar.gz", ".tgz")):
+        resolved_file = str(local_candidate.resolve())
+        return {
+            "input": raw,
+            "kind": "local_archive",
+            "resolved_source": resolved_file,
+            "pack_meta": None,
+        }
+
+    # 3. http:// / https:// URLs
+    if _is_http_url(raw):
+        base = raw.rstrip("/")
+        if base.endswith(".git"):
+            return {
+                "input": raw,
+                "kind": "git",
+                "resolved_source": raw,
+                "repo_url": raw,
+                "pack_meta": None,
+            }
+        if base.endswith((".tar.gz", ".tgz")):
+            return {
+                "input": raw,
+                "kind": "http_archive",
+                "resolved_source": base,
+                "pack_meta": None,
+            }
+        if base.endswith("/pack.json"):
+            meta = _try_fetch_pack_json(base, http_fn=http_fn)
+            return {
+                "input": raw,
+                "kind": "http_pack_json",
+                "resolved_source": base,
+                "pack_json_url": base,
+                "pack_base_url": base[: -len("/pack.json")],
+                "pack_meta": meta,
+            }
+        if _looks_like_hosted_git_repo_url(base):
+            parsed = urllib.parse.urlsplit(base)
+            parts = [p for p in parsed.path.split("/") if p]
+            if parsed.netloc.lower() == "github.com" and len(parts) == 2:
+                owner, repo = parts
+                rel_url = f"https://github.com/{owner}/{repo}/releases/latest/download/pack.json"
+                meta = _try_fetch_pack_json(rel_url, http_fn=http_fn)
+                if meta is not None:
+                    return {
+                        "input": raw,
+                        "kind": "github_release",
+                        "resolved_source": rel_url,
+                        "pack_json_url": rel_url,
+                        "pack_base_url": rel_url[: -len("/pack.json")],
+                        "github_repo": f"{owner}/{repo}",
+                        "pack_meta": meta,
+                    }
+            return {
+                "input": raw,
+                "kind": "git",
+                "resolved_source": f"{base}.git",
+                "repo_url": f"{base}.git",
+                "pack_meta": None,
+            }
+        return {
+            "input": raw,
+            "kind": "http_base",
+            "resolved_source": base,
+            "pack_base_url": base,
+            "pack_meta": None,
+        }
+
+    # 4. Explicit git / ssh / file URLs
+    if raw.startswith(("git@", "ssh://", "file://")):
+        return {
+            "input": raw,
+            "kind": "git",
+            "resolved_source": raw,
+            "repo_url": raw,
+            "pack_meta": None,
+        }
+
+    # 5. GitHub owner/repo shorthand
+    if _GITHUB_SHORTHAND_RE.fullmatch(raw):
+        owner, repo = raw.split("/", 1)
+        repo_clean = repo[:-4] if repo.endswith(".git") else repo
+        rel_url = (
+            f"https://github.com/{owner}/{repo_clean}/releases/latest/download/pack.json"
+        )
+        meta = _try_fetch_pack_json(rel_url, http_fn=http_fn)
+        if meta is not None:
+            return {
+                "input": raw,
+                "kind": "github_release",
+                "resolved_source": rel_url,
+                "pack_json_url": rel_url,
+                "pack_base_url": rel_url[: -len("/pack.json")],
+                "github_repo": f"{owner}/{repo_clean}",
+                "pack_meta": meta,
+            }
+        git_url = f"https://github.com/{owner}/{repo_clean}.git"
+        return {
+            "input": raw,
+            "kind": "github_repo",
+            "resolved_source": f"{owner}/{repo_clean}",
+            "repo_url": git_url,
+            "github_repo": f"{owner}/{repo_clean}",
+            "pack_meta": None,
+        }
+
+    # 6. Plain GitHub handle (e.g. "alice" -> tries alice/edopro-custom-packs release pack.json, falls back to repo)
+    if _GITHUB_HANDLE_RE.fullmatch(raw):
+        owner = raw
+        rel_url = (
+            f"https://github.com/{owner}/{default_repo}/releases/latest/download/pack.json"
+        )
+        meta = _try_fetch_pack_json(rel_url, http_fn=http_fn)
+        if meta is not None:
+            return {
+                "input": raw,
+                "kind": "github_release",
+                "resolved_source": rel_url,
+                "pack_json_url": rel_url,
+                "pack_base_url": rel_url[: -len("/pack.json")],
+                "github_handle": owner,
+                "github_repo": f"{owner}/{default_repo}",
+                "pack_meta": meta,
+            }
+        return {
+            "input": raw,
+            "kind": "github_repo",
+            "resolved_source": f"{owner}/{default_repo}",
+            "repo_url": f"https://github.com/{owner}/{default_repo}.git",
+            "github_handle": owner,
+            "github_repo": f"{owner}/{default_repo}",
+            "pack_meta": None,
+        }
+
+    raise ValueError(f"Unsupported or missing pack source: {source!r}")
+
+
+def _copy_regular_tree(src_dir: Path, dst_dir: Path) -> None:
+    src_resolved = src_dir.resolve()
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    for current_root, dirnames, filenames in os.walk(src_resolved, followlinks=False):
+        dirnames[:] = sorted(
+            d
+            for d in dirnames
+            if d not in _IGNORED_COPY_NAMES and not (Path(current_root) / d).is_symlink()
+        )
+        rel_parent = Path(current_root).relative_to(src_resolved)
+        for filename in sorted(filenames):
+            src_file = Path(current_root) / filename
+            if src_file.is_symlink() or not src_file.is_file():
+                continue
+            target_file = dst_dir / rel_parent / filename
+            target_file.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src_file, target_file)
+
+
+def _flatten_single_wrapper_dir(stage_dir: Path) -> None:
+    if list(stage_dir.glob("*.cdb")):
+        return
+
+    inner_pack = stage_dir / "pack"
+    if (
+        (stage_dir / "pack.json").is_file()
+        and inner_pack.is_dir()
+        and (list(inner_pack.glob("*.cdb")) or (inner_pack / "pack.json").is_file())
+    ):
+        for item in list(inner_pack.iterdir()):
+            dest = stage_dir / item.name
+            if dest.exists():
+                if dest.is_dir() and not dest.is_symlink():
+                    shutil.rmtree(dest)
+                else:
+                    dest.unlink()
+            shutil.move(str(item), str(dest))
+        inner_pack.rmdir()
+        return
+
+    if (stage_dir / "pack.json").is_file():
+        return
+    children = [p for p in stage_dir.iterdir()]
+    if len(children) != 1 or not children[0].is_dir():
+        return
+    wrapper = children[0]
+    if not ((wrapper / "pack.json").is_file() or list(wrapper.glob("*.cdb"))):
+        return
+    for item in list(wrapper.iterdir()):
+        shutil.move(str(item), str(stage_dir / item.name))
+    wrapper.rmdir()
+
+
+def _safe_extract_tar_bytes(archive_bytes: bytes, dest_dir: Path) -> None:
+    dest_resolved = dest_dir.resolve()
+    dest_resolved.mkdir(parents=True, exist_ok=True)
+
+    with tarfile.open(fileobj=io.BytesIO(archive_bytes), mode="r:gz") as tf:
+        for member in tf.getmembers():
+            raw_name = member.name
+            if not raw_name or raw_name == ".":
+                continue
+            if raw_name.startswith(("/", "\\")) or "\\" in raw_name or "\x00" in raw_name:
+                raise ValueError(f"Unsafe archive member path: {raw_name!r}")
+
+            rel = Path(raw_name)
+            if rel.is_absolute() or ".." in rel.parts:
+                raise ValueError(f"Unsafe archive member path: {raw_name!r}")
+
+            if member.issym() or member.islnk():
+                raise ValueError(f"Unsafe link in archive: {raw_name!r}")
+
+            if not member.isfile():
+                continue
+
+            out_path = (dest_resolved / rel).resolve()
+            if not out_path.is_relative_to(dest_resolved):
+                raise ValueError(f"Archive path escapes staging directory: {raw_name!r}")
+
+            extracted = tf.extractfile(member)
+            if extracted is None:
+                continue
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_bytes(extracted.read())
+
+    _flatten_single_wrapper_dir(dest_resolved)
+
+
+def _verify_pack_json_files(stage_dir: Path, pack_meta: dict[str, Any]) -> None:
+    files_map = pack_meta.get("files")
+    if not isinstance(files_map, dict):
+        return
+    stage_resolved = stage_dir.resolve()
+    for rel_str, expected_sha in files_map.items():
+        if not isinstance(rel_str, str) or not isinstance(expected_sha, str):
+            raise ValueError("Invalid files entry in pack.json")
+        if rel_str.startswith(("/", "\\")) or "\\" in rel_str or "\x00" in rel_str:
+            raise ValueError(f"Unsafe file path in pack.json: {rel_str!r}")
+        rel = Path(rel_str)
+        if rel.is_absolute() or ".." in rel.parts:
+            raise ValueError(f"Unsafe file path in pack.json: {rel_str!r}")
+        target = (stage_resolved / rel).resolve()
+        if not target.is_relative_to(stage_resolved) or not target.is_file():
+            raise ValueError(f"Missing pack file declared in pack.json: {rel_str}")
+        actual = hashlib.sha256(target.read_bytes()).hexdigest().lower()
+        if actual != expected_sha.lower():
+            raise ValueError(
+                f"SHA-256 mismatch for {rel_str}: expected {expected_sha}, got {actual}"
+            )
+
+
+def _find_pack_root_in_clone(clone_dir: Path) -> tuple[Path, Path | None]:
+    candidates = [
+        clone_dir / "pack",
+        clone_dir / "roes" / "build" / "pack",
+        clone_dir / "build" / "pack",
+        clone_dir,
+    ]
+    for cand in candidates:
+        if not cand.is_dir():
+            continue
+        if (cand / "pack.json").is_file() and not list(cand.glob("*.cdb")):
+            inner = cand / "pack"
+            if inner.is_dir() and list(inner.glob("*.cdb")):
+                return inner, cand / "pack.json"
+        if (cand / "pack.json").is_file() or list(cand.glob("*.cdb")):
+            return cand, None
+    raise ValueError(
+        f"Cloned repository does not contain pack.json or .cdb files: {clone_dir}"
+    )
+
+
+def _verify_descriptor_tofu(
+    desc: dict[str, Any] | None,
+    tofu_pins: dict[str, str],
+    *,
+    allow_unsigned: bool,
+    fallback_pack_key: str = "",
+) -> tuple[str, str | None]:
+    """Verify Ed25519 signature and TOFU pin; raise SecurityError on failure."""
+    if desc is None:
+        if fallback_pack_key and fallback_pack_key in tofu_pins:
+            raise SecurityError(
+                f"Missing pack.json signature for previously signed pack {fallback_pack_key}",
+                reason="missing_signature_for_signed_pack",
+                pack_key_str=fallback_pack_key,
+            )
+        if not allow_unsigned:
+            raise SecurityError(
+                "Unsigned pack rejected (missing pack.json)",
+                reason="unsigned_rejected",
+                pack_key_str=fallback_pack_key,
+            )
+        return "unsigned", None
+
+    cid = str(desc.get("creator_id") or "")
+    pid = str(desc.get("pack_id") or "")
+    key = pack_key(cid, pid) if (cid and pid) else fallback_pack_key
+    ok, status_str, pub_hex = verify_pack_tofu(
+        desc, tofu_pins, allow_unsigned=allow_unsigned
+    )
+    if not ok:
+        raise SecurityError(
+            f"Signature/TOFU verification failed for {key or 'pack'}: {status_str}",
+            reason=status_str,
+            pack_key_str=key,
+        )
+    return status_str, pub_hex
+
+
+def _stage_http_pack_from_meta(
+    pack_meta: dict[str, Any],
+    pack_base_url: str,
+    stage_dir: Path,
+    *,
+    http_fn: HttpFn | None = None,
+) -> None:
+    archive_candidates: list[str] = []
+    explicit_archive = pack_meta.get("archive_url")
+    if explicit_archive:
+        archive_candidates.append(str(explicit_archive))
+    else:
+        cid = str(pack_meta.get("creator_id") or "").strip()
+        pid = str(pack_meta.get("pack_id") or "").strip()
+        if cid and pid:
+            archive_candidates.append(f"{pack_base_url}/{cid}__{pid}-pack.tar.gz")
+        archive_candidates.append(f"{pack_base_url}/pack.tar.gz")
+
+    archive_bytes: bytes | None = None
+    for cand_url in archive_candidates:
+        if not _is_http_url(cand_url):
+            raise ValueError(f"pack.json archive_url must be http:// or https://: {cand_url!r}")
+        status, _, raw = _http_get(cand_url, http_fn=http_fn)
+        if status < 400 and raw:
+            archive_bytes = raw
+            break
+
+    if archive_bytes is not None:
+        _safe_extract_tar_bytes(archive_bytes, stage_dir)
+    else:
+        files_map = pack_meta.get("files")
+        if not isinstance(files_map, dict) or not files_map:
+            raise FileNotFoundError(
+                f"No pack archive found at {archive_candidates[0]} and no files manifest present"
+            )
+        stage_resolved = stage_dir.resolve()
+        for rel_str in sorted(files_map.keys()):
+            if rel_str.startswith(("/", "\\")) or "\\" in rel_str or "\x00" in rel_str:
+                raise ValueError(f"Unsafe file path in pack.json: {rel_str!r}")
+            rel = Path(rel_str)
+            if rel.is_absolute() or ".." in rel.parts:
+                raise ValueError(f"Unsafe file path in pack.json: {rel_str!r}")
+            out_path = (stage_resolved / rel).resolve()
+            if not out_path.is_relative_to(stage_resolved):
+                raise ValueError(f"Unsafe file path in pack.json: {rel_str!r}")
+            file_bytes = _http_get_bytes(f"{pack_base_url}/{rel_str}", http_fn=http_fn)
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_bytes(file_bytes)
+
+    if (stage_dir / "pack.json").is_file():
+        staged_meta = json.loads((stage_dir / "pack.json").read_text(encoding="utf-8"))
+        if isinstance(staged_meta, dict):
+            pack_meta_pub = (pack_meta.get("signature") or {}).get("public_key")
+            staged_pub = (staged_meta.get("signature") or {}).get("public_key")
+            if pack_meta_pub and staged_pub and pack_meta_pub != staged_pub:
+                raise SecurityError(
+                    "Staged archive pack.json signing key differs from fetched pack.json",
+                    reason="archive_descriptor_mismatch",
+                )
+    _atomic_write_json(stage_dir / "pack.json", pack_meta)
+    _verify_pack_json_files(stage_dir, pack_meta)
+
+
+def stage_pack_source(
+    source: str,
+    stage_dir: Path,
+    state: dict[str, Any],
+    *,
+    allow_unsigned: bool = True,
+    http_fn: HttpFn | None = None,
+) -> dict[str, Any]:
+    """Resolve, stage, TOFU-verify, and hash-check a pack source into stage_dir."""
+    resolved = resolve_source(source, state, http_fn=http_fn)
+    kind = resolved["kind"]
+    tofu_pins = dict(state.get("tofu_pins") or {})
+
+    tofu_status = "unsigned"
+    public_key: str | None = None
+    source_base_url = str(resolved.get("pack_base_url") or "")
+    canonical_source = str(resolved["resolved_source"])
+    discovered_pic: str | None = resolved.get("pic_url")
+
+    if kind == "local_dir":
+        src_dir = Path(canonical_source)
+        outer_pack_json = src_dir / "pack.json"
+        inner_pack_dir = src_dir / "pack"
+        if (
+            outer_pack_json.is_file()
+            and not list(src_dir.glob("*.cdb"))
+            and inner_pack_dir.is_dir()
+            and list(inner_pack_dir.glob("*.cdb"))
+        ):
+            _copy_regular_tree(inner_pack_dir, stage_dir)
+            if not (stage_dir / "pack.json").is_file():
+                shutil.copy2(outer_pack_json, stage_dir / "pack.json")
+        else:
+            _copy_regular_tree(src_dir, stage_dir)
+
+    elif kind == "local_archive":
+        _safe_extract_tar_bytes(Path(canonical_source).read_bytes(), stage_dir)
+
+    elif kind in ("http_pack_json", "github_release"):
+        pack_meta = resolved.get("pack_meta")
+        if pack_meta is None:
+            pack_meta = _http_get_json(resolved["pack_json_url"], http_fn=http_fn)
+        tofu_status, public_key = _verify_descriptor_tofu(
+            pack_meta, tofu_pins, allow_unsigned=allow_unsigned
+        )
+        _stage_http_pack_from_meta(
+            pack_meta, resolved["pack_base_url"], stage_dir, http_fn=http_fn
+        )
+
+    elif kind == "http_archive":
+        archive_bytes = _http_get_bytes(canonical_source, http_fn=http_fn)
+        _safe_extract_tar_bytes(archive_bytes, stage_dir)
+        source_base_url = canonical_source.rsplit("/", 1)[0]
+
+    elif kind == "http_base":
+        base = resolved["pack_base_url"]
+        pack_meta = _try_fetch_pack_json(f"{base}/pack.json", http_fn=http_fn)
+        if pack_meta is not None:
+            tofu_status, public_key = _verify_descriptor_tofu(
+                pack_meta, tofu_pins, allow_unsigned=allow_unsigned
+            )
+            _stage_http_pack_from_meta(pack_meta, base, stage_dir, http_fn=http_fn)
+        else:
+            raw_probe = _http_get_bytes(base, http_fn=http_fn)
+            if raw_probe[:2] == b"\x1f\x8b":
+                _safe_extract_tar_bytes(raw_probe, stage_dir)
+            else:
+                raise ValueError(f"HTTP source did not serve pack.json or .tar.gz: {base}")
+
+    elif kind in ("git", "github_repo"):
+        git_url = str(resolved.get("repo_url") or canonical_source)
+        with tempfile.TemporaryDirectory(prefix="studio-git-clone-") as tmp_clone:
+            clone_path = Path(tmp_clone) / "repo"
+            proc = subprocess.run(
+                ["git", "clone", "--depth", "1", git_url, str(clone_path)],
+                capture_output=True,
+                text=True,
+                timeout=_GIT_TIMEOUT_SECONDS,
+                check=False,
+            )
+            if proc.returncode != 0:
+                stderr = proc.stderr.strip() or proc.stdout.strip()
+                raise RuntimeError(f"git clone failed for {git_url}: {stderr}")
+            pack_root, extra_pack_json = _find_pack_root_in_clone(clone_path)
+            _copy_regular_tree(pack_root, stage_dir)
+            if extra_pack_json is not None and not (stage_dir / "pack.json").is_file():
+                shutil.copy2(extra_pack_json, stage_dir / "pack.json")
+        canonical_source = git_url if kind == "git" else resolved["resolved_source"]
+
+    else:
+        raise ValueError(f"Unsupported resolved source kind: {kind!r}")
+
+    # Verify staged pack.json (for local/archive/git/http_archive or second pass)
+    staged_desc: dict[str, Any] | None = None
+    pack_json_path = stage_dir / "pack.json"
+    if pack_json_path.is_file():
+        loaded = json.loads(pack_json_path.read_text(encoding="utf-8"))
+        if not isinstance(loaded, dict):
+            raise ValueError("Staged pack.json must be a JSON object")
+        staged_desc = loaded
+        tofu_status, public_key = _verify_descriptor_tofu(
+            staged_desc, tofu_pins, allow_unsigned=allow_unsigned
+        )
+        _verify_pack_json_files(stage_dir, staged_desc)
+        if not discovered_pic and staged_desc.get("pic_url_template"):
+            discovered_pic = str(staged_desc["pic_url_template"])
+    else:
+        tofu_status, public_key = _verify_descriptor_tofu(
+            None, tofu_pins, allow_unsigned=allow_unsigned
+        )
+
+    return {
+        "resolved": resolved,
+        "canonical_source": canonical_source,
+        "source_base_url": source_base_url,
+        "discovered_pic": discovered_pic,
+        "pack_desc": staged_desc,
+        "tofu_status": tofu_status,
+        "public_key": public_key,
+    }
+
+
+def _load_cdb_card_map(stage_dir: Path, data_subpath: str = "") -> dict[int, dict[str, Any]]:
+    data_dir = stage_dir / data_subpath if data_subpath else stage_dir
+    if not data_dir.is_dir():
+        return {}
+    cdb_files = sorted(data_dir.glob("*.cdb")) or sorted(data_dir.rglob("*.cdb"))
+    cards: dict[int, dict[str, Any]] = {}
+    for cdb in cdb_files:
+        conn = sqlite3.connect(cdb)
+        try:
+            has_datas = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='datas'"
+            ).fetchone()
+            if not has_datas:
+                continue
+            has_texts = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='texts'"
+            ).fetchone()
+            if has_texts:
+                rows = conn.execute(
+                    "SELECT d.id, d.type, d.atk, d.def, d.level, d.race, d.attribute, "
+                    "COALESCE(t.name, ''), COALESCE(t.desc, '') "
+                    "FROM datas d LEFT JOIN texts t ON d.id = t.id"
+                ).fetchall()
+            else:
+                rows = [
+                    (*row, "", "")
+                    for row in conn.execute(
+                        "SELECT id, type, atk, def, level, race, attribute FROM datas"
+                    ).fetchall()
+                ]
+            for cid, ctype, atk, defense, level, race, attr, name, desc in rows:
+                passcode = int(cid)
+                cards[passcode] = {
+                    "passcode": passcode,
+                    "type": int(ctype or 0),
+                    "atk": int(atk or 0),
+                    "def": int(defense or 0),
+                    "level": int(level or 0),
+                    "race": int(race or 0),
+                    "attribute": int(attr or 0),
+                    "name": str(name or f"Card {passcode}"),
+                    "desc": str(desc or ""),
+                }
+        finally:
+            conn.close()
+    return cards
+
+
+def _safe_art_rel_path(raw_key: str) -> tuple[str, str]:
+    cleaned = str(raw_key or "").strip().replace("\\", "/")
+    if not cleaned or cleaned.startswith("/") or "\x00" in cleaned:
+        raise ValueError(f"Unsafe art path: {raw_key!r}")
+    parts = [p for p in cleaned.split("/") if p]
+    if not parts or ".." in parts or "." in parts:
+        raise ValueError(f"Unsafe art path: {raw_key!r}")
+    filename = parts[-1]
+    return "/".join(parts), filename
+
+
+def _evict_profile_pic_copies(profile_dir: Path | None, passcode: int) -> list[str]:
+    if profile_dir is None:
+        return []
+    pics_root = profile_dir / "pics"
+    if not pics_root.is_dir():
+        return []
+    evicted: list[str] = []
+    for ext in _ART_SUFFIXES:
+        candidate = pics_root / f"{passcode}{ext}"
+        if candidate.is_file() or candidate.is_symlink():
+            candidate.unlink(missing_ok=True)
+            evicted.append(str(candidate))
+    return evicted
+
+
+def _download_public_art(
+    rel_key: str,
+    pic_name: str,
+    passcode_str: str,
+    pack_desc: dict[str, Any],
+    *,
+    source_base_url: str = "",
+    http_fn: HttpFn | None = None,
+) -> bytes:
+    art_urls = pack_desc.get("art_urls")
+    if isinstance(art_urls, dict):
+        for lookup in (rel_key, pic_name, passcode_str):
+            if lookup in art_urls and isinstance(art_urls[lookup], str):
+                return _http_get_bytes(art_urls[lookup], http_fn=http_fn)
+
+    art_base_url = str(pack_desc.get("art_base_url") or "").strip().rstrip("/")
+    if art_base_url:
+        candidates = [f"{art_base_url}/{pic_name}"]
+        if rel_key != pic_name:
+            candidates.append(f"{art_base_url}/{rel_key}")
+        for url in candidates:
+            status, _, raw = _http_get(url, http_fn=http_fn)
+            if status < 400 and raw:
+                return raw
+        raise urllib.error.HTTPError(
+            candidates[0], 404, f"Art file not found at {candidates[0]}", {}, None  # type: ignore[arg-type]
+        )
+
+    pic_template = str(pack_desc.get("pic_url_template") or "").strip()
+    if pic_template and "{}" in pic_template:
+        url = pic_template.format(passcode_str)
+        return _http_get_bytes(url, http_fn=http_fn)
+
+    if source_base_url and _is_http_url(source_base_url):
+        base = source_base_url.rstrip("/")
+        candidates = [f"{base}/{pic_name}"]
+        if rel_key != pic_name:
+            candidates.append(f"{base}/{rel_key}")
+        for url in candidates:
+            status, _, raw = _http_get(url, http_fn=http_fn)
+            if status < 400 and raw:
+                return raw
+        raise urllib.error.HTTPError(
+            candidates[0], 404, f"Art file not found at {candidates[0]}", {}, None  # type: ignore[arg-type]
+        )
+
+    raise FileNotFoundError(f"No art URL configured for {rel_key}")
+
+
+def _seed_existing_pics(
+    existing_pack_dir: Path | str | None,
+    target_pics_dir: Path,
+    pics_subpath: str,
+) -> None:
+    if existing_pack_dir is None:
+        return
+    old_pics = Path(existing_pack_dir) / pics_subpath
+    if not old_pics.is_dir():
+        return
+    target_pics_dir.mkdir(parents=True, exist_ok=True)
+    for item in sorted(old_pics.iterdir()):
+        if item.is_symlink() or not item.is_file():
+            continue
+        if item.suffix.lower() not in _ART_SUFFIXES:
+            continue
+        dest = target_pics_dir / item.name
+        if not dest.exists():
+            shutil.copy2(item, dest)
+
+
+def sync_pack_artwork(
+    staged_pack_dir: Path | str,
+    pack_desc: dict[str, Any],
+    *,
+    profile: Path | str | None = None,
+    existing_pack_dir: Path | str | None = None,
+    vault_cfg: dict[str, Any] | None = None,
+    http_fn: HttpFn | None = None,
+    pics_subpath: str = "pics",
+    data_subpath: str = "",
+    evict_profile_pics: bool = True,
+    source_base_url: str = "",
+    force_procedural_if_missing: bool = False,
+) -> dict[str, Any]:
+    """Incrementally sync missing/changed artwork and evict stale profile pic copies."""
+    stage_root = Path(staged_pack_dir)
+    target_pics_dir = stage_root / pics_subpath
+    target_pics_dir.mkdir(parents=True, exist_ok=True)
+
+    _seed_existing_pics(existing_pack_dir, target_pics_dir, pics_subpath)
+
+    safe_profile = ensure_safe_profile(profile) if profile is not None else None
+    art_privacy = str(pack_desc.get("art_privacy") or "public")
+    art_fallback_mode = str(pack_desc.get("art_fallback_mode") or "procedural")
+    if force_procedural_if_missing and art_fallback_mode != "procedural":
+        art_fallback_mode = "procedural"
+
+    card_map = _load_cdb_card_map(stage_root, data_subpath=data_subpath)
+    creator_id = str(pack_desc.get("creator_id") or "")
+    pack_id = str(pack_desc.get("pack_id") or "")
+
+    art_files_raw = pack_desc.get("art_files")
+    targets: dict[str, str | None] = {}
+    if isinstance(art_files_raw, dict) and art_files_raw:
+        for raw_key, expected_sha in sorted(art_files_raw.items()):
+            targets[str(raw_key)] = str(expected_sha).strip().lower() if expected_sha else None
+    elif isinstance(pack_desc.get("art_urls"), dict) and pack_desc["art_urls"]:
+        for raw_key in sorted(pack_desc["art_urls"].keys()):
+            key_str = str(raw_key)
+            if key_str.isdigit():
+                key_str = f"pics/{key_str}.png"
+            targets[key_str] = None
+    elif (
+        art_privacy == "private_vault"
+        or pack_desc.get("art_base_url")
+        or pack_desc.get("pic_url_template")
+        or force_procedural_if_missing
+    ):
+        for code in sorted(card_map.keys()):
+            has_local = any(
+                (target_pics_dir / f"{code}{ext}").is_file() for ext in _ART_SUFFIXES
+            )
+            if not has_local:
+                targets[f"pics/{code}.png"] = None
+
+    downloaded_files: list[str] = []
+    skipped_files: list[str] = []
+    fallback_rendered: list[str] = []
+    art_failed_cards: list[dict[str, Any]] = []
+    updated_pic_codes_set: set[int] = set()
+    evicted_profile_pics: list[str] = []
+
+    for raw_key, expected_sha in targets.items():
+        rel_key, pic_name = _safe_art_rel_path(raw_key)
+        stem = Path(pic_name).stem
+        passcode_int = int(stem) if stem.isdigit() else None
+        local_pic_path = target_pics_dir / pic_name
+
+        if expected_sha and local_pic_path.is_file():
+            actual_sha = hashlib.sha256(local_pic_path.read_bytes()).hexdigest().lower()
+            if actual_sha == expected_sha:
+                skipped_files.append(rel_key)
+                continue
+
+        if not expected_sha and passcode_int is not None and any(
+            (target_pics_dir / f"{passcode_int}{ext}").is_file() for ext in _ART_SUFFIXES
+        ):
+            skipped_files.append(rel_key)
+            continue
+
+        fetch_error: str | None = None
+        art_bytes: bytes | None = None
+        try:
+            if art_privacy == "private_vault":
+                if not vault_cfg:
+                    raise ArtVaultError(
+                        "Missing private vault invite or token for pack", status=401
+                    )
+                art_bytes = fetch_vault_art_file(
+                    vault_cfg, pic_name, http_fn=http_fn
+                )
+            else:
+                art_bytes = _download_public_art(
+                    rel_key,
+                    pic_name,
+                    stem,
+                    pack_desc,
+                    source_base_url=source_base_url,
+                    http_fn=http_fn,
+                )
+
+            if expected_sha:
+                got_sha = hashlib.sha256(art_bytes).hexdigest().lower()
+                if got_sha != expected_sha:
+                    raise ValueError(
+                        f"Artwork SHA-256 mismatch for {rel_key}: expected {expected_sha}, got {got_sha}"
+                    )
+        except Exception as exc:
+            fetch_error = str(exc)
+            art_bytes = None
+
+        if art_bytes is not None:
+            _atomic_write_bytes(local_pic_path, art_bytes)
+            downloaded_files.append(rel_key)
+            if passcode_int is not None:
+                updated_pic_codes_set.add(passcode_int)
+                if evict_profile_pics:
+                    evicted_profile_pics.extend(
+                        _evict_profile_pic_copies(safe_profile, passcode_int)
+                    )
+        else:
+            card_meta = (
+                dict(card_map.get(passcode_int, {}))
+                if passcode_int is not None
+                else {}
+            )
+            if passcode_int is not None and "passcode" not in card_meta:
+                card_meta["passcode"] = passcode_int
+            card_name = str(card_meta.get("name") or f"Card {stem}")
+            art_failed_cards.append(
+                {
+                    "passcode": passcode_int,
+                    "name": card_name,
+                    "file": rel_key,
+                    "reason": fetch_error or "Artwork download failed",
+                }
+            )
+            if art_fallback_mode == "procedural" and passcode_int is not None:
+                card_meta["creator"] = {"creator_id": creator_id, "pack_id": pack_id}
+                png_bytes = render_procedural_card_png(card_meta)
+                fallback_path = target_pics_dir / f"{passcode_int}.png"
+                if local_pic_path != fallback_path and local_pic_path.is_file():
+                    local_pic_path.unlink(missing_ok=True)
+                _atomic_write_bytes(fallback_path, png_bytes)
+                fallback_rendered.append(f"pics/{passcode_int}.png")
+                updated_pic_codes_set.add(passcode_int)
+                if evict_profile_pics:
+                    evicted_profile_pics.extend(
+                        _evict_profile_pic_copies(safe_profile, passcode_int)
+                    )
+
+    return {
+        "updated_pic_codes": sorted(updated_pic_codes_set),
+        "downloaded_files": downloaded_files,
+        "skipped_files": skipped_files,
+        "download_count": len(downloaded_files),
+        "fallback_rendered": fallback_rendered,
+        "art_failed_cards": art_failed_cards,
+        "evicted_profile_pics": evicted_profile_pics,
+        "art_substantive": bool(pack_desc.get("art_substantive", False)),
+        "art_change_note": str(pack_desc.get("art_change_note") or ""),
+        "art_revision": pack_desc.get("art_revision"),
+        "art_sha256": pack_desc.get("art_sha256"),
+    }
+
+
+def _install_staged_pack(
+    stage_dir: Path,
+    profile: Path,
+    creator_id: str,
+    pack_id: str,
+    *,
+    script_path: str = "script",
+    lflist_path: str = "lflists",
+    pics_path: str = "pics",
+) -> Path:
+    packs_root = profile / PACKS_DIR_REL
+    packs_root.mkdir(parents=True, exist_ok=True)
+    dir_name = pack_dir_name(creator_id, pack_id)
+    dest_dir = packs_root / dir_name
+
+    for sub in (script_path, lflist_path, pics_path):
+        if sub:
+            (stage_dir / sub).mkdir(parents=True, exist_ok=True)
+
+    tmp_target = Path(tempfile.mkdtemp(prefix=f".{dir_name}.new.", dir=str(packs_root)))
+    old_backup: Path | None = None
+    try:
+        _copy_regular_tree(stage_dir, tmp_target)
+        for sub in (script_path, lflist_path, pics_path):
+            if sub:
+                (tmp_target / sub).mkdir(parents=True, exist_ok=True)
+
+        if dest_dir.exists():
+            old_backup = Path(
+                tempfile.mkdtemp(prefix=f".{dir_name}.old.", dir=str(packs_root))
+            )
+            old_backup.rmdir()
+            os.replace(dest_dir, old_backup)
+        os.replace(tmp_target, dest_dir)
+    except Exception:
+        if old_backup is not None and old_backup.exists() and not dest_dir.exists():
+            os.replace(old_backup, dest_dir)
+        shutil.rmtree(tmp_target, ignore_errors=True)
+        raise
+    else:
+        if old_backup is not None and old_backup.exists():
+            shutil.rmtree(old_backup, ignore_errors=True)
+    return dest_dir
+
+
+def sync_user_configs(profile: Path | str, state: dict[str, Any]) -> Path:
+    """Synchronize managed subscriptions into stock-pure config/user_configs.json atomically."""
+    safe_profile = ensure_safe_profile(profile)
+    user_cfg_path = safe_profile / USER_CONFIGS_REL
+    backup_rel = state.get("user_configs_backup")
+
+    if user_cfg_path.is_file():
+        if backup_rel is None:
+            backup_rel = USER_CONFIGS_BACKUP_REL.as_posix()
+            backup_path = safe_profile / backup_rel
+            if not backup_path.is_file():
+                backup_path.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(user_cfg_path, backup_path)
+        cfg = json.loads(user_cfg_path.read_text(encoding="utf-8"))
+        if not isinstance(cfg, dict):
+            raise ValueError(f"Expected JSON object in {user_cfg_path}")
+    else:
+        if backup_rel is None:
+            backup_rel = ""
+        cfg = {}
+
+    subscriptions = state.get("subscriptions", {})
+    prev_managed_paths = {
+        str(p).lstrip("./") for p in state.get("managed_repo_paths", []) if p
+    }
+    active_paths = {
+        str(sub.get("repo_path", "")).lstrip("./")
+        for sub in subscriptions.values()
+        if sub.get("repo_path")
+    }
+    filter_paths = prev_managed_paths | active_paths
+
+    existing_repos = [
+        repo
+        for repo in cfg.get("repos", [])
+        if isinstance(repo, dict)
+        and str(repo.get("repo_path", "")).lstrip("./") not in filter_paths
+    ]
+
+    managed_repos: list[dict[str, Any]] = []
+    managed_pic_urls: list[str] = []
+    seen_pics: set[str] = set()
+
+    for key in sorted(subscriptions.keys()):
+        sub = subscriptions[key]
+        repo_path = str(sub["repo_path"]).lstrip("./")
+        entry: dict[str, Any] = {
+            "repo_name": pack_key(sub["creator_id"], sub["pack_id"]),
+            "repo_path": repo_path,
+            "not_git_repo": sub.get("mode", "managed") != "native_git",
+            "should_update": sub.get("mode", "managed") == "native_git",
+            "should_read": True,
+            "data_path": sub.get("data_path", ""),
+            "script_path": sub.get("script_path", "script"),
+            "lflist_path": sub.get("lflist_path", "lflists"),
+            "pics_path": sub.get("pics_path", "pics"),
+        }
+        if sub.get("mode") == "native_git":
+            entry["url"] = sub["source"]
+        managed_repos.append(entry)
+
+        pic = str(sub.get("pic_url") or "").strip()
+        if pic and pic not in seen_pics:
+            seen_pics.add(pic)
+            managed_pic_urls.append(pic)
+
+    cfg["repos"] = [*existing_repos, *managed_repos]
+
+    prev_managed_pics = set(state.get("managed_pic_urls", []))
+    existing_urls = [
+        item
+        for item in cfg.get("urls", [])
+        if not (
+            isinstance(item, dict)
+            and item.get("type") == "pic"
+            and item.get("url") in (prev_managed_pics | seen_pics)
+        )
+    ]
+    managed_url_entries = [{"url": url, "type": "pic"} for url in managed_pic_urls]
+    if managed_url_entries or "urls" in cfg:
+        cfg["urls"] = [*managed_url_entries, *existing_urls]
+
+    state["managed_repo_paths"] = [entry["repo_path"] for entry in managed_repos]
+    state["managed_pic_urls"] = managed_pic_urls
+    state["user_configs_backup"] = backup_rel
+
+    _atomic_write_json(user_cfg_path, cfg)
+    return user_cfg_path
+
+
+def _resolve_vendor_dir(vendor_dir: Path | str | None, no_vendor_check: bool = False) -> Path | None:
+    if no_vendor_check:
+        return None
+    if vendor_dir is None:
+        return DEFAULT_VENDOR if (DEFAULT_VENDOR / "BabelCDB").is_dir() else None
+    resolved = Path(vendor_dir).expanduser()
+    if resolved == DEFAULT_VENDOR:
+        return resolved if (resolved / "BabelCDB").is_dir() else None
+    return resolved if resolved.is_dir() else None
+
+
+def _select_manual_overrides(
+    state: dict[str, Any],
+    key: str,
+    explicit_overrides: dict[str, Any] | None,
+) -> dict[str, Any] | None:
+    if explicit_overrides is not None:
+        return explicit_overrides
+    stored = state.get("manual_conflict_overrides")
+    if not isinstance(stored, dict) or not stored:
+        return None
+    if key in stored and isinstance(stored[key], dict):
+        return stored[key]
+    if any(k in stored for k in ("race_bit", "race_bits", "system_id", "system_ids", "setcode", "setcodes", "counter", "counters")):
+        return stored
+    return None
+
+
+def sync_pack_from_source(
+    profile: Path | str,
+    source: str,
+    *,
+    creator_id: str | None = None,
+    pack_id: str | None = None,
+    source_url: str | None = None,
+    pic_url: str | None = None,
+    vault_cfg: dict[str, Any] | None = None,
+    vault_invite: str | None = None,
+    policy: str | None = None,
+    manual_overrides: dict[str, Any] | None = None,
+    allow_unsigned: bool = True,
+    native_git: bool = False,
+    data_path: str = "",
+    script_path: str = "script",
+    lflist_path: str = "lflists",
+    pics_path: str = "pics",
+    vendor_dir: Path | str | None = None,
+    no_vendor_check: bool = False,
+    http_fn: HttpFn | None = None,
+) -> dict[str, Any]:
+    """Subscribe to or update a custom pack with TOFU verification, conflict remapping, and incremental art sync."""
+    safe_profile = ensure_safe_profile(profile)
+    state = load_state(safe_profile)
+
+    if native_git:
+        resolved = resolve_source(source, state, http_fn=http_fn)
+        git_url = str(resolved.get("repo_url") or resolved["resolved_source"])
+        eff_creator = normalize_id(creator_id or resolved.get("github_handle") or "local")
+        eff_pack = normalize_id(pack_id or Path(git_url.rstrip("/")).stem)
+        errs = validate_id(eff_creator, "creator_id") + validate_id(eff_pack, "pack_id")
+        if errs:
+            raise ValueError("; ".join(errs))
+        key = pack_key(eff_creator, eff_pack)
+        repo_path = f"repositories/packs/{pack_dir_name(eff_creator, eff_pack)}"
+        final_pic = normalize_pic_url(pic_url or resolved.get("pic_url"))
+        subscription = {
+            "creator_id": eff_creator,
+            "pack_id": eff_pack,
+            "display_name": eff_pack,
+            "pack_version": "git",
+            "source": git_url,
+            "source_url": source_url or git_url,
+            "mode": "native_git",
+            "repo_path": repo_path,
+            "data_path": data_path,
+            "script_path": script_path,
+            "lflist_path": lflist_path,
+            "pics_path": pics_path,
+            "pic_url": final_pic,
+            "compat_sha256": "",
+            "passcodes": [],
+            "setcodes": [],
+            "race_bits": [],
+            "system_ids": [],
+            "counters": [],
+            "synced_at": _utc_now_iso(),
+        }
+        state["subscriptions"][key] = subscription
+        sync_user_configs(safe_profile, state)
+        save_state(safe_profile, state)
+        return {
+            "ok": True,
+            "pack_key": key,
+            "creator_id": eff_creator,
+            "pack_id": eff_pack,
+            "tofu_status": "native_git",
+            "public_key": None,
+            "remaps_applied": [],
+            "attributed_rows": 0,
+            "updated_pic_codes": [],
+            "art_download_count": 0,
+            "art_skipped_files": [],
+            "art_failed_cards": [],
+            "art_substantive": False,
+            "art_change_note": "",
+            "evicted_profile_pics": [],
+            "subscription": subscription,
+            "profile_compat_sha256": compute_profile_compat_sha256(
+                list(state["subscriptions"].values())
+            ),
+        }
+
+    eff_policy = policy or state.get("conflict_policy") or "auto_remap"
+    if eff_policy not in CONFLICT_POLICIES:
+        raise ValueError(f"Unsupported conflict policy: {eff_policy!r}")
+
+    with tempfile.TemporaryDirectory(prefix="studio-pack-stage-") as tmp_dir:
+        stage_dir = Path(tmp_dir)
+        staged_info = stage_pack_source(
+            source,
+            stage_dir,
+            state,
+            allow_unsigned=allow_unsigned,
+            http_fn=http_fn,
+        )
+
+        data_dir = stage_dir / data_path if data_path else stage_dir
+        if not data_dir.is_dir():
+            raise FileNotFoundError(f"Pack data directory not found: {data_dir}")
+        cdb_files = sorted(data_dir.glob("*.cdb")) or sorted(data_dir.rglob("*.cdb"))
+        if not cdb_files and not (stage_dir / "pack.json").is_file():
+            raise ValueError(f"No .cdb files or pack.json found in pack source: {source}")
+
+        inspected = inspect_pack_dir(stage_dir, data_subpath=data_path)
+        eff_creator_id = (
+            normalize_id(creator_id)
+            if creator_id
+            else normalize_id(str(inspected["creator_id"]))
+        )
+        eff_pack_id = (
+            normalize_id(pack_id)
+            if pack_id
+            else normalize_id(str(inspected["pack_id"]))
+        )
+        id_errors = validate_id(eff_creator_id, "creator_id") + validate_id(
+            eff_pack_id, "pack_id"
+        )
+        if id_errors:
+            raise ValueError("; ".join(id_errors))
+
+        key = pack_key(eff_creator_id, eff_pack_id)
+        tofu_status = staged_info["tofu_status"]
+        public_key = staged_info["public_key"]
+
+        # Re-check TOFU against the normalized key in case creator_id/pack_id was overridden
+        if staged_info["pack_desc"] is not None:
+            desc_for_tofu = dict(staged_info["pack_desc"])
+            desc_for_tofu["creator_id"] = eff_creator_id
+            desc_for_tofu["pack_id"] = eff_pack_id
+        else:
+            desc_for_tofu = None
+        if desc_for_tofu is None:
+            tofu_status, public_key = _verify_descriptor_tofu(
+                None,
+                state["tofu_pins"],
+                allow_unsigned=allow_unsigned,
+                fallback_pack_key=key,
+            )
+
+        inspected_source_url = str(inspected.get("source_url") or "")
+        if not inspected_source_url or inspected_source_url == str(stage_dir):
+            inspected_source_url = staged_info["canonical_source"]
+        eff_source_url = source_url or inspected_source_url
+        final_pic = normalize_pic_url(
+            pic_url or staged_info["discovered_pic"] or inspected.get("pic_url_template")
+        )
+
+        candidate_pack = {
+            **inspected,
+            "creator_id": eff_creator_id,
+            "pack_id": eff_pack_id,
+            "pack_key": key,
+            "source_url": eff_source_url,
+        }
+
+        active_packs = [
+            sub for k, sub in state.get("subscriptions", {}).items() if k != key
+        ]
+        resolved_vendor = _resolve_vendor_dir(vendor_dir, no_vendor_check=no_vendor_check)
+        eff_overrides = _select_manual_overrides(state, key, manual_overrides)
+
+        remap_result = apply_conflict_policy(
+            stage_dir,
+            candidate_pack,
+            active_packs,
+            vendor_dir=resolved_vendor,
+            policy=eff_policy,
+            manual_overrides=eff_overrides,
+            data_subpath=data_path,
+            script_subpath=script_path,
+        )
+        updated_pack = remap_result["updated_pack"]
+        remaps_applied = remap_result["remaps_applied"]
+
+        eff_vault_cfg = vault_cfg
+        if eff_vault_cfg is None and vault_invite:
+            decoded_inv = decode_vault_invite(vault_invite)
+            eff_vault_cfg = {
+                "invite_code": vault_invite.strip(),
+                "owner": decoded_inv["owner"],
+                "vault_repo": decoded_inv["vault_repo"],
+                "read_token": decoded_inv["read_token"],
+            }
+        if eff_vault_cfg is None:
+            stored_vault = (state.get("vault_credentials") or {}).get(key)
+            if isinstance(stored_vault, dict):
+                eff_vault_cfg = stored_vault
+
+        art_desc = dict(staged_info["pack_desc"] or updated_pack)
+        art_desc.setdefault("creator_id", eff_creator_id)
+        art_desc.setdefault("pack_id", eff_pack_id)
+        if final_pic and not art_desc.get("pic_url_template"):
+            art_desc["pic_url_template"] = final_pic
+
+        existing_dest = safe_profile / PACKS_DIR_REL / pack_dir_name(eff_creator_id, eff_pack_id)
+        art_result = sync_pack_artwork(
+            stage_dir,
+            art_desc,
+            profile=safe_profile,
+            existing_pack_dir=existing_dest if existing_dest.is_dir() else None,
+            vault_cfg=eff_vault_cfg,
+            http_fn=http_fn,
+            pics_subpath=pics_path,
+            data_subpath=data_path,
+            evict_profile_pics=True,
+            source_base_url=staged_info["source_base_url"],
+        )
+
+        stamped_rows = 0
+        for cdb_file in sorted(data_dir.glob("*.cdb")) or sorted(data_dir.rglob("*.cdb")):
+            stamped_rows += build_cdb.stamp_cdb_attribution(
+                cdb_file, eff_creator_id, eff_pack_id, eff_source_url
+            )
+
+        if stamped_rows and not (stage_dir / "pack.json").is_file():
+            updated_pack = inspect_pack_dir(stage_dir, data_subpath=data_path)
+
+        _install_staged_pack(
+            stage_dir,
+            safe_profile,
+            eff_creator_id,
+            eff_pack_id,
+            script_path=script_path,
+            lflist_path=lflist_path,
+            pics_path=pics_path,
+        )
+
+    if public_key is not None:
+        state["tofu_pins"][key] = public_key
+
+    repo_path = f"repositories/packs/{pack_dir_name(eff_creator_id, eff_pack_id)}"
+    subscription = {
+        "creator_id": eff_creator_id,
+        "pack_id": eff_pack_id,
+        "display_name": str(updated_pack.get("display_name") or eff_pack_id),
+        "pack_version": str(updated_pack.get("pack_version") or "0.0.0"),
+        "source": source,
+        "canonical_source": staged_info["canonical_source"],
+        "source_url": eff_source_url,
+        "mode": "managed",
+        "repo_path": repo_path,
+        "data_path": data_path,
+        "script_path": script_path,
+        "lflist_path": lflist_path,
+        "pics_path": pics_path,
+        "pic_url": final_pic,
+        "compat_sha256": str(updated_pack["compat_sha256"]),
+        "passcodes": list(updated_pack["passcodes"]),
+        "setcodes": list(updated_pack["setcodes"]),
+        "race_bits": list(updated_pack["race_bits"]),
+        "system_ids": list(updated_pack["system_ids"]),
+        "counters": list(updated_pack["counters"]),
+        "tofu_status": tofu_status,
+        "public_key": public_key,
+        "art_revision": art_result.get("art_revision"),
+        "art_sha256": art_result.get("art_sha256"),
+        "art_substantive": art_result["art_substantive"],
+        "art_change_note": art_result["art_change_note"],
+        "synced_at": _utc_now_iso(),
+    }
+
+    state["subscriptions"][key] = subscription
+    state["last_sync_summary"] = {
+        "synced_at": subscription["synced_at"],
+        "pack_key": key,
+        "updated_pic_codes": art_result["updated_pic_codes"],
+        "art_failed_cards": art_result["art_failed_cards"],
+        "art_substantive": art_result["art_substantive"],
+        "art_change_note": art_result["art_change_note"],
+        "remaps_applied": remaps_applied,
+    }
+    sync_user_configs(safe_profile, state)
+    save_state(safe_profile, state)
+
+    return {
+        "ok": True,
+        "pack_key": key,
+        "creator_id": eff_creator_id,
+        "pack_id": eff_pack_id,
+        "tofu_status": tofu_status,
+        "public_key": public_key,
+        "remaps_applied": remaps_applied,
+        "attributed_rows": stamped_rows,
+        "updated_pic_codes": art_result["updated_pic_codes"],
+        "art_download_count": art_result["download_count"],
+        "art_skipped_files": art_result["skipped_files"],
+        "art_failed_cards": art_result["art_failed_cards"],
+        "art_substantive": art_result["art_substantive"],
+        "art_change_note": art_result["art_change_note"],
+        "evicted_profile_pics": art_result["evicted_profile_pics"],
+        "subscription": subscription,
+        "profile_compat_sha256": compute_profile_compat_sha256(
+            list(state["subscriptions"].values())
+        ),
+    }
+
+
+def sync_all(
+    profile: Path | str,
+    *,
+    vendor_dir: Path | str | None = None,
+    no_vendor_check: bool = False,
+    allow_unsigned: bool = True,
+    http_fn: HttpFn | None = None,
+) -> dict[str, Any]:
+    """Re-sync all subscribed packs in profile."""
+    safe_profile = ensure_safe_profile(profile)
+    state = load_state(safe_profile)
+    keys = sorted(state.get("subscriptions", {}).keys())
+
+    synced: list[str] = []
+    results: dict[str, dict[str, Any]] = {}
+    all_updated_pics: set[int] = set()
+    all_art_failures: list[dict[str, Any]] = []
+    substantive_changes: list[dict[str, Any]] = []
+
+    for key in keys:
+        current = load_state(safe_profile)["subscriptions"][key]
+        res = sync_pack_from_source(
+            safe_profile,
+            current["source"],
+            creator_id=current["creator_id"],
+            pack_id=current["pack_id"],
+            source_url=current.get("source_url") or None,
+            pic_url=current.get("pic_url") or None,
+            allow_unsigned=allow_unsigned,
+            native_git=current.get("mode") == "native_git",
+            data_path=current.get("data_path", ""),
+            script_path=current.get("script_path", "script"),
+            lflist_path=current.get("lflist_path", "lflists"),
+            pics_path=current.get("pics_path", "pics"),
+            vendor_dir=vendor_dir,
+            no_vendor_check=no_vendor_check,
+            http_fn=http_fn,
+        )
+        synced.append(key)
+        results[key] = res
+        all_updated_pics.update(res.get("updated_pic_codes") or [])
+        all_art_failures.extend(res.get("art_failed_cards") or [])
+        if res.get("art_substantive"):
+            substantive_changes.append(
+                {
+                    "pack_key": key,
+                    "art_change_note": res.get("art_change_note", ""),
+                }
+            )
+
+    final_state = load_state(safe_profile)
+    summary = {
+        "synced_at": _utc_now_iso(),
+        "synced": synced,
+        "count": len(synced),
+        "updated_pic_codes": sorted(all_updated_pics),
+        "art_failed_cards": all_art_failures,
+        "substantive_art_changes": substantive_changes,
+    }
+    final_state["last_sync_summary"] = summary
+    sync_user_configs(safe_profile, final_state)
+    save_state(safe_profile, final_state)
+
+    return {
+        "ok": True,
+        **summary,
+        "results": results,
+        "profile_compat_sha256": compute_profile_compat_sha256(
+            list(final_state["subscriptions"].values())
+        ),
+    }
+
+
+def _resolve_subscription_key(state: dict[str, Any], pack_key_str: str) -> str:
+    subs = state.get("subscriptions", {})
+    if pack_key_str in subs:
+        return pack_key_str
+    if "/" not in pack_key_str and "__" in pack_key_str:
+        c_raw, p_raw = pack_key_str.split("__", 1)
+        candidate = pack_key(normalize_id(c_raw), normalize_id(p_raw))
+        if candidate in subs:
+            return candidate
+    if "/" in pack_key_str:
+        c_raw, p_raw = pack_key_str.split("/", 1)
+        candidate = pack_key(normalize_id(c_raw), normalize_id(p_raw))
+        if candidate in subs:
+            return candidate
+    raise KeyError(f"Subscription not found: {pack_key_str}")
+
+
+def _safe_remove_pack_dir(profile: Path, repo_path: str) -> bool:
+    packs_root = (profile / PACKS_DIR_REL).resolve()
+    target = (profile / repo_path.lstrip("./")).resolve()
+    if not target.is_relative_to(packs_root) or target == packs_root:
+        return False
+    if target.is_dir():
+        shutil.rmtree(target)
+        return True
+    return False
+
+
+def _prune_empty_pack_parents(profile: Path) -> None:
+    for rel in (PACKS_DIR_REL, Path("repositories")):
+        p = profile / rel
+        if p.is_dir() and not any(p.iterdir()):
+            p.rmdir()
+
+
+def unsubscribe_pack(
+    profile: Path | str, pack_key_str: str, *, remove_files: bool = True
+) -> dict[str, Any]:
+    """Unsubscribe from a pack and synchronize config/user_configs.json."""
+    safe_profile = ensure_safe_profile(profile)
+    state = load_state(safe_profile)
+    key = _resolve_subscription_key(state, pack_key_str)
+    removed_sub = state["subscriptions"].pop(key)
+
+    removed_dir = False
+    if remove_files and removed_sub.get("repo_path"):
+        removed_dir = _safe_remove_pack_dir(safe_profile, str(removed_sub["repo_path"]))
+        _prune_empty_pack_parents(safe_profile)
+
+    sync_user_configs(safe_profile, state)
+    save_state(safe_profile, state)
+
+    return {
+        "ok": True,
+        "unsubscribed": key,
+        "removed_dir": removed_dir,
+        "profile_compat_sha256": compute_profile_compat_sha256(
+            list(state["subscriptions"].values())
+        ),
+    }
+
+
+def get_status(profile: Path | str) -> dict[str, Any]:
+    """Return profile subscription status, friends, TOFU pins, trusted creators, and compat digest."""
+    safe_profile = ensure_safe_profile(profile)
+    state = load_state(safe_profile)
+    subscriptions = dict(sorted(state.get("subscriptions", {}).items()))
+    friends = dict(sorted(state.get("friends", {}).items()))
+    trusted_creators = dict(sorted(state.get("trusted_creators", {}).items()))
+    compat_sha = compute_profile_compat_sha256(list(subscriptions.values()))
+
+    sub_details: dict[str, Any] = {}
+    for key, sub in subscriptions.items():
+        repo_dir = safe_profile / str(sub.get("repo_path", "")).lstrip("./")
+        sub_details[key] = {
+            **sub,
+            "installed_on_disk": repo_dir.is_dir(),
+        }
+
+    backup_rel = state.get("user_configs_backup") or USER_CONFIGS_BACKUP_REL.as_posix()
+    return {
+        "ok": True,
+        "profile": str(safe_profile),
+        "schema_version": state.get("schema_version", STUDIO_STATE_SCHEMA_VERSION),
+        "profile_compat_sha256": compat_sha,
+        "conflict_policy": state.get("conflict_policy", "auto_remap"),
+        "subscription_count": len(sub_details),
+        "friend_count": len(friends),
+        "trusted_creator_count": len(trusted_creators),
+        "subscriptions": sub_details,
+        "friends": friends,
+        "tofu_pins": dict(sorted(state.get("tofu_pins", {}).items())),
+        "trusted_creators": trusted_creators,
+        "vault_credentials_keys": sorted((state.get("vault_credentials") or {}).keys()),
+        "last_sync_summary": state.get("last_sync_summary"),
+        "user_configs_exists": (safe_profile / USER_CONFIGS_REL).is_file(),
+        "user_configs_backup_exists": (safe_profile / backup_rel).is_file(),
+    }
+
+
+def set_conflict_policy(
+    profile: Path | str,
+    policy: str,
+    manual_overrides: dict[str, Any] | None = None,
+    *,
+    pack_key_str: str | None = None,
+) -> dict[str, Any]:
+    """Set the profile's default conflict resolution policy and optional manual overrides."""
+    if policy not in CONFLICT_POLICIES:
+        raise ValueError(f"policy must be one of {CONFLICT_POLICIES}, got {policy!r}")
+    safe_profile = ensure_safe_profile(profile)
+    state = load_state(safe_profile)
+    state["conflict_policy"] = policy
+    if manual_overrides is not None:
+        if pack_key_str:
+            state["manual_conflict_overrides"][pack_key_str] = dict(manual_overrides)
+        else:
+            state["manual_conflict_overrides"] = dict(manual_overrides)
+    save_state(safe_profile, state)
+    return {
+        "ok": True,
+        "conflict_policy": state["conflict_policy"],
+        "manual_conflict_overrides": state["manual_conflict_overrides"],
+    }
+
+
+def _validate_friend_id(friend_id: str) -> str:
+    norm = normalize_id(friend_id)
+    errors = validate_id(norm, "friend_id")
+    if errors:
+        raise ValueError("; ".join(errors))
+    return norm
+
+
+def add_friend(
+    profile: Path | str,
+    friend_id: str,
+    source: str,
+    pic_url: str | None = None,
+    note: str = "",
+) -> dict[str, Any]:
+    """Register or update a friend ID mapping in config/edopro_studio.json."""
+    safe_profile = ensure_safe_profile(profile)
+    fid = _validate_friend_id(friend_id)
+    cleaned_source = source.strip()
+    if not cleaned_source:
+        raise ValueError("Friend source cannot be empty")
+    normalized_pic = normalize_pic_url(pic_url)
+
+    state = load_state(safe_profile)
+    state["friends"][fid] = {
+        "source": cleaned_source,
+        "pic_url": normalized_pic,
+        "note": note,
+    }
+    save_state(safe_profile, state)
+    return {"ok": True, "friend_id": fid, "friend": state["friends"][fid]}
+
+
+def remove_friend(profile: Path | str, friend_id: str) -> dict[str, Any]:
+    """Remove a friend ID from config/edopro_studio.json."""
+    safe_profile = ensure_safe_profile(profile)
+    state = load_state(safe_profile)
+    friends = state["friends"]
+    target_key = friend_id if friend_id in friends else normalize_id(friend_id)
+    if target_key not in friends:
+        raise KeyError(f"Friend ID not found: {friend_id}")
+    removed = friends.pop(target_key)
+    save_state(safe_profile, state)
+    return {"ok": True, "removed_friend_id": target_key, "friend": removed}
+
+
+def list_friends(profile: Path | str) -> dict[str, Any]:
+    """List registered friend IDs for profile."""
+    safe_profile = ensure_safe_profile(profile)
+    state = load_state(safe_profile)
+    friends = dict(sorted(state.get("friends", {}).items()))
+    return {
+        "ok": True,
+        "profile": str(safe_profile),
+        "count": len(friends),
+        "friends": friends,
+    }
+
+
+def import_friends(
+    profile: Path | str, path_or_url: str, *, http_fn: HttpFn | None = None
+) -> dict[str, Any]:
+    """Import friend definitions from a JSON file or HTTP/HTTPS URL."""
+    safe_profile = ensure_safe_profile(profile)
+    if _is_http_url(path_or_url):
+        payload: Any = json.loads(
+            _http_get_bytes(path_or_url, http_fn=http_fn).decode("utf-8")
+        )
+    else:
+        src_path = Path(path_or_url).expanduser().resolve()
+        if not src_path.is_file():
+            raise FileNotFoundError(f"Friends file not found: {src_path}")
+        payload = json.loads(src_path.read_text(encoding="utf-8"))
+
+    records: list[tuple[str, str, str | None, str]] = []
+    if isinstance(payload, dict):
+        mapping = payload.get("friends") if isinstance(payload.get("friends"), dict) else payload
+        for raw_id, entry in mapping.items():
+            if isinstance(entry, str):
+                records.append((str(raw_id), entry, None, ""))
+            elif isinstance(entry, dict) and entry.get("source"):
+                records.append(
+                    (
+                        str(raw_id),
+                        str(entry["source"]),
+                        entry.get("pic_url"),
+                        str(entry.get("note", "")),
+                    )
+                )
+            else:
+                raise ValueError(f"Invalid friend entry for {raw_id!r}")
+    elif isinstance(payload, list):
+        for item in payload:
+            if not isinstance(item, dict) or not item.get("friend_id") or not item.get("source"):
+                raise ValueError("List entries must contain friend_id and source")
+            records.append(
+                (
+                    str(item["friend_id"]),
+                    str(item["source"]),
+                    item.get("pic_url"),
+                    str(item.get("note", "")),
+                )
+            )
+    else:
+        raise ValueError("Friends import payload must be a JSON object or list")
+
+    state = load_state(safe_profile)
+    imported: list[str] = []
+    for raw_id, src, pic, note in records:
+        fid = _validate_friend_id(raw_id)
+        cleaned_src = src.strip()
+        if not cleaned_src:
+            raise ValueError(f"Empty source for friend_id {raw_id!r}")
+        state["friends"][fid] = {
+            "source": cleaned_src,
+            "pic_url": normalize_pic_url(pic),
+            "note": note,
+        }
+        imported.append(fid)
+
+    save_state(safe_profile, state)
+    return {"ok": True, "imported": sorted(imported), "count": len(imported)}
+
+
+def import_vault_invite(
+    profile: Path | str,
+    invite_code: str,
+    *,
+    pack_key_override: str | None = None,
+) -> dict[str, Any]:
+    """Decode and store an EDOPRO-VAULT-... invite credential for private artwork sync."""
+    safe_profile = ensure_safe_profile(profile)
+    decoded = decode_vault_invite(invite_code)
+    target_key = (pack_key_override or decoded.get("pack_key") or "").strip()
+    if not target_key:
+        raise ValueError("Vault invite does not specify a pack_key; pass pack_key_override")
+
+    state = load_state(safe_profile)
+    state["vault_credentials"][target_key] = {
+        "invite_code": invite_code.strip(),
+        "owner": decoded["owner"],
+        "vault_repo": decoded["vault_repo"],
+        "read_token": decoded["read_token"],
+        "imported_at": _utc_now_iso(),
+    }
+    save_state(safe_profile, state)
+    return {
+        "ok": True,
+        "pack_key": target_key,
+        "owner": decoded["owner"],
+        "vault_repo": decoded["vault_repo"],
+        "has_token": bool(decoded["read_token"]),
+    }
+
+
+def add_trusted_creator(
+    profile: Path | str,
+    creator_id: str,
+    *,
+    display_name: str = "",
+    note: str = "",
+) -> dict[str, Any]:
+    """Add or update a creator in the profile's trusted creators list."""
+    safe_profile = ensure_safe_profile(profile)
+    norm_cid = normalize_id(creator_id)
+    errors = validate_id(norm_cid, "creator_id")
+    if errors:
+        raise ValueError("; ".join(errors))
+
+    state = load_state(safe_profile)
+    entry = {
+        "display_name": display_name.strip() if display_name else norm_cid,
+        "trusted_at": _utc_now_iso(),
+        "note": note,
+    }
+    state["trusted_creators"][norm_cid] = entry
+    save_state(safe_profile, state)
+    return {"ok": True, "creator_id": norm_cid, "trusted_creator": entry}
+
+
+def remove_trusted_creator(profile: Path | str, creator_id: str) -> dict[str, Any]:
+    """Remove a creator from the profile's trusted creators list."""
+    safe_profile = ensure_safe_profile(profile)
+    state = load_state(safe_profile)
+    trusted = state["trusted_creators"]
+    target = creator_id if creator_id in trusted else normalize_id(creator_id)
+    if target not in trusted:
+        raise KeyError(f"Trusted creator not found: {creator_id}")
+    removed = trusted.pop(target)
+    save_state(safe_profile, state)
+    return {"ok": True, "removed_creator_id": target, "trusted_creator": removed}
+
+
+def list_trusted_creators(profile: Path | str) -> dict[str, Any]:
+    """List trusted creators stored in config/edopro_studio.json."""
+    safe_profile = ensure_safe_profile(profile)
+    state = load_state(safe_profile)
+    trusted = dict(sorted((state.get("trusted_creators") or {}).items()))
+    return {
+        "ok": True,
+        "profile": str(safe_profile),
+        "count": len(trusted),
+        "trusted_creators": trusted,
+    }
+
+
+def rollback_all(profile: Path | str) -> dict[str, Any]:
+    """Remove all managed packs, restore pre-Studio user_configs.json, and remove Studio state."""
+    safe_profile = ensure_safe_profile(profile)
+    state_path = safe_profile / STUDIO_STATE_REL
+    state = load_state(safe_profile)
+
+    removed_packs: list[str] = []
+    candidate_paths = set(state.get("managed_repo_paths", []))
+    for sub in state.get("subscriptions", {}).values():
+        if sub.get("repo_path"):
+            candidate_paths.add(str(sub["repo_path"]))
+
+    for repo_path in sorted(candidate_paths):
+        if _safe_remove_pack_dir(safe_profile, repo_path):
+            removed_packs.append(repo_path)
+    _prune_empty_pack_parents(safe_profile)
+
+    backup_rel = state.get("user_configs_backup") or USER_CONFIGS_BACKUP_REL.as_posix()
+    backup_path = safe_profile / backup_rel
+    user_cfg_path = safe_profile / USER_CONFIGS_REL
+    restored_from_backup = False
+    cleaned_user_configs = False
+
+    if backup_path.is_file():
+        user_cfg_path.parent.mkdir(parents=True, exist_ok=True)
+        os.replace(backup_path, user_cfg_path)
+        restored_from_backup = True
+    elif user_cfg_path.is_file():
+        cfg = json.loads(user_cfg_path.read_text(encoding="utf-8"))
+        if isinstance(cfg, dict):
+            managed_paths = {
+                str(p).lstrip("./")
+                for p in (set(state.get("managed_repo_paths", [])) | candidate_paths)
+            }
+            managed_pics = set(state.get("managed_pic_urls", []))
+            if isinstance(cfg.get("repos"), list):
+                cfg["repos"] = [
+                    r
+                    for r in cfg["repos"]
+                    if not (
+                        isinstance(r, dict)
+                        and str(r.get("repo_path", "")).lstrip("./") in managed_paths
+                    )
+                ]
+                if not cfg["repos"]:
+                    cfg.pop("repos", None)
+            if isinstance(cfg.get("urls"), list):
+                cfg["urls"] = [
+                    u
+                    for u in cfg["urls"]
+                    if not (
+                        isinstance(u, dict)
+                        and u.get("type") == "pic"
+                        and u.get("url") in managed_pics
+                    )
+                ]
+                if not cfg["urls"]:
+                    cfg.pop("urls", None)
+            if cfg:
+                _atomic_write_json(user_cfg_path, cfg)
+            else:
+                user_cfg_path.unlink()
+            cleaned_user_configs = True
+
+    removed_state = False
+    if state_path.is_file():
+        state_path.unlink()
+        removed_state = True
+
+    cfg_dir = safe_profile / "config"
+    if cfg_dir.is_dir() and not any(cfg_dir.iterdir()):
+        cfg_dir.rmdir()
+
+    return {
+        "ok": True,
+        "status": "rolled_back",
+        "profile": str(safe_profile),
+        "removed_packs": removed_packs,
+        "restored_user_configs": restored_from_backup,
+        "cleaned_user_configs": cleaned_user_configs,
+        "removed_state": removed_state,
+    }
+
+
+__all__ = [
+    "DEFAULT_VENDOR",
+    "SecurityError",
+    "add_friend",
+    "add_trusted_creator",
+    "get_status",
+    "import_friends",
+    "import_vault_invite",
+    "list_friends",
+    "list_trusted_creators",
+    "load_state",
+    "normalize_pic_url",
+    "remove_friend",
+    "remove_trusted_creator",
+    "resolve_source",
+    "rollback_all",
+    "save_state",
+    "set_conflict_policy",
+    "stage_pack_source",
+    "sync_all",
+    "sync_pack_artwork",
+    "sync_pack_from_source",
+    "sync_user_configs",
+    "unsubscribe_pack",
+]
