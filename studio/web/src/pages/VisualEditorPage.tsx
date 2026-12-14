@@ -2,7 +2,10 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   Blocks,
+  BookOpenText,
   CheckCircle2,
+  Columns3,
+  FileCode2,
   FlaskConical,
   Play,
   Plus,
@@ -22,6 +25,7 @@ import { BlockPalette } from "../components/visual/BlockPalette";
 import { CustomBlockModal } from "../components/visual/CustomBlockModal";
 import {
   blockCanonicalId,
+  buildDefaultStepFromBlock,
   HybridCanvas,
   normalizeInputs,
   updateStepListAt,
@@ -34,12 +38,18 @@ import {
   type VisualValueNode,
 } from "../components/visual/HybridCanvas";
 import { LuaSplitPane } from "../components/visual/LuaSplitPane";
+import {
+  PsctSplitPane,
+  type PsctFallbackHighlight,
+} from "../components/visual/PsctSplitPane";
 
 export interface VisualEditorPageProps {
   onToast?: (kind: "success" | "error" | "info", msg: string) => void;
   activeWorkspaceKey?: string;
   activePasscode?: number;
 }
+
+type EditorViewMode = "three_way" | "psct_visual" | "visual_lua";
 
 interface VerificationResultState {
   ok: boolean;
@@ -271,7 +281,10 @@ const TEST_PRESETS: PresetProgramDef[] = [
   },
 ];
 
-function createEmptyProgram(passcode = 990999001, name = "Custom Test Card"): VisualCardProgram {
+function createEmptyProgram(
+  passcode = 990999001,
+  name = "Custom Test Card"
+): VisualCardProgram {
   return {
     version: 1,
     passcode,
@@ -352,6 +365,11 @@ function normalizeLoadedProgram(
         e.helper_functions && typeof e.helper_functions === "object"
           ? (e.helper_functions as Record<string, string>)
           : undefined,
+      effect_text_psct:
+        typeof e.effect_text_psct === "string" ? e.effect_text_psct : undefined,
+      psct_fallback_highlights: Array.isArray(e.psct_fallback_highlights)
+        ? (e.psct_fallback_highlights as PsctFallbackHighlight[])
+        : undefined,
     };
   });
 
@@ -373,7 +391,67 @@ function normalizeLoadedProgram(
       : undefined,
     prelude_lua:
       typeof raw.prelude_lua === "string" ? raw.prelude_lua : undefined,
+    effect_text_psct:
+      typeof raw.effect_text_psct === "string"
+        ? raw.effect_text_psct
+        : undefined,
+    psct_fallback_highlights: Array.isArray(raw.psct_fallback_highlights)
+      ? (raw.psct_fallback_highlights as PsctFallbackHighlight[])
+      : undefined,
   };
+}
+
+function collectProgramFallbackHighlights(
+  prog: VisualCardProgram,
+  renderedPsct: string
+): PsctFallbackHighlight[] {
+  const out: PsctFallbackHighlight[] = [];
+  let searchFrom = 0;
+
+  const visitSteps = (steps: VisualStep[], defaultLane: VisualLaneKind) => {
+    for (const s of steps) {
+      if (
+        s.block_id === "builtin:psct_fallback" ||
+        s.block_id === "psct_fallback"
+      ) {
+        const clause = String(s.params?.text || "").trim();
+        const lane = String(s.params?.lane || defaultLane);
+        const reason = String(s.params?.reason || "");
+        const suggested = Array.isArray(s.params?.suggested)
+          ? (s.params.suggested as string[])
+          : [];
+        let start: number | undefined;
+        let end: number | undefined;
+        if (clause && renderedPsct) {
+          const idx = renderedPsct.indexOf(clause, searchFrom);
+          if (idx >= 0) {
+            start = idx;
+            end = idx + clause.length;
+            searchFrom = end;
+          }
+        }
+        out.push({ start, end, lane, clause, reason, suggested });
+      }
+      if (s.then_steps) visitSteps(s.then_steps, defaultLane);
+      if (s.else_steps) visitSteps(s.else_steps, defaultLane);
+      if (s.first_steps) visitSteps(s.first_steps, defaultLane);
+      if (s.next_steps) visitSteps(s.next_steps, defaultLane);
+      if (s.steps) visitSteps(s.steps, defaultLane);
+      if (s.options) {
+        for (const o of s.options) {
+          if (o.steps) visitSteps(o.steps, defaultLane);
+        }
+      }
+    }
+  };
+
+  for (const eff of prog.effects) {
+    visitSteps(eff.conditions || [], "conditions");
+    visitSteps(eff.costs || [], "costs");
+    visitSteps(eff.targets || [], "targets");
+    visitSteps(eff.operations || [], "operations");
+  }
+  return out;
 }
 
 function triggerBlockToCategory(shortId: string): EffectCategory {
@@ -383,16 +461,65 @@ function triggerBlockToCategory(shortId: string): EffectCategory {
     case "trap_activate":
       return "activate_trap";
     case "quick_effect":
+    case "trig_chain_activated":
       return "quick";
     case "on_summon_trigger":
+    case "trig_destroyed_battle_or_effect":
+    case "trig_sent_to_gy":
+    case "trig_banished":
+    case "trig_leaves_field":
+    case "trig_attack_declared":
+    case "trig_battle_damage":
+    case "trig_flip_summon":
+    case "trig_phase_start_end":
+    case "trig_card_drawn":
+    case "trig_lingering_end_phase":
       return "trigger_o";
     case "continuous_aura":
       return "continuous";
     case "pendulum_activate":
+    case "proc_pendulum_scales":
       return "pendulum_ignition";
+    case "trap_counter_negate":
+      return "activate_trap";
     default:
       return "ignition";
   }
+}
+
+function inferCardTypeHint(
+  card: CardRecord | null,
+  prog: VisualCardProgram
+): string {
+  if (card && typeof card.type === "number") {
+    if (card.type & 0x4) return "Trap";
+    if (card.type & 0x2) return "Spell";
+    if (card.type & 0x1000000) return "Pendulum Monster";
+    return "Monster";
+  }
+  if (prog.effects.some((e) => e.category === "pendulum_ignition")) {
+    return "Pendulum Monster";
+  }
+  if (prog.effects.some((e) => e.category === "activate_trap")) {
+    return "Trap";
+  }
+  if (prog.effects.some((e) => e.category === "activate_spell")) {
+    return "Spell";
+  }
+  return "Monster";
+}
+
+function findBlockDescriptor(
+  blocks: BlockDescriptor[],
+  blockId: string
+): BlockDescriptor | undefined {
+  const short = blockId.includes(":") ? blockId.split(":", 2)[1] : blockId;
+  return blocks.find(
+    (b) =>
+      blockCanonicalId(b) === blockId ||
+      b.block_id === blockId ||
+      b.short_id === short
+  );
 }
 
 export function VisualEditorPage({
@@ -400,11 +527,17 @@ export function VisualEditorPage({
   activeWorkspaceKey,
   activePasscode,
 }: VisualEditorPageProps): JSX.Element {
-  const [workspacePacks, setWorkspacePacks] = useState<WorkspacePackSummary[]>([]);
-  const [subscribedPacks, setSubscribedPacks] = useState<PackSubscription[]>([]);
-  const [sourceMode, setSourceMode] = useState<"workspace" | "subscribed" | "preset">(
-    "preset"
+  const [viewMode, setViewMode] = useState<EditorViewMode>("three_way");
+
+  const [workspacePacks, setWorkspacePacks] = useState<WorkspacePackSummary[]>(
+    []
   );
+  const [subscribedPacks, setSubscribedPacks] = useState<PackSubscription[]>(
+    []
+  );
+  const [sourceMode, setSourceMode] = useState<
+    "workspace" | "subscribed" | "preset"
+  >("preset");
   const [selectedPackKey, setSelectedPackKey] = useState<string>("");
   const [cardsInPack, setCardsInPack] = useState<CardRecord[]>([]);
   const [selectedPasscode, setSelectedPasscode] = useState<number>(990999001);
@@ -417,26 +550,45 @@ export function VisualEditorPage({
   const [loadingBlocks, setLoadingBlocks] = useState<boolean>(true);
   const [loadingTarget, setLoadingTarget] = useState<boolean>(false);
 
-  const [program, setProgram] = useState<VisualCardProgram>(TEST_PRESETS[0].program);
+  const [program, setProgram] = useState<VisualCardProgram>(
+    TEST_PRESETS[0].program
+  );
   const [activeTarget, setActiveTarget] = useState<ActiveInsertionTarget>({
     effectIndex: 0,
     lane: "operations",
   });
 
+  // PSCT 3-way state
+  const [psctText, setPsctText] = useState<string>("");
+  const [pendulumPsct, setPendulumPsct] = useState<string>("");
+  const [monsterPsct, setMonsterPsct] = useState<string>("");
+  const [psctWarnings, setPsctWarnings] = useState<string[]>([]);
+  const [fallbackHighlights, setFallbackHighlights] = useState<
+    PsctFallbackHighlight[]
+  >([]);
+  const [coverageRatio, setCoverageRatio] = useState<number | null>(null);
+  const [isDirtyPsct, setIsDirtyPsct] = useState<boolean>(false);
+  const [translatingPsct, setTranslatingPsct] = useState<boolean>(false);
+  const [parsingPsct, setParsingPsct] = useState<boolean>(false);
+
+  // Lua 3-way state
   const [luaSource, setLuaSource] = useState<string>("");
   const [derivedBlocks, setDerivedBlocks] = useState<BlockDescriptor[]>([]);
   const [syntaxErrors, setSyntaxErrors] = useState<string[]>([]);
   const [isDirtyLua, setIsDirtyLua] = useState<boolean>(false);
   const [compiling, setCompiling] = useState<boolean>(false);
   const [parsing, setParsing] = useState<boolean>(false);
+
   const [saving, setSaving] = useState<boolean>(false);
   const [verifying, setVerifying] = useState<boolean>(false);
   const [verifyResult, setVerifyResult] =
     useState<VerificationResultState | null>(null);
   const [customModalOpen, setCustomModalOpen] = useState<boolean>(false);
 
-  const compileTimerRef = useRef<number | null>(null);
+  const syncTimerRef = useRef<number | null>(null);
   const skipNextCompileRef = useRef<boolean>(false);
+  const skipNextPsctSyncRef = useRef<boolean>(false);
+  const syncEpochRef = useRef<number>(0);
 
   const toast = useCallback(
     (kind: "success" | "error" | "info", msg: string) => {
@@ -456,7 +608,9 @@ export function VisualEditorPage({
       } catch (err) {
         toast(
           "error",
-          err instanceof Error ? err.message : "Failed to load visual block palette"
+          err instanceof Error
+            ? err.message
+            : "Failed to load visual block palette"
         );
       } finally {
         setLoadingBlocks(false);
@@ -465,20 +619,22 @@ export function VisualEditorPage({
     [toast]
   );
 
-  // Compile Visual Program -> Lua whenever program changes from visual interactions
+  // Compile Visual Program -> Lua
   const compileProgram = useCallback(
-    async (prog: VisualCardProgram, packRef?: string) => {
+    async (prog: VisualCardProgram, packRef?: string, epoch?: number) => {
       setCompiling(true);
       try {
         const res = await studioApi.visualCompile(
           prog as unknown as Record<string, unknown>,
           packRef || undefined
         );
+        if (epoch !== undefined && epoch !== syncEpochRef.current) return;
         setLuaSource(res.lua || "");
         setDerivedBlocks(res.derived_blocks || []);
         setSyntaxErrors(res.syntax_errors || []);
         setIsDirtyLua(false);
       } catch (err) {
+        if (epoch !== undefined && epoch !== syncEpochRef.current) return;
         const msg =
           err instanceof ApiError
             ? err.message
@@ -487,26 +643,245 @@ export function VisualEditorPage({
             : "Compile error";
         setSyntaxErrors([msg]);
       } finally {
-        setCompiling(false);
+        if (epoch === undefined || epoch === syncEpochRef.current) {
+          setCompiling(false);
+        }
       }
     },
     []
   );
 
+  // Translate Visual Program -> PSCT Card Text
+  const translateProgramToPsct = useCallback(
+    async (
+      prog: VisualCardProgram,
+      packRef?: string,
+      card?: CardRecord | null,
+      fallbackRawText?: string,
+      epoch?: number
+    ) => {
+      setTranslatingPsct(true);
+      try {
+        const res = await studioApi.visualToPsct({
+          program: prog as unknown as Record<string, unknown>,
+          pack: packRef || undefined,
+          card: card || undefined,
+        });
+        if (epoch !== undefined && epoch !== syncEpochRef.current) return;
+        const nextText =
+          (res.psct_text || res.psct || res.text || "").trim() ||
+          (fallbackRawText ? fallbackRawText.trim() : "");
+        setPsctText(nextText);
+        setPendulumPsct(
+          typeof res.pendulum_psct === "string" ? res.pendulum_psct : ""
+        );
+        setMonsterPsct(
+          typeof res.monster_psct === "string" ? res.monster_psct : ""
+        );
+        setPsctWarnings(
+          Array.isArray(res.warnings) ? (res.warnings as string[]) : []
+        );
+        const liveFallbacks = collectProgramFallbackHighlights(prog, nextText);
+        setFallbackHighlights(liveFallbacks);
+        setCoverageRatio(liveFallbacks.length === 0 ? 1 : null);
+        setIsDirtyPsct(false);
+      } catch (err) {
+        if (epoch !== undefined && epoch !== syncEpochRef.current) return;
+        const msg =
+          err instanceof Error ? err.message : "PSCT translation failed";
+        setPsctWarnings([msg]);
+      } finally {
+        if (epoch === undefined || epoch === syncEpochRef.current) {
+          setTranslatingPsct(false);
+        }
+      }
+    },
+    []
+  );
+
+  // Visual -> (Lua + PSCT) debounced non-looping synchronization
   useEffect(() => {
-    if (skipNextCompileRef.current) {
-      skipNextCompileRef.current = false;
-      return;
-    }
-    if (compileTimerRef.current) window.clearTimeout(compileTimerRef.current);
+    const runCompile = !skipNextCompileRef.current;
+    const runPsct = !skipNextPsctSyncRef.current;
+    skipNextCompileRef.current = false;
+    skipNextPsctSyncRef.current = false;
+
+    if (!runCompile && !runPsct) return;
+
+    if (syncTimerRef.current) window.clearTimeout(syncTimerRef.current);
     const packArg = sourceMode === "workspace" ? selectedPackKey : undefined;
-    compileTimerRef.current = window.setTimeout(() => {
-      void compileProgram(program, packArg);
+    const epoch = ++syncEpochRef.current;
+
+    syncTimerRef.current = window.setTimeout(() => {
+      if (runCompile) {
+        void compileProgram(program, packArg, epoch);
+      }
+      if (runPsct) {
+        void translateProgramToPsct(
+          program,
+          packArg,
+          activeCard,
+          undefined,
+          epoch
+        );
+      }
     }, 180);
+
     return () => {
-      if (compileTimerRef.current) window.clearTimeout(compileTimerRef.current);
+      if (syncTimerRef.current) window.clearTimeout(syncTimerRef.current);
     };
-  }, [program, sourceMode, selectedPackKey, compileProgram]);
+  }, [
+    program,
+    sourceMode,
+    selectedPackKey,
+    activeCard,
+    compileProgram,
+    translateProgramToPsct,
+  ]);
+
+  // Parse PSCT -> Visual Blocks + Compile Lua (non-looping)
+  const handleParsePsct = useCallback(
+    async (text: string) => {
+      if (!text.trim()) return;
+      setParsingPsct(true);
+      const epoch = ++syncEpochRef.current;
+      try {
+        const packArg =
+          sourceMode === "workspace" ? selectedPackKey : undefined;
+        const cardHint = inferCardTypeHint(activeCard, program);
+        const res = await studioApi.visualFromPsct({
+          psct: text,
+          passcode: program.passcode,
+          name: program.name,
+          card_type_hint: cardHint,
+          pack: packArg,
+          card: activeCard || undefined,
+        });
+        if (epoch !== syncEpochRef.current) return;
+
+        const nextProg = normalizeLoadedProgram(
+          res.program,
+          program.passcode,
+          program.name
+        );
+        const rawHighlights = (res.fallback_highlights ??
+          res.highlights ??
+          nextProg.psct_fallback_highlights ??
+          []) as PsctFallbackHighlight[];
+        const cov =
+          typeof res.coverage_ratio === "number" ? res.coverage_ratio : null;
+
+        skipNextPsctSyncRef.current = true;
+        skipNextCompileRef.current = true;
+        setProgram(nextProg);
+        setFallbackHighlights(rawHighlights);
+        setCoverageRatio(cov);
+        setPsctWarnings(
+          Array.isArray(res.warnings) ? (res.warnings as string[]) : []
+        );
+        setIsDirtyPsct(false);
+        setActiveTarget((prev) => ({
+          effectIndex: Math.min(
+            prev.effectIndex,
+            Math.max(0, nextProg.effects.length - 1)
+          ),
+          lane: prev.lane,
+        }));
+
+        await compileProgram(nextProg, packArg, epoch);
+        toast(
+          rawHighlights.length > 0 ? "info" : "success",
+          rawHighlights.length > 0
+            ? `Parsed PSCT with ${rawHighlights.length} highlighted fallback(s)`
+            : "Parsed PSCT into Visual Blocks & Lua"
+        );
+      } catch (err) {
+        const msg =
+          err instanceof ApiError
+            ? err.message
+            : err instanceof Error
+            ? err.message
+            : "Failed to parse PSCT";
+        setPsctWarnings([msg]);
+        toast("error", msg);
+      } finally {
+        setParsingPsct(false);
+      }
+    },
+    [
+      activeCard,
+      compileProgram,
+      program,
+      selectedPackKey,
+      sourceMode,
+      toast,
+    ]
+  );
+
+  // Parse Lua -> Visual Blocks + Regenerate PSCT (non-looping)
+  const handleParseLua = useCallback(
+    async (luaText: string) => {
+      setParsing(true);
+      const epoch = ++syncEpochRef.current;
+      try {
+        const packArg =
+          sourceMode === "workspace" ? selectedPackKey : undefined;
+        const res = await studioApi.visualParse(luaText, {
+          passcode: program.passcode,
+          name: program.name,
+          pack: packArg,
+        });
+        if (epoch !== syncEpochRef.current) return;
+
+        setSyntaxErrors(res.syntax_errors || []);
+        const nextProg = normalizeLoadedProgram(
+          res.program,
+          program.passcode,
+          program.name
+        );
+        skipNextCompileRef.current = true;
+        skipNextPsctSyncRef.current = true;
+        setProgram(nextProg);
+        setIsDirtyLua(false);
+        setActiveTarget((prev) => ({
+          effectIndex: Math.min(
+            prev.effectIndex,
+            Math.max(0, nextProg.effects.length - 1)
+          ),
+          lane: prev.lane,
+        }));
+
+        await translateProgramToPsct(
+          nextProg,
+          packArg,
+          activeCard,
+          undefined,
+          epoch
+        );
+        toast("info", "Parsed Lua into Visual Blocks & PSCT");
+      } catch (err) {
+        const msg =
+          err instanceof ApiError
+            ? err.message
+            : err instanceof Error
+            ? err.message
+            : "Failed to parse Lua";
+        setSyntaxErrors([msg]);
+        toast("error", msg);
+      } finally {
+        setParsing(false);
+      }
+    },
+    [
+      activeCard,
+      program.name,
+      program.passcode,
+      selectedPackKey,
+      sourceMode,
+      toast,
+      translateProgramToPsct,
+    ]
+  );
 
   const loadCardFromPack = useCallback(
     async (
@@ -517,78 +892,120 @@ export function VisualEditorPage({
     ) => {
       setLoadingTarget(true);
       setVerifyResult(null);
+      const epoch = ++syncEpochRef.current;
       try {
+        let card: CardRecord | null = null;
         if (mode === "workspace") {
           const res = await studioApi.getCard(packKey, passcode);
-          const card = res.card;
-          setActiveCard(card);
-          setSelectedPasscode(card.passcode);
-
-          if (card.visual_program && typeof card.visual_program === "object") {
-            const norm = normalizeLoadedProgram(
-              card.visual_program,
-              card.passcode,
-              card.name
-            );
-            setProgram(norm);
-            setActiveTarget({ effectIndex: 0, lane: "operations" });
-            if (typeof card.lua_source === "string" && card.lua_source.trim()) {
-              skipNextCompileRef.current = true;
-              setLuaSource(card.lua_source);
-              setIsDirtyLua(false);
-            }
-          } else if (
-            typeof card.lua_source === "string" &&
-            card.lua_source.trim()
-          ) {
-            const parsed = await studioApi.visualParse(card.lua_source, {
-              passcode: card.passcode,
-              name: card.name,
-              pack: packKey,
-            });
-            const norm = normalizeLoadedProgram(
-              parsed.program,
-              card.passcode,
-              card.name
-            );
-            skipNextCompileRef.current = true;
-            setProgram(norm);
-            setLuaSource(card.lua_source);
-            setSyntaxErrors(parsed.syntax_errors || []);
-            setIsDirtyLua(false);
-            setActiveTarget({ effectIndex: 0, lane: "operations" });
-          } else {
-            setProgram(createEmptyProgram(card.passcode, card.name));
-            setActiveTarget({ effectIndex: 0, lane: "operations" });
-          }
+          card = res.card;
         } else {
-          const card =
+          card =
             cardList.find((c) => Number(c.passcode) === passcode) ||
             cardList[0] ||
             null;
-          setActiveCard(card);
-          if (card) {
-            setSelectedPasscode(card.passcode);
-            if (
-              typeof card.lua_source === "string" &&
-              card.lua_source.trim()
-            ) {
-              const parsed = await studioApi.visualParse(card.lua_source, {
-                passcode: card.passcode,
-                name: card.name,
-              });
-              skipNextCompileRef.current = true;
-              setProgram(
-                normalizeLoadedProgram(parsed.program, card.passcode, card.name)
-              );
-              setLuaSource(card.lua_source);
-              setSyntaxErrors(parsed.syntax_errors || []);
-              setIsDirtyLua(false);
-            } else {
-              setProgram(createEmptyProgram(card.passcode, card.name));
-            }
-            setActiveTarget({ effectIndex: 0, lane: "operations" });
+        }
+        if (epoch !== syncEpochRef.current) return;
+
+        setActiveCard(card);
+        if (!card) return;
+        setSelectedPasscode(card.passcode);
+
+        const packArg = mode === "workspace" ? packKey : undefined;
+
+        if (card.visual_program && typeof card.visual_program === "object") {
+          const norm = normalizeLoadedProgram(
+            card.visual_program,
+            card.passcode,
+            card.name
+          );
+          const hasLua =
+            typeof card.lua_source === "string" && Boolean(card.lua_source.trim());
+          skipNextCompileRef.current = hasLua;
+          skipNextPsctSyncRef.current = true;
+          setProgram(norm);
+          setActiveTarget({ effectIndex: 0, lane: "operations" });
+          if (hasLua && card.lua_source) {
+            setLuaSource(card.lua_source);
+            setIsDirtyLua(false);
+          } else {
+            await compileProgram(norm, packArg, epoch);
           }
+          await translateProgramToPsct(
+            norm,
+            packArg,
+            card,
+            card.effect_text,
+            epoch
+          );
+        } else if (
+          typeof card.lua_source === "string" &&
+          card.lua_source.trim()
+        ) {
+          const parsed = await studioApi.visualParse(card.lua_source, {
+            passcode: card.passcode,
+            name: card.name,
+            pack: packArg,
+          });
+          if (epoch !== syncEpochRef.current) return;
+          const norm = normalizeLoadedProgram(
+            parsed.program,
+            card.passcode,
+            card.name
+          );
+          skipNextCompileRef.current = true;
+          skipNextPsctSyncRef.current = true;
+          setProgram(norm);
+          setLuaSource(card.lua_source);
+          setSyntaxErrors(parsed.syntax_errors || []);
+          setIsDirtyLua(false);
+          setActiveTarget({ effectIndex: 0, lane: "operations" });
+          await translateProgramToPsct(
+            norm,
+            packArg,
+            card,
+            card.effect_text,
+            epoch
+          );
+        } else if (
+          typeof card.effect_text === "string" &&
+          card.effect_text.trim()
+        ) {
+          const parsed = await studioApi.visualFromPsct({
+            psct: card.effect_text,
+            passcode: card.passcode,
+            name: card.name,
+            card_type_hint: inferCardTypeHint(card, createEmptyProgram()),
+            pack: packArg,
+            card,
+          });
+          if (epoch !== syncEpochRef.current) return;
+          const norm = normalizeLoadedProgram(
+            parsed.program,
+            card.passcode,
+            card.name
+          );
+          const hls = (parsed.fallback_highlights ??
+            parsed.highlights ??
+            norm.psct_fallback_highlights ??
+            []) as PsctFallbackHighlight[];
+          skipNextPsctSyncRef.current = true;
+          skipNextCompileRef.current = true;
+          setProgram(norm);
+          setPsctText(card.effect_text);
+          setFallbackHighlights(hls);
+          setCoverageRatio(
+            typeof parsed.coverage_ratio === "number"
+              ? parsed.coverage_ratio
+              : null
+          );
+          setIsDirtyPsct(false);
+          setActiveTarget({ effectIndex: 0, lane: "operations" });
+          await compileProgram(norm, packArg, epoch);
+        } else {
+          setFallbackHighlights([]);
+          setCoverageRatio(1);
+          setProgram(createEmptyProgram(card.passcode, card.name));
+          setActiveTarget({ effectIndex: 0, lane: "operations" });
         }
       } catch (err) {
         toast(
@@ -599,7 +1016,7 @@ export function VisualEditorPage({
         setLoadingTarget(false);
       }
     },
-    [toast]
+    [compileProgram, toast, translateProgramToPsct]
   );
 
   const selectPackSource = useCallback(
@@ -626,7 +1043,10 @@ export function VisualEditorPage({
             await loadCardFromPack("workspace", packKey, targetCode, cards);
           } else {
             setActiveCard(null);
-            setProgram(createEmptyProgram(990999001, `${packKey} Draft Card`));
+            setFallbackHighlights([]);
+            setProgram(
+              createEmptyProgram(990999001, `${packKey} Draft Card`)
+            );
           }
         } else {
           await loadBlocks();
@@ -697,50 +1117,6 @@ export function VisualEditorPage({
     };
   }, [activeWorkspaceKey, activePasscode, loadBlocks, selectPackSource]);
 
-  const handleParseLua = useCallback(
-    async (luaText: string) => {
-      setParsing(true);
-      try {
-        const packArg =
-          sourceMode === "workspace" ? selectedPackKey : undefined;
-        const res = await studioApi.visualParse(luaText, {
-          passcode: program.passcode,
-          name: program.name,
-          pack: packArg,
-        });
-        setSyntaxErrors(res.syntax_errors || []);
-        const nextProg = normalizeLoadedProgram(
-          res.program,
-          program.passcode,
-          program.name
-        );
-        skipNextCompileRef.current = true;
-        setProgram(nextProg);
-        setIsDirtyLua(false);
-        setActiveTarget((prev) => ({
-          effectIndex: Math.min(
-            prev.effectIndex,
-            Math.max(0, nextProg.effects.length - 1)
-          ),
-          lane: prev.lane,
-        }));
-        toast("info", "Parsed Lua into visual blocks");
-      } catch (err) {
-        const msg =
-          err instanceof ApiError
-            ? err.message
-            : err instanceof Error
-            ? err.message
-            : "Failed to parse Lua";
-        setSyntaxErrors([msg]);
-        toast("error", msg);
-      } finally {
-        setParsing(false);
-      }
-    },
-    [program.name, program.passcode, selectedPackKey, sourceMode, toast]
-  );
-
   const handleAddEffect = useCallback(
     (category: EffectCategory = "ignition") => {
       const nextIdx = program.effects.length;
@@ -754,7 +1130,9 @@ export function VisualEditorPage({
         description_index: category === "custom" ? null : Math.min(15, nextIdx),
         category,
         range:
-          category === "ignition" || category === "quick" || category === "continuous"
+          category === "ignition" ||
+          category === "quick" ||
+          category === "continuous"
             ? "LOCATION_MZONE"
             : category === "pendulum_ignition"
             ? "LOCATION_PZONE"
@@ -817,7 +1195,9 @@ export function VisualEditorPage({
               ? ""
               : "LOCATION_MZONE",
           opt:
-            defaults.opt === "hard" || defaults.opt === "soft" || defaults.opt === "none"
+            defaults.opt === "hard" ||
+            defaults.opt === "soft" ||
+            defaults.opt === "none"
               ? defaults.opt
               : "soft",
           count: typeof defaults.count === "number" ? defaults.count : 1,
@@ -867,7 +1247,7 @@ export function VisualEditorPage({
         targetEffIdx = 0;
       }
 
-      // 2. Expression / ValueNode -> add to active effect's Blender value_nodes
+      // 2. Expression / Filter / ValueNode -> add to active effect's Blender value_nodes
       if (blk.category === "expression" || blk.shape === "value_expr") {
         const kind = blk.short_id || blk.block_id;
         const eff = baseEffects[targetEffIdx] || baseEffects[0];
@@ -879,7 +1259,8 @@ export function VisualEditorPage({
           node_id: `${prefix}_${i}`,
           kind,
           block_id: canonicalId,
-          params: defaults,
+          params:
+            kind === "filter_pipeline" ? { combinator: "and" } : defaults,
         };
         baseEffects[targetEffIdx] = {
           ...eff,
@@ -890,14 +1271,20 @@ export function VisualEditorPage({
       }
 
       // 3. Custom Mechanic / Modifier (e.g. ROES Undying, Mantle, Seal, Transcendent)
+      const sid = blk.short_id || blk.block_id.replace(/^builtin:/, "");
+      const semCat = String(
+        (blk as { semantic_category?: unknown }).semantic_category || blk.category
+      );
       if (
         (blk.category === "custom_mechanic" || blk.category === "modifier") &&
-        blk.short_id !== "raw_lua"
+        sid !== "raw_lua" &&
+        sid !== "psct_fallback" &&
+        semCat !== "fallback"
       ) {
         const existingCustomIdx = baseEffects.findIndex(
           (e) => e.category === "custom"
         );
-        const step: VisualStep = { block_id: canonicalId, params: defaults };
+        const step: VisualStep = buildDefaultStepFromBlock(blk);
         const helperMod = (blk as { helper_module?: unknown }).helper_module;
         const nextHelpers =
           typeof helperMod === "string" &&
@@ -950,26 +1337,8 @@ export function VisualEditorPage({
         return;
       }
 
-      // 4. Linear / Branch / Condition / Cost / Target / Action step
-      const newStep: VisualStep = {
-        block_id: canonicalId,
-        params: defaults,
-      };
-      if (blk.short_id === "branch_if") {
-        newStep.condition_socket = {
-          block_id: "builtin:cond_phase_main",
-          params: {},
-        };
-        newStep.then_steps = [];
-        newStep.else_steps = [];
-      } else if (blk.short_id === "player_choice") {
-        newStep.options = [
-          { prompt_idx: 1, label: "Option 1", steps: [] },
-          { prompt_idx: 2, label: "Option 2", steps: [] },
-        ];
-      } else if (blk.short_id === "for_each_matching") {
-        newStep.steps = [];
-      }
+      // 4. Linear / Branch / Conjunction / Condition / Cost / Target / Action / Fallback step
+      const newStep = buildDefaultStepFromBlock(blk);
 
       let targetLane: VisualLaneKind = activeTarget.lane;
       let branchPath = activeTarget.branchPath;
@@ -982,7 +1351,14 @@ export function VisualEditorPage({
       } else if (blk.category === "target") {
         targetLane = "targets";
         branchPath = undefined;
-      } else if (targetLane !== "operations" && blk.short_id !== "raw_lua") {
+      } else if (sid === "psct_fallback" || semCat === "fallback") {
+        newStep.params = {
+          text: "draw 1 card",
+          lane: targetLane,
+          reason: "Inserted PSCT fallback fragment",
+          suggested: ["builtin:act_draw_cards"],
+        };
+      } else if (targetLane !== "operations" && sid !== "raw_lua") {
         targetLane = "operations";
         branchPath = undefined;
       }
@@ -1004,12 +1380,120 @@ export function VisualEditorPage({
     [activeTarget, program.effects, program.helpers]
   );
 
+  // Replace a fallback directly from PsctSplitPane suggestion chip
+  const handleReplaceFallbackFromPsct = useCallback(
+    (hl: PsctFallbackHighlight, suggestedBlockId: string) => {
+      const targetClause = (hl.clause || hl.text || "").trim();
+      const targetBlk = findBlockDescriptor(blocks, suggestedBlockId);
+      let replaced = false;
+
+      const replaceInSteps = (steps: VisualStep[]): VisualStep[] =>
+        steps.map((s) => {
+          if (
+            !replaced &&
+            (s.block_id === "builtin:psct_fallback" ||
+              s.block_id === "psct_fallback") &&
+            (!targetClause ||
+              String(s.params?.text || "").trim() === targetClause)
+          ) {
+            replaced = true;
+            return targetBlk
+              ? buildDefaultStepFromBlock(targetBlk, s.conjunction)
+              : {
+                  block_id: suggestedBlockId,
+                  params: {},
+                  ...(s.conjunction ? { conjunction: s.conjunction } : {}),
+                };
+          }
+          const copy: VisualStep = { ...s };
+          if (copy.then_steps) copy.then_steps = replaceInSteps(copy.then_steps);
+          if (copy.else_steps) copy.else_steps = replaceInSteps(copy.else_steps);
+          if (copy.first_steps) {
+            copy.first_steps = replaceInSteps(copy.first_steps);
+          }
+          if (copy.next_steps) copy.next_steps = replaceInSteps(copy.next_steps);
+          if (copy.steps) copy.steps = replaceInSteps(copy.steps);
+          if (copy.options) {
+            copy.options = copy.options.map((o) => ({
+              ...o,
+              steps: replaceInSteps(o.steps || []),
+            }));
+          }
+          return copy;
+        });
+
+      const nextEffects = program.effects.map((eff) => ({
+        ...eff,
+        conditions: replaceInSteps(eff.conditions || []),
+        costs: replaceInSteps(eff.costs || []),
+        targets: replaceInSteps(eff.targets || []),
+        operations: replaceInSteps(eff.operations || []),
+      }));
+
+      if (replaced) {
+        setProgram((prev) => ({ ...prev, effects: nextEffects }));
+        toast(
+          "success",
+          `Replaced fallback with ${
+            targetBlk ? targetBlk.name || targetBlk.label : suggestedBlockId
+          }`
+        );
+      } else {
+        toast("info", "Fallback block not found in current visual graph");
+      }
+    },
+    [blocks, program.effects, toast]
+  );
+
+  const handleCopyPsctToCard = useCallback(
+    async (text: string) => {
+      if (sourceMode === "workspace" && selectedPackKey && activeCard) {
+        try {
+          await studioApi.updateCard(selectedPackKey, activeCard.passcode, {
+            effect_text: text,
+          });
+          setActiveCard((prev) =>
+            prev ? { ...prev, effect_text: text } : prev
+          );
+          toast(
+            "success",
+            `Updated Card Form effect_text for ${activeCard.name}`
+          );
+          return;
+        } catch (err) {
+          toast(
+            "error",
+            err instanceof Error
+              ? err.message
+              : "Failed to update workspace card effect_text"
+          );
+          return;
+        }
+      }
+      try {
+        await navigator.clipboard.writeText(text);
+      } catch {
+        // Ignore clipboard errors in headless environments
+      }
+      toast(
+        "info",
+        "Copied PSCT text (select a Workspace Pack card to save directly into Card Form)"
+      );
+    },
+    [activeCard, selectedPackKey, sourceMode, toast]
+  );
+
   const handleVerifyInEngine = async () => {
     setVerifying(true);
     setVerifyResult(null);
     try {
       const cardPayload: Partial<CardRecord> = activeCard
-        ? { ...activeCard, passcode: program.passcode, name: program.name }
+        ? {
+            ...activeCard,
+            passcode: program.passcode,
+            name: program.name,
+            effect_text: psctText || activeCard.effect_text || "",
+          }
         : {
             passcode: program.passcode || 990999001,
             name: program.name || "Visual Test Card",
@@ -1019,7 +1503,7 @@ export function VisualEditorPage({
             level: 4,
             race: 1,
             attribute: 1,
-            effect_text: "",
+            effect_text: psctText || "",
           };
 
       const res = await studioApi.verifyCard({
@@ -1093,13 +1577,24 @@ export function VisualEditorPage({
         selectedPackKey,
         activeCard.passcode,
         {
+          effect_text: psctText,
           visual_program: program as unknown as Record<string, unknown>,
         },
         luaSource
       );
+      setActiveCard((prev) =>
+        prev
+          ? {
+              ...prev,
+              effect_text: psctText,
+              visual_program: program as unknown as Record<string, unknown>,
+              lua_source: luaSource,
+            }
+          : prev
+      );
       toast(
         "success",
-        `Saved Lua & visual graph for ${activeCard.name} (${activeCard.passcode})`
+        `Saved PSCT, Lua & visual graph for ${activeCard.name} (${activeCard.passcode})`
       );
     } catch (err) {
       toast(
@@ -1117,6 +1612,8 @@ export function VisualEditorPage({
     setSelectedPresetId(preset.id);
     setActiveCard(null);
     setVerifyResult(null);
+    setFallbackHighlights([]);
+    setCoverageRatio(1);
     setProgram(preset.program);
     setActiveTarget({ effectIndex: 0, lane: "operations" });
     toast("info", "Loaded quick test visual program");
@@ -1141,16 +1638,47 @@ export function VisualEditorPage({
           <h1 className="page-title" style={{ fontSize: 20 }}>
             <Blocks size={20} color="var(--accent-cyan)" />
             <span>Visual Effect Studio</span>
-            <span className="badge badge-cyan">Hybrid Scratch + Nodes</span>
+            <span className="badge badge-cyan">3-Way PSCT ↔ Nodes ↔ Lua</span>
           </h1>
           <p className="ve-topbar-sub">
-            Stack PSCT Scratch lanes, wire Blender value &amp; branch nodes, and
-            live-sync bidirectional YGOPro Lua with 1-click{" "}
-            <span className="mono">ocgcore</span> verification.
+            Live-sync PSCT card text, Scratch + Blender nodes (150+ blocks), and
+            YGOPro Lua with 1-click <span className="mono">ocgcore</span>{" "}
+            verification.
           </p>
         </div>
 
         <div className="ve-topbar-controls">
+          {/* 3-Way View Mode Switcher */}
+          <div className="ve-view-switcher" role="group" aria-label="Editor View Mode">
+            <button
+              type="button"
+              className={`ve-view-btn ${viewMode === "three_way" ? "is-active" : ""}`}
+              onClick={() => setViewMode("three_way")}
+              title="Show PSCT + Visual Canvas + Lua simultaneously"
+            >
+              <Columns3 size={12} />
+              <span>3-Way (PSCT + Visual + Lua)</span>
+            </button>
+            <button
+              type="button"
+              className={`ve-view-btn ${viewMode === "psct_visual" ? "is-active" : ""}`}
+              onClick={() => setViewMode("psct_visual")}
+              title="Show PSCT + Visual Canvas"
+            >
+              <BookOpenText size={12} />
+              <span>PSCT + Visual</span>
+            </button>
+            <button
+              type="button"
+              className={`ve-view-btn ${viewMode === "visual_lua" ? "is-active" : ""}`}
+              onClick={() => setViewMode("visual_lua")}
+              title="Show Visual Canvas + Lua"
+            >
+              <FileCode2 size={12} />
+              <span>Visual + Lua</span>
+            </button>
+          </div>
+
           {/* Source / Pack Selector */}
           <select
             className="select ve-top-select"
@@ -1169,6 +1697,8 @@ export function VisualEditorPage({
                   setSelectedPresetId(found.id);
                   setActiveCard(null);
                   setVerifyResult(null);
+                  setFallbackHighlights([]);
+                  setCoverageRatio(1);
                   setProgram(found.program);
                   setActiveTarget({ effectIndex: 0, lane: "operations" });
                 }
@@ -1263,9 +1793,7 @@ export function VisualEditorPage({
             ) : (
               <Play size={13} />
             )}
-            <span>
-              {verifying ? "Verifying..." : "Verify in ocgcore"}
-            </span>
+            <span>{verifying ? "Verifying..." : "Verify in ocgcore"}</span>
           </button>
 
           <button
@@ -1274,14 +1802,14 @@ export function VisualEditorPage({
             disabled={saving || !canSaveWorkspace}
             title={
               canSaveWorkspace
-                ? "Save c<passcode>.lua and visual_program to workspace"
+                ? "Save PSCT effect_text, c<passcode>.lua, and visual_program to workspace"
                 : "Select a Workspace Pack card to save directly"
             }
             onClick={() => void handleSaveToWorkspace()}
           >
             <Save size={13} />
             <span>
-              {saving ? "Saving..." : "Save Script & Visual Graph"}
+              {saving ? "Saving..." : "Save PSCT, Lua & Graph"}
             </span>
           </button>
         </div>
@@ -1302,13 +1830,21 @@ export function VisualEditorPage({
           />
           <span className="badge mono">id: {program.passcode}</span>
           {sourceMode === "workspace" ? (
-            <span className="badge badge-emerald">Workspace: {selectedPackKey}</span>
+            <span className="badge badge-emerald">
+              Workspace: {selectedPackKey}
+            </span>
           ) : sourceMode === "subscribed" ? (
             <span className="badge badge-amber">
               Read-only Pack ({selectedPackKey})
             </span>
           ) : (
             <span className="badge badge-cyan">Sandbox Preset</span>
+          )}
+          {fallbackHighlights.length > 0 && (
+            <span className="badge ve-badge-fallback">
+              <AlertTriangle size={11} />
+              <span>{fallbackHighlights.length} PSCT Fallback(s)</span>
+            </span>
           )}
         </div>
 
@@ -1339,8 +1875,8 @@ export function VisualEditorPage({
         )}
       </div>
 
-      {/* Main 3-Pane IDE Grid: Left Palette | Center Hybrid Canvas | Right Lua Split-Pane */}
-      <div className="ve-workspace-grid">
+      {/* Main 3-Way IDE Grid */}
+      <div className={`ve-workspace-grid ve-grid-${viewMode}`}>
         <BlockPalette
           blocks={blocks}
           activeTarget={activeTarget}
@@ -1349,6 +1885,29 @@ export function VisualEditorPage({
           onOpenCustomBlockModal={() => setCustomModalOpen(true)}
           loading={loadingBlocks}
         />
+
+        {viewMode === "psct_visual" && (
+          <PsctSplitPane
+            psctText={psctText}
+            onChangePsct={(next) => {
+              setPsctText(next);
+              setIsDirtyPsct(true);
+            }}
+            onParsePsct={handleParsePsct}
+            onCopyPsctToCard={handleCopyPsctToCard}
+            fallbackHighlights={fallbackHighlights}
+            blocks={blocks}
+            coverageRatio={coverageRatio}
+            pendulumPsct={pendulumPsct}
+            monsterPsct={monsterPsct}
+            warnings={psctWarnings}
+            translating={translatingPsct}
+            parsing={parsingPsct}
+            isDirtyPsct={isDirtyPsct}
+            canSaveToCard={canSaveWorkspace}
+            onReplaceSuggestedBlock={handleReplaceFallbackFromPsct}
+          />
+        )}
 
         <HybridCanvas
           program={program}
@@ -1359,21 +1918,63 @@ export function VisualEditorPage({
           onAddEffect={handleAddEffect}
         />
 
-        <LuaSplitPane
-          luaSource={luaSource}
-          onChangeLua={(next) => {
-            setLuaSource(next);
-            setIsDirtyLua(true);
-          }}
-          onParseLua={handleParseLua}
-          helpers={program.helpers}
-          derivedBlocks={derivedBlocks}
-          syntaxErrors={syntaxErrors}
-          engineErrors={verifyResult?.errors || []}
-          compiling={compiling}
-          parsing={parsing}
-          isDirtyLua={isDirtyLua}
-        />
+        {viewMode === "three_way" && (
+          <div className="ve-right-dual-stack">
+            <PsctSplitPane
+              psctText={psctText}
+              onChangePsct={(next) => {
+                setPsctText(next);
+                setIsDirtyPsct(true);
+              }}
+              onParsePsct={handleParsePsct}
+              onCopyPsctToCard={handleCopyPsctToCard}
+              fallbackHighlights={fallbackHighlights}
+              blocks={blocks}
+              coverageRatio={coverageRatio}
+              pendulumPsct={pendulumPsct}
+              monsterPsct={monsterPsct}
+              warnings={psctWarnings}
+              translating={translatingPsct}
+              parsing={parsingPsct}
+              isDirtyPsct={isDirtyPsct}
+              canSaveToCard={canSaveWorkspace}
+              onReplaceSuggestedBlock={handleReplaceFallbackFromPsct}
+            />
+            <LuaSplitPane
+              luaSource={luaSource}
+              onChangeLua={(next) => {
+                setLuaSource(next);
+                setIsDirtyLua(true);
+              }}
+              onParseLua={handleParseLua}
+              helpers={program.helpers}
+              derivedBlocks={derivedBlocks}
+              syntaxErrors={syntaxErrors}
+              engineErrors={verifyResult?.errors || []}
+              compiling={compiling}
+              parsing={parsing}
+              isDirtyLua={isDirtyLua}
+            />
+          </div>
+        )}
+
+        {viewMode === "visual_lua" && (
+          <LuaSplitPane
+            luaSource={luaSource}
+            onChangeLua={(next) => {
+              setLuaSource(next);
+              setIsDirtyLua(true);
+            }}
+            onParseLua={handleParseLua}
+            helpers={program.helpers}
+            derivedBlocks={derivedBlocks}
+            syntaxErrors={syntaxErrors}
+            engineErrors={verifyResult?.errors || []}
+            compiling={compiling}
+            parsing={parsing}
+            isDirtyLua={isDirtyLua}
+          />
+        )}
       </div>
 
       <CustomBlockModal
@@ -1435,10 +2036,47 @@ const VISUAL_EDITOR_CSS = `
   gap: 8px;
 }
 
+.ve-view-switcher {
+  display: inline-flex;
+  align-items: center;
+  background: var(--bg-input);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  padding: 2px;
+  gap: 2px;
+}
+
+.ve-view-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 9px;
+  border-radius: 4px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 120ms ease, color 120ms ease, border-color 120ms ease;
+}
+
+.ve-view-btn:hover {
+  color: var(--text-primary);
+  background: var(--bg-hover);
+}
+
+.ve-view-btn.is-active {
+  background: var(--accent-cyan-dim);
+  border-color: var(--accent-cyan-border);
+  color: var(--accent-cyan);
+  font-weight: 600;
+}
+
 .ve-top-select {
   width: auto;
-  min-width: 195px;
-  max-width: 265px;
+  min-width: 185px;
+  max-width: 250px;
   padding: 6px 10px;
   font-size: 12px;
 }
@@ -1517,12 +2155,46 @@ const VISUAL_EDITOR_CSS = `
   opacity: 0.85;
 }
 
-/* 3-Pane Grid */
+.ve-badge-fallback {
+  background: rgba(245, 158, 11, 0.18);
+  border: 1px dashed var(--accent-amber);
+  color: #fbbf24;
+}
+
+/* 3-Way / 2-Way IDE Grids */
 .ve-workspace-grid {
   display: grid;
-  grid-template-columns: 270px minmax(420px, 1.35fr) minmax(350px, 1fr);
   gap: 12px;
   align-items: start;
+}
+
+.ve-grid-three_way {
+  grid-template-columns: 248px minmax(400px, 1.25fr) minmax(350px, 1fr);
+}
+
+.ve-grid-psct_visual {
+  grid-template-columns: 255px minmax(330px, 0.95fr) minmax(420px, 1.35fr);
+}
+
+.ve-grid-visual_lua {
+  grid-template-columns: 265px minmax(420px, 1.35fr) minmax(350px, 1fr);
+}
+
+.ve-right-dual-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+  position: sticky;
+  top: 12px;
+  max-height: calc(100vh - 190px);
+  overflow-y: auto;
+}
+
+.ve-right-dual-stack .ve-psct-pane,
+.ve-right-dual-stack .ve-lua-pane {
+  position: static;
+  max-height: none;
 }
 
 /* Block Palette */
@@ -1532,10 +2204,11 @@ const VISUAL_EDITOR_CSS = `
   border-radius: var(--radius-lg);
   display: flex;
   flex-direction: column;
-  max-height: calc(100vh - 210px);
+  max-height: calc(100vh - 190px);
   position: sticky;
   top: 12px;
   overflow: hidden;
+  min-width: 0;
 }
 
 .ve-palette-head {
@@ -1594,12 +2267,12 @@ const VISUAL_EDITOR_CSS = `
 }
 
 .ve-filter-pill {
-  padding: 3px 7px;
+  padding: 2px 7px;
   border-radius: 999px;
   border: 1px solid var(--border-subtle);
   background: var(--bg-input);
   color: var(--text-secondary);
-  font-size: 11px;
+  font-size: 10.5px;
   cursor: pointer;
 }
 
@@ -1615,13 +2288,13 @@ const VISUAL_EDITOR_CSS = `
   padding: 10px;
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 10px;
 }
 
 .ve-palette-group {
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 5px;
 }
 
 .ve-palette-group-hdr {
@@ -1631,9 +2304,23 @@ const VISUAL_EDITOR_CSS = `
   font-size: 11px;
   font-weight: 600;
   text-transform: uppercase;
-  letter-spacing: 0.05em;
+  letter-spacing: 0.04em;
   color: var(--text-secondary);
-  padding: 2px 4px;
+  padding: 3px 4px;
+}
+
+.ve-group-toggle {
+  width: 100%;
+  background: transparent;
+  border: none;
+  border-radius: 4px;
+  cursor: pointer;
+  text-align: left;
+}
+
+.ve-group-toggle:hover {
+  background: rgba(255, 255, 255, 0.04);
+  color: var(--text-primary);
 }
 
 .ve-group-pack {
@@ -1643,13 +2330,14 @@ const VISUAL_EDITOR_CSS = `
 .ve-group-hdr-left {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
 }
 
 .ve-group-dot {
   width: 7px;
   height: 7px;
   border-radius: 999px;
+  flex-shrink: 0;
 }
 
 .ve-group-count {
@@ -1686,6 +2374,11 @@ const VISUAL_EDITOR_CSS = `
 
 .ve-palette-item.is-pack {
   border-left: 3px solid var(--accent-cyan);
+}
+
+.ve-palette-item.is-fallback-item {
+  border: 1px dashed var(--accent-amber-border);
+  background: rgba(245, 158, 11, 0.06);
 }
 
 .ve-palette-item-top {
@@ -1742,6 +2435,7 @@ const VISUAL_EDITOR_CSS = `
   display: flex;
   flex-direction: column;
   gap: 12px;
+  min-width: 0;
 }
 
 .ve-canvas-toolbar {
@@ -1943,6 +2637,304 @@ const VISUAL_EDITOR_CSS = `
 }
 .ve-scratch-block.ve-block-raw {
   border-left: 4px solid var(--accent-amber);
+}
+
+/* Highlighted In-Place PSCT Fallback Block */
+.ve-scratch-block.ve-block-psct-fallback {
+  border: 2px dashed #f59e0b;
+  background: linear-gradient(
+    135deg,
+    rgba(245, 158, 11, 0.14),
+    rgba(245, 158, 11, 0.04) 55%,
+    var(--bg-panel)
+  );
+  box-shadow: 0 0 14px rgba(245, 158, 11, 0.22), inset 0 0 0 1px rgba(245, 158, 11, 0.16);
+}
+
+.ve-fallback-lane-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  background: rgba(245, 158, 11, 0.2);
+  border: 1px dashed rgba(245, 158, 11, 0.6);
+  color: #fbbf24;
+}
+
+.ve-fallback-clause-box {
+  background: rgba(8, 12, 19, 0.72);
+  border: 1px dashed rgba(245, 158, 11, 0.4);
+  border-radius: 5px;
+  padding: 4px 8px;
+}
+
+.ve-fallback-clause-input {
+  width: 100%;
+  background: transparent;
+  border: none;
+  color: #fde68a;
+  font-size: 12px;
+  font-style: italic;
+  outline: none;
+}
+
+.ve-fallback-reason-line {
+  font-size: 11px;
+  color: #fcd34d;
+  opacity: 0.88;
+}
+
+.ve-fallback-replace-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.ve-replace-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 9px;
+  border-radius: 5px;
+  border: 1px solid var(--accent-cyan-border);
+  background: var(--accent-cyan-dim);
+  color: var(--accent-cyan);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.ve-replace-chip:hover {
+  background: rgba(34, 211, 238, 0.22);
+}
+
+.ve-convert-lua-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 9px;
+  border-radius: 5px;
+  border: 1px solid var(--accent-amber-border);
+  background: var(--accent-amber-dim);
+  color: #fbbf24;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.ve-convert-lua-chip:hover {
+  background: rgba(245, 158, 11, 0.25);
+}
+
+/* PSCT Conjunction Badges & Wrappers */
+.ve-step-conj-divider {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 2px 4px;
+}
+
+.ve-conj-line {
+  flex: 1;
+  height: 1px;
+  background: linear-gradient(90deg, transparent, rgba(168, 85, 247, 0.45), transparent);
+}
+
+.ve-conj-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 8px;
+  border-radius: 999px;
+  background: rgba(168, 85, 247, 0.16);
+  border: 1px solid rgba(168, 85, 247, 0.45);
+  color: #d8b4fe;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+}
+
+.ve-conj-mini-select {
+  background: var(--bg-input);
+  border: 1px solid var(--border-subtle);
+  border-radius: 4px;
+  padding: 1px 5px;
+  font-size: 10px;
+  color: var(--text-secondary);
+  outline: none;
+}
+
+.ve-branch-conjunction {
+  border-top: 3px solid #a855f7;
+}
+
+.ve-branch-conj-slot {
+  border-top: 2px solid rgba(168, 85, 247, 0.55);
+}
+
+.ve-tag-conj-a {
+  background: rgba(34, 211, 238, 0.14);
+  color: var(--accent-cyan);
+}
+
+.ve-tag-conj-b {
+  background: rgba(168, 85, 247, 0.18);
+  color: #d8b4fe;
+}
+
+.ve-conj-bridge {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 2px 0;
+}
+
+.ve-conj-bridge-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.ve-conj-choice-pill {
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid rgba(168, 85, 247, 0.35);
+  background: var(--bg-input);
+  color: var(--text-secondary);
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  cursor: pointer;
+}
+
+.ve-conj-choice-pill.is-active {
+  background: rgba(168, 85, 247, 0.24);
+  border-color: #a855f7;
+  color: #e9d5ff;
+}
+
+/* Filter Pipeline Builder */
+.ve-add-filter-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: 4px;
+  border: 1px solid var(--accent-cyan-border);
+  background: var(--accent-cyan-dim);
+  color: var(--accent-cyan);
+  font-size: 10.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.ve-filter-builder {
+  border: 1px solid rgba(34, 211, 238, 0.28);
+  border-radius: 6px;
+  background: rgba(8, 12, 19, 0.68);
+  padding: 6px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.ve-filter-builder-hdr {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 7px;
+}
+
+.ve-filter-toggle-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  background: transparent;
+  border: none;
+  color: var(--accent-cyan);
+  font-size: 11px;
+  font-weight: 700;
+  cursor: pointer;
+  padding: 0;
+}
+
+.ve-filter-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.ve-filter-chip {
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(34, 211, 238, 0.12);
+  border: 1px solid rgba(34, 211, 238, 0.3);
+  color: #a5f3fc;
+  font-size: 10px;
+  font-family: var(--font-mono);
+}
+
+.ve-filter-chip-empty {
+  font-size: 10.5px;
+  color: var(--text-muted);
+}
+
+.ve-filter-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(130px, 1fr));
+  gap: 6px;
+  padding-top: 4px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.ve-filter-field {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-size: 10px;
+  color: var(--text-muted);
+}
+
+.ve-filter-field .ve-pill-select,
+.ve-filter-field .ve-pill-input {
+  width: 100%;
+}
+
+.ve-comb-pills {
+  display: inline-flex;
+  gap: 3px;
+}
+
+.ve-comb-pill {
+  flex: 1;
+  padding: 2px 5px;
+  border-radius: 4px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-input);
+  color: var(--text-secondary);
+  font-size: 10px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.ve-comb-pill.is-active {
+  background: var(--accent-cyan-dim);
+  border-color: var(--accent-cyan-border);
+  color: var(--accent-cyan);
+}
+
+.ve-range-pair {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.ve-range-pair .ve-pill-num {
+  width: 100%;
+  min-width: 44px;
 }
 
 .ve-block-head {
@@ -2332,6 +3324,10 @@ const VISUAL_EDITOR_CSS = `
   user-select: none;
 }
 
+.ve-blender-node-wide {
+  width: 318px;
+}
+
 .ve-blender-node:active {
   cursor: grabbing;
 }
@@ -2415,6 +3411,183 @@ const VISUAL_EDITOR_CSS = `
   z-index: 3;
 }
 
+/* PSCT Split Pane */
+.ve-psct-pane {
+  background: var(--bg-panel);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-lg);
+  display: flex;
+  flex-direction: column;
+  position: sticky;
+  top: 12px;
+  max-height: calc(100vh - 190px);
+  overflow: hidden;
+  min-width: 0;
+}
+
+.ve-psct-editor-wrap {
+  position: relative;
+  min-height: 175px;
+  max-height: 290px;
+  background: #090d16;
+  overflow: hidden;
+}
+
+.ve-psct-backdrop,
+.ve-psct-textarea {
+  font-family: var(--font-sans);
+  font-size: 12.5px;
+  line-height: 1.55;
+  padding: 10px 12px;
+  margin: 0;
+  border: none;
+  width: 100%;
+  height: 100%;
+  min-height: 175px;
+  white-space: pre-wrap;
+  word-wrap: break-word;
+  overflow-wrap: break-word;
+  overflow-y: auto;
+  letter-spacing: normal;
+}
+
+.ve-psct-backdrop {
+  position: absolute;
+  inset: 0;
+  color: transparent;
+  pointer-events: none;
+  z-index: 1;
+}
+
+.ve-psct-fallback-mark {
+  background: rgba(245, 158, 11, 0.25);
+  color: transparent;
+  border-bottom: 2px dashed #f59e0b;
+  border-radius: 3px;
+}
+
+.ve-psct-textarea {
+  position: relative;
+  z-index: 2;
+  background: transparent;
+  color: #f1f5f9;
+  caret-color: #22d3ee;
+  resize: vertical;
+  outline: none;
+}
+
+.ve-psct-fallbacks-panel {
+  border-top: 1px dashed var(--accent-amber-border);
+  background: rgba(245, 158, 11, 0.06);
+  padding: 8px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  max-height: 190px;
+  overflow-y: auto;
+}
+
+.ve-psct-fallbacks-hdr {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.ve-psct-fallbacks-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11.5px;
+  font-weight: 700;
+  color: #fbbf24;
+}
+
+.ve-psct-fallbacks-sub {
+  font-size: 10.5px;
+  color: var(--text-muted);
+}
+
+.ve-psct-fallback-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ve-psct-fallback-item {
+  border: 1px dashed rgba(245, 158, 11, 0.5);
+  border-radius: 6px;
+  background: rgba(11, 15, 23, 0.72);
+  padding: 6px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.ve-psct-fallback-item.is-focused {
+  border-color: var(--accent-cyan);
+  box-shadow: 0 0 0 1px rgba(34, 211, 238, 0.25);
+}
+
+.ve-psct-fallback-top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.ve-span-jump-btn {
+  padding: 1px 6px;
+  border-radius: 4px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-input);
+  color: var(--accent-cyan);
+  font-size: 10px;
+  cursor: pointer;
+}
+
+.ve-psct-clause-preview {
+  font-size: 11.5px;
+  color: #fde68a;
+  font-style: italic;
+}
+
+.ve-psct-fallback-reason {
+  font-size: 10.5px;
+  color: var(--text-secondary);
+}
+
+.ve-psct-suggested-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+}
+
+.ve-psct-sugg-lbl {
+  font-size: 10px;
+  color: var(--text-muted);
+  font-weight: 600;
+}
+
+.ve-psct-warnings {
+  padding: 7px 12px;
+  border-top: 1px solid var(--accent-amber-border);
+  background: rgba(245, 158, 11, 0.08);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.ve-psct-warn-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  color: #fde68a;
+}
+
 /* Lua Split Pane */
 .ve-lua-pane {
   background: var(--bg-panel);
@@ -2424,16 +3597,17 @@ const VISUAL_EDITOR_CSS = `
   flex-direction: column;
   position: sticky;
   top: 12px;
-  max-height: calc(100vh - 210px);
+  max-height: calc(100vh - 190px);
   overflow: hidden;
+  min-width: 0;
 }
 
 .ve-lua-header {
-  padding: 11px 12px;
+  padding: 10px 12px;
   border-bottom: 1px solid var(--border-subtle);
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 7px;
 }
 
 .ve-lua-title-row {
@@ -2452,7 +3626,7 @@ const VISUAL_EDITOR_CSS = `
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 7px;
+  gap: 6px;
 }
 
 .ve-autosync-toggle {
@@ -2482,7 +3656,7 @@ const VISUAL_EDITOR_CSS = `
   display: grid;
   grid-template-columns: 40px 1fr;
   flex: 1;
-  min-height: 360px;
+  min-height: 240px;
   background: #080c13;
   overflow: hidden;
 }
@@ -2509,7 +3683,7 @@ const VISUAL_EDITOR_CSS = `
 .ve-lua-textarea {
   width: 100%;
   height: 100%;
-  min-height: 360px;
+  min-height: 240px;
   background: transparent;
   border: none;
   padding: 10px 12px;
@@ -2589,11 +3763,15 @@ const VISUAL_EDITOR_CSS = `
   cursor: pointer;
 }
 
-@media (max-width: 1240px) {
-  .ve-workspace-grid {
-    grid-template-columns: 250px 1fr;
+@media (max-width: 1260px) {
+  .ve-grid-three_way,
+  .ve-grid-psct_visual,
+  .ve-grid-visual_lua {
+    grid-template-columns: 245px 1fr;
   }
-  .ve-lua-pane {
+  .ve-right-dual-stack,
+  .ve-grid-psct_visual .ve-psct-pane,
+  .ve-grid-visual_lua .ve-lua-pane {
     grid-column: 1 / -1;
     position: static;
     max-height: none;
@@ -2601,7 +3779,9 @@ const VISUAL_EDITOR_CSS = `
 }
 
 @media (max-width: 820px) {
-  .ve-workspace-grid {
+  .ve-grid-three_way,
+  .ve-grid-psct_visual,
+  .ve-grid-visual_lua {
     grid-template-columns: 1fr;
   }
   .ve-palette {

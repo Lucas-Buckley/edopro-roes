@@ -1,8 +1,13 @@
 import React, { useCallback, useMemo, useRef, useState } from "react";
 import {
+  AlertTriangle,
   ArrowDown,
+  ArrowLeftRight,
   ArrowUp,
+  ChevronDown,
+  ChevronRight,
   Code2,
+  Filter,
   GitBranch,
   Link2,
   Plus,
@@ -12,9 +17,11 @@ import {
   Split,
   Trash2,
   Unlink,
+  Wand2,
   Zap,
 } from "lucide-react";
 import type { BlockDescriptor } from "../../api/client";
+import type { PsctFallbackHighlight } from "./PsctSplitPane";
 
 export type EffectCategory =
   | "ignition"
@@ -31,6 +38,30 @@ export type OptMode = "none" | "soft" | "hard";
 
 export type VisualLaneKind = "conditions" | "costs" | "targets" | "operations";
 
+export interface FilterPipelineSpec {
+  location?: string;
+  controller?: string;
+  card_type?: string;
+  subtype?: string;
+  attribute?: string;
+  race?: string;
+  setcode?: string | number;
+  exact_code?: string | number;
+  mentions_name?: string | number;
+  min_level?: number | null;
+  max_level?: number | null;
+  min_atk?: number | null;
+  max_atk?: number | null;
+  min_def?: number | null;
+  max_def?: number | null;
+  position?: string;
+  has_counter?: string | number;
+  summoned_this_turn?: boolean | null;
+  combinator?: "and" | "or" | "not" | string;
+  clauses?: FilterPipelineSpec[];
+  [key: string]: unknown;
+}
+
 export interface VisualChoiceOption {
   prompt_idx?: number;
   label?: string;
@@ -41,12 +72,15 @@ export interface VisualStep {
   block_id: string;
   node_id?: string;
   params: Record<string, unknown>;
+  conjunction?: string;
   condition_socket?: {
     block_id: string;
     params: Record<string, unknown>;
   } | null;
   then_steps?: VisualStep[];
   else_steps?: VisualStep[];
+  first_steps?: VisualStep[];
+  next_steps?: VisualStep[];
   steps?: VisualStep[];
   branches?: Record<string, VisualStep[]>;
   options?: VisualChoiceOption[];
@@ -85,6 +119,8 @@ export interface VisualEffectGraph {
   data_edges: VisualDataEdge[];
   raw_lua?: string;
   helper_functions?: Record<string, string>;
+  effect_text_psct?: string;
+  psct_fallback_highlights?: PsctFallbackHighlight[];
 }
 
 export interface VisualCardProgram {
@@ -98,12 +134,14 @@ export interface VisualCardProgram {
   nodes?: Array<Record<string, unknown>>;
   edges?: VisualDataEdge[];
   prelude_lua?: string;
+  effect_text_psct?: string;
+  psct_fallback_highlights?: PsctFallbackHighlight[];
 }
 
 export interface ActiveInsertionTarget {
   effectIndex: number;
   lane: VisualLaneKind;
-  /** Path into nested branches: e.g. [stepIdx, "then" | "else" | "body" | "opt:0", ...] */
+  /** Path into nested branches: e.g. [stepIdx, "then" | "else" | "first" | "next" | "body" | "opt:0", ...] */
   branchPath?: Array<string | number>;
 }
 
@@ -146,6 +184,8 @@ const LOCATION_PRESETS = [
   "LOCATION_EXTRA",
   "LOCATION_PZONE",
   "LOCATION_HAND|LOCATION_GRAVE",
+  "LOCATION_DECK|LOCATION_GRAVE",
+  "LOCATION_HAND|LOCATION_DECK|LOCATION_GRAVE",
   "LOCATION_ONFIELD|LOCATION_GRAVE",
 ];
 
@@ -153,10 +193,17 @@ const EVENT_PRESETS = [
   "EVENT_FREE_CHAIN",
   "EVENT_SUMMON_SUCCESS",
   "EVENT_SPSUMMON_SUCCESS",
-  "EVENT_LEAVE_FIELD",
-  "EVENT_TO_GRAVE",
   "EVENT_DESTROYED",
+  "EVENT_TO_GRAVE",
+  "EVENT_REMOVE",
+  "EVENT_LEAVE_FIELD",
   "EVENT_ATTACK_ANNOUNCE",
+  "EVENT_BATTLE_DAMAGE",
+  "EVENT_FLIP_SUMMON_SUCCESS",
+  "EVENT_CHAINING",
+  "EVENT_DRAW",
+  "EVENT_PHASE+PHASE_END",
+  "EVENT_PHASE+PHASE_STANDBY",
 ];
 
 const POSITION_PRESETS = [
@@ -167,6 +214,64 @@ const POSITION_PRESETS = [
   "POS_FACEDOWN_DEFENSE",
 ];
 
+const ATTRIBUTE_OPTIONS = [
+  { value: "", label: "Any Attribute" },
+  { value: "ATTRIBUTE_DARK", label: "DARK" },
+  { value: "ATTRIBUTE_LIGHT", label: "LIGHT" },
+  { value: "ATTRIBUTE_EARTH", label: "EARTH" },
+  { value: "ATTRIBUTE_WATER", label: "WATER" },
+  { value: "ATTRIBUTE_FIRE", label: "FIRE" },
+  { value: "ATTRIBUTE_WIND", label: "WIND" },
+  { value: "ATTRIBUTE_DIVINE", label: "DIVINE" },
+];
+
+const RACE_OPTIONS = [
+  { value: "", label: "Any Type (Race)" },
+  { value: "RACE_DRAGON", label: "Dragon" },
+  { value: "RACE_SPELLCASTER", label: "Spellcaster" },
+  { value: "RACE_WARRIOR", label: "Warrior" },
+  { value: "RACE_FIEND", label: "Fiend" },
+  { value: "RACE_MACHINE", label: "Machine" },
+  { value: "RACE_FAIRY", label: "Fairy" },
+  { value: "RACE_ZOMBIE", label: "Zombie" },
+  { value: "RACE_BEAST", label: "Beast" },
+  { value: "RACE_BEASTWARRIOR", label: "Beast-Warrior" },
+  { value: "RACE_WINDBEAST", label: "Winged Beast" },
+  { value: "RACE_AQUA", label: "Aqua" },
+  { value: "RACE_PYRO", label: "Pyro" },
+  { value: "RACE_THUNDER", label: "Thunder" },
+  { value: "RACE_ROCK", label: "Rock" },
+  { value: "RACE_PLANT", label: "Plant" },
+  { value: "RACE_INSECT", label: "Insect" },
+  { value: "RACE_DINOSAUR", label: "Dinosaur" },
+  { value: "RACE_REPTILE", label: "Reptile" },
+  { value: "RACE_FISH", label: "Fish" },
+  { value: "RACE_SEASERPENT", label: "Sea Serpent" },
+  { value: "RACE_PSYCHIC", label: "Psychic" },
+  { value: "RACE_WYRM", label: "Wyrm" },
+  { value: "RACE_CYBERSE", label: "Cyberse" },
+  { value: "RACE_ILLUSION", label: "Illusion" },
+  { value: "RACE_DIVINE", label: "Divine-Beast" },
+];
+
+const SUBTYPE_OPTIONS = [
+  { value: "", label: "Any Subtype" },
+  { value: "TYPE_EFFECT", label: "Effect" },
+  { value: "TYPE_NORMAL", label: "Normal" },
+  { value: "TYPE_TUNER", label: "Tuner" },
+  { value: "TYPE_FUSION", label: "Fusion" },
+  { value: "TYPE_SYNCHRO", label: "Synchro" },
+  { value: "TYPE_XYZ", label: "Xyz" },
+  { value: "TYPE_LINK", label: "Link" },
+  { value: "TYPE_RITUAL", label: "Ritual" },
+  { value: "TYPE_PENDULUM", label: "Pendulum" },
+  { value: "TYPE_QUICKPLAY", label: "Quick-Play" },
+  { value: "TYPE_CONTINUOUS", label: "Continuous" },
+  { value: "TYPE_EQUIP", label: "Equip" },
+  { value: "TYPE_FIELD", label: "Field" },
+  { value: "TYPE_COUNTER", label: "Counter" },
+];
+
 const CATEGORY_PRESETS = [
   "CATEGORY_DESTROY",
   "CATEGORY_REMOVE",
@@ -174,12 +279,56 @@ const CATEGORY_PRESETS = [
   "CATEGORY_SEARCH",
   "CATEGORY_SPECIAL_SUMMON",
   "CATEGORY_TOGRAVE",
+  "CATEGORY_TODECK",
   "CATEGORY_DRAW",
   "CATEGORY_DAMAGE",
   "CATEGORY_RECOVER",
   "CATEGORY_NEGATE",
   "CATEGORY_ATKCHANGE",
+  "CATEGORY_CONTROL",
 ];
+
+const CONJUNCTION_OPTIONS: Array<{
+  value: string;
+  badge: string;
+  label: string;
+}> = [
+  { value: "and_if_you_do", badge: "AND IF YOU DO", label: "and if you do (sequential, dependent)" },
+  { value: "then", badge: "THEN", label: "then (sequential, BreakEffect)" },
+  { value: "also", badge: "ALSO", label: "also (simultaneous, independent)" },
+  { value: "also_after_that", badge: "ALSO, AFTER THAT", label: "also, after that (independent, BreakEffect)" },
+  { value: "", badge: "AND", label: "and (simultaneous)" },
+];
+
+const CONJUNCTION_BADGE_MAP: Record<string, string> = {
+  "": "AND",
+  and_if_you_do: "AND IF YOU DO",
+  then: "THEN",
+  also: "ALSO",
+  also_after_that: "ALSO, AFTER THAT",
+};
+
+const FILTERABLE_STEP_IDS = new Set([
+  "target_card",
+  "target_select_field",
+  "target_select_gy",
+  "target_select_banished",
+  "target_all_matching",
+  "act_search_deck_to_hand",
+  "act_special_summon",
+  "act_special_summon_negated",
+  "act_destroy_targets",
+  "act_banish_targets",
+  "act_send_to_gy",
+  "act_return_to_hand",
+  "cost_discard_exact",
+  "cost_tribute_monster",
+  "cost_banish_gy",
+  "cost_banish_hand_or_gy",
+  "cost_reveal_hand",
+  "cost_send_field_to_gy",
+  "mod_atk_gain_per_count",
+]);
 
 const VALUE_NODE_SPECS: Record<
   string,
@@ -209,8 +358,38 @@ const VALUE_NODE_SPECS: Record<
     output: "atk",
     color: "#22d3ee",
   },
+  expr_card_def: {
+    label: "Card DEF Expr",
+    inputs: ["target"],
+    output: "def",
+    color: "#22d3ee",
+  },
+  expr_card_level: {
+    label: "Card Level / Rank",
+    inputs: ["target"],
+    output: "level",
+    color: "#22d3ee",
+  },
+  expr_lp_diff: {
+    label: "LP Difference",
+    inputs: [],
+    output: "lp_diff",
+    color: "#10b981",
+  },
+  expr_multiply: {
+    label: "Multiply Expr",
+    inputs: ["lhs", "rhs"],
+    output: "value",
+    color: "#a855f7",
+  },
   count_matching: {
     label: "Count Matching",
+    inputs: ["filter_expr", "location_self", "location_opp"],
+    output: "count",
+    color: "#10b981",
+  },
+  expr_count_matching: {
+    label: "Count Matching Expr",
     inputs: ["filter_expr", "location_self", "location_opp"],
     output: "count",
     color: "#10b981",
@@ -220,6 +399,42 @@ const VALUE_NODE_SPECS: Record<
     inputs: ["lhs", "rhs"],
     output: "bool",
     color: "#a855f7",
+  },
+  filter_pipeline: {
+    label: "Filter Pipeline",
+    inputs: [],
+    output: "filter",
+    color: "#22d3ee",
+  },
+  filter_is_type: {
+    label: "Filter: Card Type",
+    inputs: ["card_type"],
+    output: "filter",
+    color: "#38bdf8",
+  },
+  filter_is_setcode: {
+    label: "Filter: Setcode",
+    inputs: ["setcode"],
+    output: "filter",
+    color: "#f59e0b",
+  },
+  filter_level_range: {
+    label: "Filter: Level Range",
+    inputs: ["min_level", "max_level"],
+    output: "filter",
+    color: "#10b981",
+  },
+  filter_atk_compare: {
+    label: "Filter: ATK Compare",
+    inputs: ["op", "value"],
+    output: "filter",
+    color: "#a855f7",
+  },
+  filter_boolean_combine: {
+    label: "Filter: AND / OR / NOT",
+    inputs: ["combinator", "lhs", "rhs"],
+    output: "filter",
+    color: "#22d3ee",
   },
 };
 
@@ -260,7 +475,51 @@ export function normalizeInputs(raw: unknown[] | undefined): BlockInputSpec[] {
   return out;
 }
 
-function findBlock(blocks: BlockDescriptor[], blockId: string): BlockDescriptor | undefined {
+export function buildDefaultStepFromBlock(
+  blk: BlockDescriptor,
+  preserveConjunction?: string
+): VisualStep {
+  const canonicalId = blockCanonicalId(blk);
+  const inputs = normalizeInputs(blk.inputs);
+  const defaults: Record<string, unknown> = { ...(blk.defaults || {}) };
+  for (const inp of inputs) {
+    if (!(inp.name in defaults) && inp.default !== undefined) {
+      defaults[inp.name] = inp.default;
+    }
+  }
+  const sid = blk.short_id || canonicalId.replace(/^builtin:/, "");
+  const step: VisualStep = {
+    block_id: canonicalId,
+    params: defaults,
+  };
+  if (preserveConjunction) {
+    step.conjunction = preserveConjunction;
+  }
+  if (sid === "branch_if") {
+    step.condition_socket = {
+      block_id: "builtin:cond_phase_main",
+      params: {},
+    };
+    step.then_steps = [];
+    step.else_steps = [];
+  } else if (sid === "player_choice") {
+    step.options = [
+      { prompt_idx: 1, label: "Option 1", steps: [] },
+      { prompt_idx: 2, label: "Option 2", steps: [] },
+    ];
+  } else if (sid === "for_each_matching") {
+    step.steps = [];
+  } else if (sid === "psct_conjunction") {
+    step.first_steps = [];
+    step.next_steps = [];
+  }
+  return step;
+}
+
+function findBlock(
+  blocks: BlockDescriptor[],
+  blockId: string
+): BlockDescriptor | undefined {
   if (!blockId) return undefined;
   const short = blockId.includes(":") ? blockId.split(":", 2)[1] : blockId;
   return blocks.find(
@@ -276,7 +535,11 @@ function isShortId(blockId: string, shortId: string): boolean {
   return blockId === `builtin:${shortId}` || blockId === shortId;
 }
 
-function pathKey(effectIndex: number, lane: VisualLaneKind, branchPath?: Array<string | number>): string {
+function pathKey(
+  effectIndex: number,
+  lane: VisualLaneKind,
+  branchPath?: Array<string | number>
+): string {
   return `${effectIndex}:${lane}:${(branchPath || []).join("/")}`;
 }
 
@@ -298,6 +561,18 @@ function getStepListAt(
       list = step.then_steps || step.branches?.then || [];
     } else if (slot === "else") {
       list = step.else_steps || step.branches?.else || [];
+    } else if (slot === "first") {
+      list =
+        step.first_steps ||
+        step.branches?.first_steps ||
+        step.branches?.first ||
+        [];
+    } else if (slot === "next") {
+      list =
+        step.next_steps ||
+        step.branches?.next_steps ||
+        step.branches?.next ||
+        [];
     } else if (slot === "body") {
       list = step.steps || step.branches?.body || [];
     } else if (slot.startsWith("opt:")) {
@@ -342,6 +617,20 @@ export function updateStepListAt(
     } else if (slot === "else") {
       const cur = target.else_steps ?? target.branches?.else ?? [];
       nextStep.else_steps = applyRecursive(cur, rest);
+    } else if (slot === "first") {
+      const cur =
+        target.first_steps ??
+        target.branches?.first_steps ??
+        target.branches?.first ??
+        [];
+      nextStep.first_steps = applyRecursive(cur, rest);
+    } else if (slot === "next") {
+      const cur =
+        target.next_steps ??
+        target.branches?.next_steps ??
+        target.branches?.next ??
+        [];
+      nextStep.next_steps = applyRecursive(cur, rest);
     } else if (slot === "body") {
       const cur = target.steps ?? target.branches?.body ?? [];
       nextStep.steps = applyRecursive(cur, rest);
@@ -380,6 +669,8 @@ function makeUniqueNodeId(eff: VisualEffectGraph, prefix: string): string {
       if (s.node_id) existing.add(s.node_id);
       if (s.then_steps) scan(s.then_steps);
       if (s.else_steps) scan(s.else_steps);
+      if (s.first_steps) scan(s.first_steps);
+      if (s.next_steps) scan(s.next_steps);
       if (s.steps) scan(s.steps);
       if (s.options) s.options.forEach((o) => scan(o.steps || []));
     }
@@ -391,6 +682,319 @@ function makeUniqueNodeId(eff: VisualEffectGraph, prefix: string): string {
   let i = 1;
   while (existing.has(`${prefix}_${i}`)) i += 1;
   return `${prefix}_${i}`;
+}
+
+function summarizeFilterChips(fp: FilterPipelineSpec): string[] {
+  const chips: string[] = [];
+  if (fp.combinator && fp.combinator !== "and") {
+    chips.push(String(fp.combinator).toUpperCase());
+  }
+  if (fp.controller === "tp") chips.push("You");
+  else if (fp.controller === "1-tp") chips.push("Opponent");
+  else if (fp.controller === "both") chips.push("Either Player");
+  if (fp.location) chips.push(fp.location.replace(/LOCATION_/g, ""));
+  if (fp.position) chips.push(fp.position.replace(/POS_/g, ""));
+  if (fp.card_type) chips.push(fp.card_type.replace(/TYPE_/g, ""));
+  if (fp.subtype) chips.push(fp.subtype.replace(/TYPE_/g, ""));
+  if (fp.attribute) chips.push(fp.attribute.replace(/ATTRIBUTE_/g, ""));
+  if (fp.race) chips.push(fp.race.replace(/RACE_/g, ""));
+  if (fp.setcode !== undefined && fp.setcode !== "") {
+    chips.push(`Set:${fp.setcode}`);
+  }
+  if (fp.min_level != null || fp.max_level != null) {
+    chips.push(`Lv ${fp.min_level ?? "0"}–${fp.max_level ?? "∞"}`);
+  }
+  if (fp.min_atk != null || fp.max_atk != null) {
+    chips.push(`ATK ${fp.min_atk ?? "0"}–${fp.max_atk ?? "∞"}`);
+  }
+  return chips;
+}
+
+interface FilterPipelineBuilderProps {
+  value: FilterPipelineSpec;
+  onChange: (next: FilterPipelineSpec) => void;
+  compact?: boolean;
+  defaultOpen?: boolean;
+}
+
+function FilterPipelineBuilder({
+  value,
+  onChange,
+  compact = false,
+  defaultOpen = false,
+}: FilterPipelineBuilderProps): JSX.Element {
+  const [open, setOpen] = useState<boolean>(defaultOpen);
+  const fp = value || {};
+  const chips = summarizeFilterChips(fp);
+
+  const patch = (updates: Partial<FilterPipelineSpec>) => {
+    const next: FilterPipelineSpec = {
+      combinator: fp.combinator || "and",
+      ...fp,
+      ...updates,
+    };
+    // Ensure min <= max when both are numeric bounds
+    if (
+      typeof next.min_level === "number" &&
+      typeof next.max_level === "number" &&
+      next.min_level > next.max_level
+    ) {
+      if ("min_level" in updates) next.max_level = next.min_level;
+      else next.min_level = next.max_level;
+    }
+    if (
+      typeof next.min_atk === "number" &&
+      typeof next.max_atk === "number" &&
+      next.min_atk > next.max_atk
+    ) {
+      if ("min_atk" in updates) next.max_atk = next.min_atk;
+      else next.min_atk = next.max_atk;
+    }
+    onChange(next);
+  };
+
+  const parseOptionalInt = (raw: string): number | null => {
+    if (!raw.trim()) return null;
+    const n = Math.trunc(Number(raw));
+    if (!Number.isFinite(n) || n < 0) return 0;
+    return n;
+  };
+
+  const locVal = fp.location || "";
+  const hasLocPreset =
+    locVal === "" || LOCATION_PRESETS.includes(locVal);
+
+  return (
+    <div
+      className={`ve-filter-builder ${compact ? "is-compact" : ""}`}
+      onClick={(e) => e.stopPropagation()}
+      onMouseDown={(e) => e.stopPropagation()}
+    >
+      <div className="ve-filter-builder-hdr">
+        <button
+          type="button"
+          className="ve-filter-toggle-btn"
+          onClick={() => setOpen((o) => !o)}
+        >
+          {open ? <ChevronDown size={11} /> : <ChevronRight size={11} />}
+          <Filter size={11} color="var(--accent-cyan)" />
+          <span>Filter Pipeline</span>
+        </button>
+
+        <div className="ve-filter-chips">
+          {chips.length === 0 ? (
+            <span className="ve-filter-chip-empty">Any Card</span>
+          ) : (
+            chips.map((c, i) => (
+              <span key={i} className="ve-filter-chip">
+                {c}
+              </span>
+            ))
+          )}
+        </div>
+      </div>
+
+      {open && (
+        <div className="ve-filter-grid">
+          <label className="ve-filter-field">
+            <span>Combinator</span>
+            <div className="ve-comb-pills">
+              {(["and", "or", "not"] as const).map((comb) => (
+                <button
+                  key={comb}
+                  type="button"
+                  className={`ve-comb-pill ${
+                    (fp.combinator || "and") === comb ? "is-active" : ""
+                  }`}
+                  onClick={() => patch({ combinator: comb })}
+                >
+                  {comb.toUpperCase()}
+                </button>
+              ))}
+            </div>
+          </label>
+
+          <label className="ve-filter-field">
+            <span>Controller</span>
+            <select
+              className="ve-pill-select"
+              value={fp.controller || ""}
+              onChange={(e) => patch({ controller: e.target.value })}
+            >
+              <option value="">Any</option>
+              <option value="tp">You (tp)</option>
+              <option value="1-tp">Opponent (1-tp)</option>
+              <option value="both">Either (both)</option>
+            </select>
+          </label>
+
+          <label className="ve-filter-field">
+            <span>Location</span>
+            <select
+              className="ve-pill-select"
+              value={hasLocPreset ? locVal : "__custom__"}
+              onChange={(e) => {
+                if (e.target.value !== "__custom__") {
+                  patch({ location: e.target.value });
+                }
+              }}
+            >
+              <option value="">Any Location</option>
+              {LOCATION_PRESETS.filter((l) => l !== "0").map((l) => (
+                <option key={l} value={l}>
+                  {l.replace(/LOCATION_/g, "")}
+                </option>
+              ))}
+              {!hasLocPreset && <option value="__custom__">{locVal}</option>}
+            </select>
+          </label>
+
+          <label className="ve-filter-field">
+            <span>Card Type</span>
+            <select
+              className="ve-pill-select"
+              value={fp.card_type || ""}
+              onChange={(e) => patch({ card_type: e.target.value })}
+            >
+              <option value="">Any Card</option>
+              <option value="TYPE_MONSTER">Monster</option>
+              <option value="TYPE_SPELL">Spell</option>
+              <option value="TYPE_TRAP">Trap</option>
+              <option value="TYPE_SPELL|TYPE_TRAP">Spell / Trap</option>
+            </select>
+          </label>
+
+          <label className="ve-filter-field">
+            <span>Subtype</span>
+            <select
+              className="ve-pill-select"
+              value={fp.subtype || ""}
+              onChange={(e) => patch({ subtype: e.target.value })}
+            >
+              {SUBTYPE_OPTIONS.map((opt) => (
+                <option key={opt.value} value={opt.value}>
+                  {opt.label}
+                </option>
+              ))}
+            </select>
+          </label>
+
+          <label className="ve-filter-field">
+            <span>Attribute</span>
+            <select
+              className="ve-pill-select"
+              value={fp.attribute || ""}
+              onChange={(e) => patch({ attribute: e.target.value })}
+            >
+              {ATTRIBUTE_OPTIONS.map((opt) => (
+                <option key={opt.value} value={opt.value}>
+                  {opt.label}
+                </option>
+              ))}
+            </select>
+          </label>
+
+          <label className="ve-filter-field">
+            <span>Race</span>
+            <select
+              className="ve-pill-select"
+              value={fp.race || ""}
+              onChange={(e) => patch({ race: e.target.value })}
+            >
+              {RACE_OPTIONS.map((opt) => (
+                <option key={opt.value} value={opt.value}>
+                  {opt.label}
+                </option>
+              ))}
+            </select>
+          </label>
+
+          <label className="ve-filter-field">
+            <span>Position</span>
+            <select
+              className="ve-pill-select"
+              value={fp.position || ""}
+              onChange={(e) => patch({ position: e.target.value })}
+            >
+              <option value="">Any Position</option>
+              {POSITION_PRESETS.map((p) => (
+                <option key={p} value={p}>
+                  {p.replace(/POS_/g, "")}
+                </option>
+              ))}
+            </select>
+          </label>
+
+          <label className="ve-filter-field">
+            <span>Setcode / Archetype</span>
+            <input
+              type="text"
+              className="ve-pill-input mono"
+              value={fp.setcode !== undefined && fp.setcode !== null ? String(fp.setcode) : ""}
+              placeholder="0x0e00 or Name"
+              onChange={(e) => patch({ setcode: e.target.value })}
+            />
+          </label>
+
+          <div className="ve-filter-field">
+            <span>Level / Rank</span>
+            <div className="ve-range-pair">
+              <input
+                type="number"
+                min={0}
+                className="ve-pill-input ve-pill-num"
+                placeholder="Min"
+                value={fp.min_level ?? ""}
+                onChange={(e) =>
+                  patch({ min_level: parseOptionalInt(e.target.value) })
+                }
+              />
+              <span>–</span>
+              <input
+                type="number"
+                min={0}
+                className="ve-pill-input ve-pill-num"
+                placeholder="Max"
+                value={fp.max_level ?? ""}
+                onChange={(e) =>
+                  patch({ max_level: parseOptionalInt(e.target.value) })
+                }
+              />
+            </div>
+          </div>
+
+          <div className="ve-filter-field">
+            <span>ATK Bounds</span>
+            <div className="ve-range-pair">
+              <input
+                type="number"
+                min={0}
+                step={100}
+                className="ve-pill-input ve-pill-num"
+                placeholder="Min"
+                value={fp.min_atk ?? ""}
+                onChange={(e) =>
+                  patch({ min_atk: parseOptionalInt(e.target.value) })
+                }
+              />
+              <span>–</span>
+              <input
+                type="number"
+                min={0}
+                step={100}
+                className="ve-pill-input ve-pill-num"
+                placeholder="Max"
+                value={fp.max_atk ?? ""}
+                onChange={(e) =>
+                  patch({ max_atk: parseOptionalInt(e.target.value) })
+                }
+              />
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
 }
 
 export function HybridCanvas({
@@ -462,9 +1066,9 @@ export function HybridCanvas({
   const getNodePos = useCallback(
     (nodeId: string, fallbackIndex: number): { x: number; y: number } => {
       if (nodePositions[nodeId]) return nodePositions[nodeId];
-      const col = fallbackIndex % 3;
-      const row = Math.floor(fallbackIndex / 3);
-      return { x: 24 + col * 245, y: 24 + row * 145 };
+      const col = fallbackIndex % 2;
+      const row = Math.floor(fallbackIndex / 2);
+      return { x: 20 + col * 330, y: 20 + row * 175 };
     },
     [nodePositions]
   );
@@ -475,7 +1079,7 @@ export function HybridCanvas({
     fallbackIndex: number
   ) => {
     if (
-      (e.target as HTMLElement).closest("input, select, button, textarea")
+      (e.target as HTMLElement).closest("input, select, button, textarea, label")
     ) {
       return;
     }
@@ -566,7 +1170,8 @@ export function HybridCanvas({
         >
           <option value="tp">You (tp)</option>
           <option value="1-tp">Opponent (1-tp)</option>
-          <option value="PLAYER_ALL">Both Players</option>
+          <option value="both">Both (both)</option>
+          <option value="PLAYER_ALL">PLAYER_ALL</option>
         </select>
       );
     }
@@ -609,9 +1214,91 @@ export function HybridCanvas({
           onChange={(e) => onChange(e.target.value)}
         >
           <option value="">Any Type</option>
-          <option value="monster">Monster</option>
-          <option value="spell">Spell</option>
-          <option value="trap">Trap</option>
+          <option value="TYPE_MONSTER">Monster (TYPE_MONSTER)</option>
+          <option value="TYPE_SPELL">Spell (TYPE_SPELL)</option>
+          <option value="TYPE_TRAP">Trap (TYPE_TRAP)</option>
+          <option value="TYPE_SPELL|TYPE_TRAP">Spell/Trap</option>
+          <option value="monster">monster</option>
+          <option value="spell">spell</option>
+          <option value="trap">trap</option>
+        </select>
+      );
+    }
+
+    if (t === "attribute") {
+      return (
+        <select
+          className="ve-pill-select"
+          value={strVal}
+          onChange={(e) => onChange(e.target.value)}
+        >
+          {ATTRIBUTE_OPTIONS.map((opt) => (
+            <option key={opt.value} value={opt.value}>
+              {opt.label}
+            </option>
+          ))}
+        </select>
+      );
+    }
+
+    if (t === "race") {
+      return (
+        <select
+          className="ve-pill-select"
+          value={strVal}
+          onChange={(e) => onChange(e.target.value)}
+        >
+          {RACE_OPTIONS.map((opt) => (
+            <option key={opt.value} value={opt.value}>
+              {opt.label}
+            </option>
+          ))}
+        </select>
+      );
+    }
+
+    if (t === "combinator") {
+      return (
+        <select
+          className="ve-pill-select"
+          value={strVal || "and"}
+          onChange={(e) => onChange(e.target.value)}
+        >
+          <option value="and">AND</option>
+          <option value="or">OR</option>
+          <option value="not">NOT</option>
+        </select>
+      );
+    }
+
+    if (t === "conjunction") {
+      return (
+        <select
+          className="ve-pill-select"
+          value={strVal || "and_if_you_do"}
+          onChange={(e) => onChange(e.target.value)}
+        >
+          {CONJUNCTION_OPTIONS.map((opt) => (
+            <option key={opt.value || "and"} value={opt.value}>
+              {opt.badge}
+            </option>
+          ))}
+        </select>
+      );
+    }
+
+    if (t === "comparison") {
+      return (
+        <select
+          className="ve-pill-select"
+          value={strVal || "<="}
+          onChange={(e) => onChange(e.target.value)}
+        >
+          <option value="<=">&le;</option>
+          <option value=">=">&ge;</option>
+          <option value="==">==</option>
+          <option value="<">&lt;</option>
+          <option value=">">&gt;</option>
         </select>
       );
     }
@@ -634,7 +1321,9 @@ export function HybridCanvas({
                 {loc}
               </option>
             ))}
-            {!hasPreset && <option value="__custom__">{strVal || "Custom"}</option>}
+            {!hasPreset && (
+              <option value="__custom__">{strVal || "Custom"}</option>
+            )}
           </select>
         </div>
       );
@@ -652,6 +1341,28 @@ export function HybridCanvas({
               {cat}
             </option>
           ))}
+        </select>
+      );
+    }
+
+    if (t === "event") {
+      const hasEv = EVENT_PRESETS.includes(strVal);
+      return (
+        <select
+          className="ve-pill-select"
+          value={hasEv ? strVal : "__custom__"}
+          onChange={(e) => {
+            if (e.target.value !== "__custom__") {
+              onChange(e.target.value);
+            }
+          }}
+        >
+          {EVENT_PRESETS.map((ev) => (
+            <option key={ev} value={ev}>
+              {ev}
+            </option>
+          ))}
+          {!hasEv && <option value="__custom__">{strVal || "Custom"}</option>}
         </select>
       );
     }
@@ -703,7 +1414,15 @@ export function HybridCanvas({
         {steps.length === 0 ? (
           <div className="ve-stack-empty">
             <span>
-              Empty {lane === "conditions" ? "condition" : lane === "costs" ? "cost" : lane === "targets" ? "target" : "step"} stack — click a block in the palette to insert here
+              Empty{" "}
+              {lane === "conditions"
+                ? "condition"
+                : lane === "costs"
+                ? "cost"
+                : lane === "targets"
+                ? "target"
+                : "step"}{" "}
+              stack — click a block in the palette to insert here
             </span>
           </div>
         ) : null}
@@ -718,6 +1437,10 @@ export function HybridCanvas({
           );
           const inputSpecs = normalizeInputs(blk?.inputs);
           const stepEdges = incomingEdgesForStep(step);
+          const stepConj =
+            typeof step.conjunction === "string" && step.conjunction
+              ? step.conjunction
+              : "";
 
           const moveStep = (dir: -1 | 1) => {
             const targetIdx = idx + dir;
@@ -738,6 +1461,12 @@ export function HybridCanvas({
           const updateStep = (patch: Partial<VisualStep>) => {
             mutateList((list) =>
               list.map((it, j) => (j === idx ? { ...it, ...patch } : it))
+            );
+          };
+
+          const replaceWholeStep = (nextStep: VisualStep) => {
+            mutateList((list) =>
+              list.map((it, j) => (j === idx ? nextStep : it))
             );
           };
 
@@ -786,6 +1515,200 @@ export function HybridCanvas({
             setWiringFrom(null);
           };
 
+          const renderConjunctionDivider = () => {
+            if (lane !== "operations" || idx === 0 || !stepConj) return null;
+            const badgeText =
+              CONJUNCTION_BADGE_MAP[stepConj] || stepConj.toUpperCase();
+            return (
+              <div
+                className="ve-step-conj-divider"
+                onClick={(e) => e.stopPropagation()}
+              >
+                <span className="ve-conj-line" />
+                <span className="ve-conj-pill">{badgeText}</span>
+                <select
+                  className="ve-conj-mini-select"
+                  value={stepConj}
+                  onChange={(e) =>
+                    updateStep({ conjunction: e.target.value || undefined })
+                  }
+                  title="Change PSCT conjunction semantics"
+                >
+                  {CONJUNCTION_OPTIONS.map((opt) => (
+                    <option key={opt.value || "and"} value={opt.value}>
+                      {opt.badge}
+                    </option>
+                  ))}
+                </select>
+                <span className="ve-conj-line" />
+              </div>
+            );
+          };
+
+          // 0. Highlighted In-Place PSCT Fallback Block
+          if (isShortId(step.block_id, "psct_fallback")) {
+            const rawClause = String(step.params?.text ?? "");
+            const reason = String(
+              step.params?.reason ??
+                "Clause could not be translated deterministically to a built-in block."
+            );
+            const fallbackLane = String(step.params?.lane ?? lane);
+            const suggested = Array.isArray(step.params?.suggested)
+              ? (step.params.suggested as string[])
+              : [];
+
+            const handleReplaceWithBlock = (targetBlockId: string) => {
+              const targetBlk = findBlock(blocks, targetBlockId);
+              if (targetBlk) {
+                replaceWholeStep(
+                  buildDefaultStepFromBlock(targetBlk, step.conjunction)
+                );
+              } else {
+                replaceWholeStep({
+                  block_id: targetBlockId,
+                  params: {},
+                  ...(step.conjunction ? { conjunction: step.conjunction } : {}),
+                });
+              }
+            };
+
+            const handleConvertToCustomLua = () => {
+              const targetBid =
+                lane === "conditions" || fallbackLane === "conditions"
+                  ? "builtin:cond_custom_lua"
+                  : "builtin:raw_lua";
+              const luaSeed =
+                targetBid === "builtin:cond_custom_lua"
+                  ? `true -- PSCT: ${rawClause}`
+                  : `-- PSCT: ${rawClause}\n`;
+              replaceWholeStep({
+                block_id: targetBid,
+                params: { code: luaSeed },
+                ...(step.conjunction ? { conjunction: step.conjunction } : {}),
+              });
+            };
+
+            return (
+              <React.Fragment key={`${idx}-${step.block_id}`}>
+                {renderConjunctionDivider()}
+                <div
+                  className="ve-scratch-block ve-block-psct-fallback"
+                  title={reason}
+                >
+                  <div className="ve-block-head">
+                    <div className="ve-block-title-row">
+                      <AlertTriangle size={14} color="var(--accent-amber)" />
+                      <span className="ve-block-name">PSCT Fallback</span>
+                      <span className="ve-fallback-lane-badge">
+                        {fallbackLane.toUpperCase()}
+                      </span>
+                      <span className="badge ve-badge-fallback">
+                        Unparsed Fragment
+                      </span>
+                    </div>
+                    <div className="ve-block-actions">
+                      <button
+                        type="button"
+                        className="ve-icon-btn"
+                        title="Move Up"
+                        disabled={idx === 0}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          moveStep(-1);
+                        }}
+                      >
+                        <ArrowUp size={12} />
+                      </button>
+                      <button
+                        type="button"
+                        className="ve-icon-btn"
+                        title="Move Down"
+                        disabled={idx === steps.length - 1}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          moveStep(1);
+                        }}
+                      >
+                        <ArrowDown size={12} />
+                      </button>
+                      <button
+                        type="button"
+                        className="ve-icon-btn ve-icon-danger"
+                        title="Delete Fallback Block"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          deleteStep();
+                        }}
+                      >
+                        <Trash2 size={12} />
+                      </button>
+                    </div>
+                  </div>
+
+                  <div
+                    className="ve-fallback-clause-box"
+                    onClick={(e) => e.stopPropagation()}
+                  >
+                    <input
+                      type="text"
+                      className="ve-fallback-clause-input"
+                      value={rawClause}
+                      onChange={(e) => updateStepParam("text", e.target.value)}
+                      title={reason}
+                      placeholder="Preserved raw PSCT fragment..."
+                    />
+                  </div>
+
+                  {reason && (
+                    <div className="ve-fallback-reason-line" title={reason}>
+                      {reason}
+                    </div>
+                  )}
+
+                  <div
+                    className="ve-fallback-replace-row"
+                    onClick={(e) => e.stopPropagation()}
+                  >
+                    {suggested
+                      .filter(
+                        (s) =>
+                          !isShortId(s, "raw_lua") &&
+                          !isShortId(s, "cond_custom_lua")
+                      )
+                      .map((sugId) => {
+                        const sugBlk = findBlock(blocks, sugId);
+                        const sugLabel = sugBlk
+                          ? blockDisplayName(sugBlk)
+                          : sugId.replace(/^builtin:/, "");
+                        return (
+                          <button
+                            key={sugId}
+                            type="button"
+                            className="ve-replace-chip"
+                            onClick={() => handleReplaceWithBlock(sugId)}
+                            title={`Replace in-place with ${sugId}`}
+                          >
+                            <Wand2 size={11} />
+                            <span>Replace with {sugLabel}</span>
+                          </button>
+                        );
+                      })}
+
+                    <button
+                      type="button"
+                      className="ve-convert-lua-chip"
+                      onClick={handleConvertToCustomLua}
+                      title="Convert this fallback into an editable Custom Lua block"
+                    >
+                      <Code2 size={11} />
+                      <span>Convert to Custom Lua</span>
+                    </button>
+                  </div>
+                </div>
+              </React.Fragment>
+            );
+          }
+
           // 1. Raw Lua / Escape Hatch Block
           if (
             isShortId(step.block_id, "raw_lua") ||
@@ -793,72 +1716,239 @@ export function HybridCanvas({
           ) {
             const codeVal = String(step.params?.code ?? "");
             return (
-              <div
-                key={`${idx}-${step.block_id}`}
-                className="ve-scratch-block ve-block-raw"
-              >
-                <div className="ve-block-head">
-                  <div className="ve-block-title-row">
-                    <Code2 size={13} color="var(--accent-amber)" />
-                    <span className="ve-block-name">{displayName}</span>
-                    <span className="badge badge-amber">Lua Escape Hatch</span>
+              <React.Fragment key={`${idx}-${step.block_id}`}>
+                {renderConjunctionDivider()}
+                <div className="ve-scratch-block ve-block-raw">
+                  <div className="ve-block-head">
+                    <div className="ve-block-title-row">
+                      <Code2 size={13} color="var(--accent-amber)" />
+                      <span className="ve-block-name">{displayName}</span>
+                      <span className="badge badge-amber">Lua Escape Hatch</span>
+                    </div>
+                    <div className="ve-block-actions">
+                      <button
+                        type="button"
+                        className="ve-icon-btn"
+                        title="Move Up"
+                        disabled={idx === 0}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          moveStep(-1);
+                        }}
+                      >
+                        <ArrowUp size={12} />
+                      </button>
+                      <button
+                        type="button"
+                        className="ve-icon-btn"
+                        title="Move Down"
+                        disabled={idx === steps.length - 1}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          moveStep(1);
+                        }}
+                      >
+                        <ArrowDown size={12} />
+                      </button>
+                      <button
+                        type="button"
+                        className="ve-icon-btn ve-icon-danger"
+                        title="Delete Block"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          deleteStep();
+                        }}
+                      >
+                        <Trash2 size={12} />
+                      </button>
+                    </div>
                   </div>
-                  <div className="ve-block-actions">
-                    <button
-                      type="button"
-                      className="ve-icon-btn"
-                      title="Move Up"
-                      disabled={idx === 0}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        moveStep(-1);
-                      }}
-                    >
-                      <ArrowUp size={12} />
-                    </button>
-                    <button
-                      type="button"
-                      className="ve-icon-btn"
-                      title="Move Down"
-                      disabled={idx === steps.length - 1}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        moveStep(1);
-                      }}
-                    >
-                      <ArrowDown size={12} />
-                    </button>
-                    <button
-                      type="button"
-                      className="ve-icon-btn ve-icon-danger"
-                      title="Delete Block"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        deleteStep();
-                      }}
-                    >
-                      <Trash2 size={12} />
-                    </button>
+                  <textarea
+                    className="ve-inline-lua-box mono"
+                    rows={Math.max(2, Math.min(8, codeVal.split("\n").length))}
+                    value={codeVal}
+                    placeholder="-- Raw YGOPro Lua statement or expression"
+                    onClick={(e) => e.stopPropagation()}
+                    onChange={(e) => updateStepParam("code", e.target.value)}
+                  />
+                </div>
+              </React.Fragment>
+            );
+          }
+
+          // 1b. PSCT Conjunction Wrapper Node
+          if (isShortId(step.block_id, "psct_conjunction")) {
+            const kind = String(
+              step.params?.kind || step.conjunction || "and_if_you_do"
+            );
+            const firstSteps =
+              step.first_steps ??
+              step.branches?.first_steps ??
+              step.branches?.first ??
+              [];
+            const nextSteps =
+              step.next_steps ??
+              step.branches?.next_steps ??
+              step.branches?.next ??
+              [];
+            const badgeText =
+              CONJUNCTION_BADGE_MAP[kind] || kind.toUpperCase();
+
+            return (
+              <React.Fragment key={`${idx}-${step.block_id}`}>
+                {renderConjunctionDivider()}
+                <div className="ve-branch-node ve-branch-conjunction">
+                  <div className="ve-block-head">
+                    <div className="ve-block-title-row">
+                      <ArrowLeftRight size={14} color="#a855f7" />
+                      <span className="ve-block-name">
+                        PSCT Conjunction Wrapper
+                      </span>
+                      <span className="ve-conj-pill">{badgeText}</span>
+                    </div>
+                    <div className="ve-block-actions">
+                      <select
+                        className="ve-pill-select"
+                        value={kind}
+                        onClick={(e) => e.stopPropagation()}
+                        onChange={(e) => updateStepParam("kind", e.target.value)}
+                      >
+                        {CONJUNCTION_OPTIONS.map((opt) => (
+                          <option key={opt.value || "and"} value={opt.value}>
+                            {opt.badge}
+                          </option>
+                        ))}
+                      </select>
+                      <button
+                        type="button"
+                        className="ve-icon-btn"
+                        disabled={idx === 0}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          moveStep(-1);
+                        }}
+                      >
+                        <ArrowUp size={12} />
+                      </button>
+                      <button
+                        type="button"
+                        className="ve-icon-btn"
+                        disabled={idx === steps.length - 1}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          moveStep(1);
+                        }}
+                      >
+                        <ArrowDown size={12} />
+                      </button>
+                      <button
+                        type="button"
+                        className="ve-icon-btn ve-icon-danger"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          deleteStep();
+                        }}
+                      >
+                        <Trash2 size={12} />
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="ve-branch-col ve-branch-conj-slot">
+                    <div className="ve-branch-col-hdr">
+                      <span className="ve-branch-tag ve-tag-conj-a">
+                        CLAUSE A (FIRST)
+                      </span>
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-ghost"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onSelectTarget({
+                            effectIndex,
+                            lane,
+                            branchPath: [...branchPath, idx, "first"],
+                          });
+                        }}
+                      >
+                        <Plus size={11} />
+                        <span>Target Clause A</span>
+                      </button>
+                    </div>
+                    {renderStepList(
+                      effectIndex,
+                      eff,
+                      lane,
+                      firstSteps,
+                      [...branchPath, idx, "first"],
+                      depth + 1
+                    )}
+                  </div>
+
+                  <div
+                    className="ve-conj-bridge"
+                    onClick={(e) => e.stopPropagation()}
+                  >
+                    <span className="ve-conj-line" />
+                    <div className="ve-conj-bridge-pills">
+                      {CONJUNCTION_OPTIONS.filter((o) => o.value !== "").map(
+                        (opt) => (
+                          <button
+                            key={opt.value}
+                            type="button"
+                            className={`ve-conj-choice-pill ${
+                              kind === opt.value ? "is-active" : ""
+                            }`}
+                            onClick={() => updateStepParam("kind", opt.value)}
+                            title={opt.label}
+                          >
+                            {opt.badge}
+                          </button>
+                        )
+                      )}
+                    </div>
+                    <span className="ve-conj-line" />
+                  </div>
+
+                  <div className="ve-branch-col ve-branch-conj-slot">
+                    <div className="ve-branch-col-hdr">
+                      <span className="ve-branch-tag ve-tag-conj-b">
+                        CLAUSE B (NEXT)
+                      </span>
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-ghost"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onSelectTarget({
+                            effectIndex,
+                            lane,
+                            branchPath: [...branchPath, idx, "next"],
+                          });
+                        }}
+                      >
+                        <Plus size={11} />
+                        <span>Target Clause B</span>
+                      </button>
+                    </div>
+                    {renderStepList(
+                      effectIndex,
+                      eff,
+                      lane,
+                      nextSteps,
+                      [...branchPath, idx, "next"],
+                      depth + 1
+                    )}
                   </div>
                 </div>
-                <textarea
-                  className="ve-inline-lua-box mono"
-                  rows={Math.max(2, Math.min(8, codeVal.split("\n").length))}
-                  value={codeVal}
-                  placeholder="-- Raw YGOPro Lua statement or expression"
-                  onClick={(e) => e.stopPropagation()}
-                  onChange={(e) => updateStepParam("code", e.target.value)}
-                />
-              </div>
+              </React.Fragment>
             );
           }
 
           // 2. Blender-style If / Then / Else Branch Node
           if (isShortId(step.block_id, "branch_if")) {
-            const thenSteps =
-              step.then_steps ?? step.branches?.then ?? [];
-            const elseSteps =
-              step.else_steps ?? step.branches?.else ?? [];
+            const thenSteps = step.then_steps ?? step.branches?.then ?? [];
+            const elseSteps = step.else_steps ?? step.branches?.else ?? [];
             const condSock = step.condition_socket || {
               block_id: "builtin:cond_custom_lua",
               params: { code: String(step.params?.condition ?? "true") },
@@ -868,217 +1958,217 @@ export function HybridCanvas({
             );
 
             return (
-              <div
-                key={`${idx}-${step.block_id}`}
-                className="ve-branch-node ve-branch-if"
-              >
-                <div className="ve-block-head">
-                  <div className="ve-block-title-row">
-                    <GitBranch size={14} color="var(--accent-cyan)" />
-                    <span className="ve-block-name">If / Then / Else</span>
-                    <span className="badge badge-cyan">Branch Node</span>
-                  </div>
-                  <div className="ve-block-actions">
-                    {wiringFrom && wiringFrom.effectIndex === effectIndex && (
+              <React.Fragment key={`${idx}-${step.block_id}`}>
+                {renderConjunctionDivider()}
+                <div className="ve-branch-node ve-branch-if">
+                  <div className="ve-block-head">
+                    <div className="ve-block-title-row">
+                      <GitBranch size={14} color="var(--accent-cyan)" />
+                      <span className="ve-block-name">If / Then / Else</span>
+                      <span className="badge badge-cyan">Branch Node</span>
+                    </div>
+                    <div className="ve-block-actions">
+                      {wiringFrom && wiringFrom.effectIndex === effectIndex && (
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-cyan"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            attachWireToStepPort("condition_socket");
+                          }}
+                        >
+                          <Link2 size={11} />
+                          <span>Wire Condition</span>
+                        </button>
+                      )}
                       <button
                         type="button"
-                        className="btn btn-sm btn-cyan"
+                        className="ve-icon-btn"
+                        disabled={idx === 0}
                         onClick={(e) => {
                           e.stopPropagation();
-                          attachWireToStepPort("condition_socket");
+                          moveStep(-1);
                         }}
                       >
+                        <ArrowUp size={12} />
+                      </button>
+                      <button
+                        type="button"
+                        className="ve-icon-btn"
+                        disabled={idx === steps.length - 1}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          moveStep(1);
+                        }}
+                      >
+                        <ArrowDown size={12} />
+                      </button>
+                      <button
+                        type="button"
+                        className="ve-icon-btn ve-icon-danger"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          deleteStep();
+                        }}
+                      >
+                        <Trash2 size={12} />
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Condition Socket */}
+                  <div className="ve-cond-socket-bar">
+                    <span className="ve-socket-label">CONDITION SOCKET</span>
+                    {condEdge ? (
+                      <span className="ve-param-wired">
                         <Link2 size={11} />
-                        <span>Wire Condition</span>
-                      </button>
-                    )}
-                    <button
-                      type="button"
-                      className="ve-icon-btn"
-                      disabled={idx === 0}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        moveStep(-1);
-                      }}
-                    >
-                      <ArrowUp size={12} />
-                    </button>
-                    <button
-                      type="button"
-                      className="ve-icon-btn"
-                      disabled={idx === steps.length - 1}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        moveStep(1);
-                      }}
-                    >
-                      <ArrowDown size={12} />
-                    </button>
-                    <button
-                      type="button"
-                      className="ve-icon-btn ve-icon-danger"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        deleteStep();
-                      }}
-                    >
-                      <Trash2 size={12} />
-                    </button>
-                  </div>
-                </div>
-
-                {/* Condition Socket */}
-                <div className="ve-cond-socket-bar">
-                  <span className="ve-socket-label">CONDITION SOCKET</span>
-                  {condEdge ? (
-                    <span className="ve-param-wired">
-                      <Link2 size={11} />
-                      <span>
-                        Wired from {condEdge.from_node}.{condEdge.from_port}
+                        <span>
+                          Wired from {condEdge.from_node}.{condEdge.from_port}
+                        </span>
                       </span>
-                    </span>
-                  ) : (
-                    <div className="ve-cond-socket-controls">
-                      <select
-                        className="ve-pill-select"
-                        value={condSock.block_id}
-                        onChange={(e) => {
-                          const cblk = findBlock(blocks, e.target.value);
-                          updateStep({
-                            condition_socket: {
-                              block_id: e.target.value,
-                              params: { ...(cblk?.defaults || {}) },
-                            },
-                          });
-                        }}
-                      >
-                        {conditionBlocks.map((cb) => {
-                          const cid = blockCanonicalId(cb);
-                          return (
-                            <option key={cid} value={cid}>
-                              {blockDisplayName(cb)}
-                            </option>
-                          );
-                        })}
-                        <option value="builtin:expr_higher_atk_than">
-                          Compare Higher ATK
-                        </option>
-                      </select>
+                    ) : (
+                      <div className="ve-cond-socket-controls">
+                        <select
+                          className="ve-pill-select"
+                          value={condSock.block_id}
+                          onChange={(e) => {
+                            const cblk = findBlock(blocks, e.target.value);
+                            updateStep({
+                              condition_socket: {
+                                block_id: e.target.value,
+                                params: { ...(cblk?.defaults || {}) },
+                              },
+                            });
+                          }}
+                        >
+                          {conditionBlocks.map((cb) => {
+                            const cid = blockCanonicalId(cb);
+                            return (
+                              <option key={cid} value={cid}>
+                                {blockDisplayName(cb)}
+                              </option>
+                            );
+                          })}
+                          <option value="builtin:expr_higher_atk_than">
+                            Compare Higher ATK
+                          </option>
+                        </select>
 
-                      {(() => {
-                        const cblk = findBlock(blocks, condSock.block_id);
-                        const cinputs = normalizeInputs(cblk?.inputs);
-                        if (cinputs.length === 0) return null;
-                        return cinputs.map((cin) => (
-                          <div key={cin.name} className="ve-param-pill">
-                            <span className="ve-param-key">{cin.name}:</span>
-                            {renderParamInput(
-                              cin,
-                              condSock.params?.[cin.name] ?? cin.default,
-                              (val) =>
-                                updateStep({
-                                  condition_socket: {
-                                    ...condSock,
-                                    params: {
-                                      ...(condSock.params || {}),
-                                      [cin.name]: val,
+                        {(() => {
+                          const cblk = findBlock(blocks, condSock.block_id);
+                          const cinputs = normalizeInputs(cblk?.inputs);
+                          if (cinputs.length === 0) return null;
+                          return cinputs.map((cin) => (
+                            <div key={cin.name} className="ve-param-pill">
+                              <span className="ve-param-key">{cin.name}:</span>
+                              {renderParamInput(
+                                cin,
+                                condSock.params?.[cin.name] ?? cin.default,
+                                (val) =>
+                                  updateStep({
+                                    condition_socket: {
+                                      ...condSock,
+                                      params: {
+                                        ...(condSock.params || {}),
+                                        [cin.name]: val,
+                                      },
                                     },
-                                  },
-                                })
-                            )}
-                          </div>
-                        ));
-                      })()}
-                    </div>
-                  )}
-                </div>
-
-                {/* SVG Flow Splitter */}
-                <svg
-                  className="ve-branch-svg-connector"
-                  viewBox="0 0 400 26"
-                  preserveAspectRatio="none"
-                >
-                  <path
-                    d="M 200 0 C 200 13, 100 10, 100 26"
-                    fill="none"
-                    stroke="#10b981"
-                    strokeWidth="2"
-                    strokeOpacity="0.7"
-                  />
-                  <path
-                    d="M 200 0 C 200 13, 300 10, 300 26"
-                    fill="none"
-                    stroke="#f43f5e"
-                    strokeWidth="2"
-                    strokeOpacity="0.6"
-                  />
-                  <circle cx="200" cy="2" r="3" fill="#22d3ee" />
-                  <circle cx="100" cy="24" r="3" fill="#10b981" />
-                  <circle cx="300" cy="24" r="3" fill="#f43f5e" />
-                </svg>
-
-                {/* Side-by-side THEN and ELSE sub-stacks */}
-                <div className="ve-branch-columns">
-                  <div className="ve-branch-col ve-branch-then">
-                    <div className="ve-branch-col-hdr">
-                      <span className="ve-branch-tag ve-tag-then">THEN</span>
-                      <button
-                        type="button"
-                        className="btn btn-sm btn-ghost"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          onSelectTarget({
-                            effectIndex,
-                            lane,
-                            branchPath: [...branchPath, idx, "then"],
-                          });
-                        }}
-                      >
-                        <Plus size={11} />
-                        <span>Target THEN</span>
-                      </button>
-                    </div>
-                    {renderStepList(
-                      effectIndex,
-                      eff,
-                      lane,
-                      thenSteps,
-                      [...branchPath, idx, "then"],
-                      depth + 1
+                                  })
+                              )}
+                            </div>
+                          ));
+                        })()}
+                      </div>
                     )}
                   </div>
 
-                  <div className="ve-branch-col ve-branch-else">
-                    <div className="ve-branch-col-hdr">
-                      <span className="ve-branch-tag ve-tag-else">ELSE</span>
-                      <button
-                        type="button"
-                        className="btn btn-sm btn-ghost"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          onSelectTarget({
-                            effectIndex,
-                            lane,
-                            branchPath: [...branchPath, idx, "else"],
-                          });
-                        }}
-                      >
-                        <Plus size={11} />
-                        <span>Target ELSE</span>
-                      </button>
+                  {/* SVG Flow Splitter */}
+                  <svg
+                    className="ve-branch-svg-connector"
+                    viewBox="0 0 400 26"
+                    preserveAspectRatio="none"
+                  >
+                    <path
+                      d="M 200 0 C 200 13, 100 10, 100 26"
+                      fill="none"
+                      stroke="#10b981"
+                      strokeWidth="2"
+                      strokeOpacity="0.7"
+                    />
+                    <path
+                      d="M 200 0 C 200 13, 300 10, 300 26"
+                      fill="none"
+                      stroke="#f43f5e"
+                      strokeWidth="2"
+                      strokeOpacity="0.6"
+                    />
+                    <circle cx="200" cy="2" r="3" fill="#22d3ee" />
+                    <circle cx="100" cy="24" r="3" fill="#10b981" />
+                    <circle cx="300" cy="24" r="3" fill="#f43f5e" />
+                  </svg>
+
+                  {/* Side-by-side THEN and ELSE sub-stacks */}
+                  <div className="ve-branch-columns">
+                    <div className="ve-branch-col ve-branch-then">
+                      <div className="ve-branch-col-hdr">
+                        <span className="ve-branch-tag ve-tag-then">THEN</span>
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-ghost"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onSelectTarget({
+                              effectIndex,
+                              lane,
+                              branchPath: [...branchPath, idx, "then"],
+                            });
+                          }}
+                        >
+                          <Plus size={11} />
+                          <span>Target THEN</span>
+                        </button>
+                      </div>
+                      {renderStepList(
+                        effectIndex,
+                        eff,
+                        lane,
+                        thenSteps,
+                        [...branchPath, idx, "then"],
+                        depth + 1
+                      )}
                     </div>
-                    {renderStepList(
-                      effectIndex,
-                      eff,
-                      lane,
-                      elseSteps,
-                      [...branchPath, idx, "else"],
-                      depth + 1
-                    )}
+
+                    <div className="ve-branch-col ve-branch-else">
+                      <div className="ve-branch-col-hdr">
+                        <span className="ve-branch-tag ve-tag-else">ELSE</span>
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-ghost"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onSelectTarget({
+                              effectIndex,
+                              lane,
+                              branchPath: [...branchPath, idx, "else"],
+                            });
+                          }}
+                        >
+                          <Plus size={11} />
+                          <span>Target ELSE</span>
+                        </button>
+                      </div>
+                      {renderStepList(
+                        effectIndex,
+                        eff,
+                        lane,
+                        elseSteps,
+                        [...branchPath, idx, "else"],
+                        depth + 1
+                      )}
+                    </div>
                   </div>
                 </div>
-              </div>
+              </React.Fragment>
             );
           }
 
@@ -1114,162 +2204,170 @@ export function HybridCanvas({
             };
 
             return (
-              <div
-                key={`${idx}-${step.block_id}`}
-                className="ve-branch-node ve-branch-choice"
-              >
-                <div className="ve-block-head">
-                  <div className="ve-block-title-row">
-                    <Split size={14} color="var(--accent-amber)" />
-                    <span className="ve-block-name">
-                      Player Choice (Duel.SelectOption)
-                    </span>
-                    <span className="badge badge-amber">
-                      {options.length} Options
-                    </span>
+              <React.Fragment key={`${idx}-${step.block_id}`}>
+                {renderConjunctionDivider()}
+                <div className="ve-branch-node ve-branch-choice">
+                  <div className="ve-block-head">
+                    <div className="ve-block-title-row">
+                      <Split size={14} color="var(--accent-amber)" />
+                      <span className="ve-block-name">
+                        Player Choice (Duel.SelectOption)
+                      </span>
+                      <span className="badge badge-amber">
+                        {options.length} Options
+                      </span>
+                    </div>
+                    <div className="ve-block-actions">
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-ghost"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          addOption();
+                        }}
+                      >
+                        <Plus size={11} />
+                        <span>Add Option</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="ve-icon-btn"
+                        disabled={idx === 0}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          moveStep(-1);
+                        }}
+                      >
+                        <ArrowUp size={12} />
+                      </button>
+                      <button
+                        type="button"
+                        className="ve-icon-btn"
+                        disabled={idx === steps.length - 1}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          moveStep(1);
+                        }}
+                      >
+                        <ArrowDown size={12} />
+                      </button>
+                      <button
+                        type="button"
+                        className="ve-icon-btn ve-icon-danger"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          deleteStep();
+                        }}
+                      >
+                        <Trash2 size={12} />
+                      </button>
+                    </div>
                   </div>
-                  <div className="ve-block-actions">
-                    <button
-                      type="button"
-                      className="btn btn-sm btn-ghost"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        addOption();
-                      }}
-                    >
-                      <Plus size={11} />
-                      <span>Add Option</span>
-                    </button>
-                    <button
-                      type="button"
-                      className="ve-icon-btn"
-                      disabled={idx === 0}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        moveStep(-1);
-                      }}
-                    >
-                      <ArrowUp size={12} />
-                    </button>
-                    <button
-                      type="button"
-                      className="ve-icon-btn"
-                      disabled={idx === steps.length - 1}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        moveStep(1);
-                      }}
-                    >
-                      <ArrowDown size={12} />
-                    </button>
-                    <button
-                      type="button"
-                      className="ve-icon-btn ve-icon-danger"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        deleteStep();
-                      }}
-                    >
-                      <Trash2 size={12} />
-                    </button>
-                  </div>
-                </div>
 
-                <div
-                  className="ve-choice-grid"
-                  style={{
-                    gridTemplateColumns: `repeat(${Math.min(
-                      Math.max(options.length, 1),
-                      3
-                    )}, minmax(220px, 1fr))`,
-                  }}
-                >
-                  {options.map((opt, optIdx) => (
-                    <div key={optIdx} className="ve-branch-col ve-branch-opt">
-                      <div className="ve-branch-col-hdr">
-                        <div className="ve-opt-meta">
-                          <span className="ve-branch-tag ve-tag-opt">
-                            OP {optIdx}
-                          </span>
-                          <input
-                            type="text"
-                            className="ve-pill-input ve-opt-label-input"
-                            value={opt.label || `Option ${optIdx + 1}`}
-                            onClick={(e) => e.stopPropagation()}
-                            onChange={(e) => {
-                              const nextOpts = options.map((o, j) =>
-                                j === optIdx ? { ...o, label: e.target.value } : o
-                              );
-                              updateStep({ options: nextOpts });
-                            }}
-                          />
-                          <span className="ve-strid-pill" title="aux.Stringid(id, prompt_idx)">
-                            str#
+                  <div
+                    className="ve-choice-grid"
+                    style={{
+                      gridTemplateColumns: `repeat(${Math.min(
+                        Math.max(options.length, 1),
+                        3
+                      )}, minmax(220px, 1fr))`,
+                    }}
+                  >
+                    {options.map((opt, optIdx) => (
+                      <div key={optIdx} className="ve-branch-col ve-branch-opt">
+                        <div className="ve-branch-col-hdr">
+                          <div className="ve-opt-meta">
+                            <span className="ve-branch-tag ve-tag-opt">
+                              OP {optIdx}
+                            </span>
                             <input
-                              type="number"
-                              min={0}
-                              max={15}
-                              className="ve-strid-num"
-                              value={opt.prompt_idx ?? optIdx + 1}
+                              type="text"
+                              className="ve-pill-input ve-opt-label-input"
+                              value={opt.label || `Option ${optIdx + 1}`}
                               onClick={(e) => e.stopPropagation()}
                               onChange={(e) => {
                                 const nextOpts = options.map((o, j) =>
                                   j === optIdx
-                                    ? {
-                                        ...o,
-                                        prompt_idx: Math.max(
-                                          0,
-                                          Math.min(15, Number(e.target.value) || 0)
-                                        ),
-                                      }
+                                    ? { ...o, label: e.target.value }
                                     : o
                                 );
                                 updateStep({ options: nextOpts });
                               }}
                             />
-                          </span>
-                        </div>
-                        <div className="ve-block-actions">
-                          <button
-                            type="button"
-                            className="btn btn-sm btn-ghost"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              onSelectTarget({
-                                effectIndex,
-                                lane,
-                                branchPath: [...branchPath, idx, `opt:${optIdx}`],
-                              });
-                            }}
-                          >
-                            <Plus size={11} />
-                          </button>
-                          {options.length > 1 && (
+                            <span
+                              className="ve-strid-pill"
+                              title="aux.Stringid(id, prompt_idx)"
+                            >
+                              str#
+                              <input
+                                type="number"
+                                min={0}
+                                max={15}
+                                className="ve-strid-num"
+                                value={opt.prompt_idx ?? optIdx + 1}
+                                onClick={(e) => e.stopPropagation()}
+                                onChange={(e) => {
+                                  const nextOpts = options.map((o, j) =>
+                                    j === optIdx
+                                      ? {
+                                          ...o,
+                                          prompt_idx: Math.max(
+                                            0,
+                                            Math.min(
+                                              15,
+                                              Number(e.target.value) || 0
+                                            )
+                                          ),
+                                        }
+                                      : o
+                                  );
+                                  updateStep({ options: nextOpts });
+                                }}
+                              />
+                            </span>
+                          </div>
+                          <div className="ve-block-actions">
                             <button
                               type="button"
-                              className="ve-icon-btn ve-icon-danger"
+                              className="btn btn-sm btn-ghost"
                               onClick={(e) => {
                                 e.stopPropagation();
-                                removeOption(optIdx);
+                                onSelectTarget({
+                                  effectIndex,
+                                  lane,
+                                  branchPath: [...branchPath, idx, `opt:${optIdx}`],
+                                });
                               }}
                             >
-                              <Trash2 size={11} />
+                              <Plus size={11} />
                             </button>
-                          )}
+                            {options.length > 1 && (
+                              <button
+                                type="button"
+                                className="ve-icon-btn ve-icon-danger"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  removeOption(optIdx);
+                                }}
+                              >
+                                <Trash2 size={11} />
+                              </button>
+                            )}
+                          </div>
                         </div>
+                        {renderStepList(
+                          effectIndex,
+                          eff,
+                          lane,
+                          opt.steps || [],
+                          [...branchPath, idx, `opt:${optIdx}`],
+                          depth + 1
+                        )}
                       </div>
-                      {renderStepList(
-                        effectIndex,
-                        eff,
-                        lane,
-                        opt.steps || [],
-                        [...branchPath, idx, `opt:${optIdx}`],
-                        depth + 1
-                      )}
-                    </div>
-                  ))}
+                    ))}
+                  </div>
                 </div>
-              </div>
+              </React.Fragment>
             );
           }
 
@@ -1277,35 +2375,165 @@ export function HybridCanvas({
           if (isShortId(step.block_id, "for_each_matching")) {
             const bodySteps = step.steps ?? step.branches?.body ?? [];
             return (
+              <React.Fragment key={`${idx}-${step.block_id}`}>
+                {renderConjunctionDivider()}
+                <div className="ve-branch-node ve-branch-loop">
+                  <div className="ve-block-head">
+                    <div className="ve-block-title-row">
+                      <Repeat size={14} color="var(--accent-emerald)" />
+                      <span className="ve-block-name">For Each Matching Card</span>
+                      <span className="badge badge-emerald">Loop</span>
+                    </div>
+                    <div className="ve-block-actions">
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-ghost"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onSelectTarget({
+                            effectIndex,
+                            lane,
+                            branchPath: [...branchPath, idx, "body"],
+                          });
+                        }}
+                      >
+                        <Plus size={11} />
+                        <span>Target Loop Body</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="ve-icon-btn"
+                        disabled={idx === 0}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          moveStep(-1);
+                        }}
+                      >
+                        <ArrowUp size={12} />
+                      </button>
+                      <button
+                        type="button"
+                        className="ve-icon-btn"
+                        disabled={idx === steps.length - 1}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          moveStep(1);
+                        }}
+                      >
+                        <ArrowDown size={12} />
+                      </button>
+                      <button
+                        type="button"
+                        className="ve-icon-btn ve-icon-danger"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          deleteStep();
+                        }}
+                      >
+                        <Trash2 size={12} />
+                      </button>
+                    </div>
+                  </div>
+                  <div className="ve-param-row">
+                    {inputSpecs.map((spec) => (
+                      <div key={spec.name} className="ve-param-pill">
+                        <span className="ve-param-key">{spec.name}:</span>
+                        {renderParamInput(
+                          spec,
+                          step.params?.[spec.name] ?? spec.default,
+                          (v) => updateStepParam(spec.name, v)
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                  <div className="ve-loop-body">
+                    {renderStepList(
+                      effectIndex,
+                      eff,
+                      lane,
+                      bodySteps,
+                      [...branchPath, idx, "body"],
+                      depth + 1
+                    )}
+                  </div>
+                </div>
+              </React.Fragment>
+            );
+          }
+
+          // 5. Standard Scratch Block (Condition Pill, Cost, Target, Action, Custom Pack Block)
+          const shortId = step.block_id.replace(/^builtin:/, "");
+          const filterParamKey =
+            step.params && typeof step.params.filter_pipeline === "object"
+              ? "filter_pipeline"
+              : step.params && typeof step.params.filter === "object"
+              ? "filter"
+              : null;
+          const canAddFilterPipeline =
+            !filterParamKey &&
+            (FILTERABLE_STEP_IDS.has(shortId) || isPackBlock);
+          const filterObj = filterParamKey
+            ? (step.params[filterParamKey] as FilterPipelineSpec)
+            : null;
+
+          return (
+            <React.Fragment key={`${idx}-${step.block_id}`}>
+              {renderConjunctionDivider()}
               <div
-                key={`${idx}-${step.block_id}`}
-                className="ve-branch-node ve-branch-loop"
+                className={`ve-scratch-block ve-lane-${lane} ${
+                  isPackBlock ? "is-pack-block" : ""
+                }`}
               >
                 <div className="ve-block-head">
                   <div className="ve-block-title-row">
-                    <Repeat size={14} color="var(--accent-emerald)" />
-                    <span className="ve-block-name">For Each Matching Card</span>
-                    <span className="badge badge-emerald">Loop</span>
+                    <span className={`ve-scratch-dot ve-dot-${lane}`} />
+                    <span className="ve-block-name">{displayName}</span>
+                    {isPackBlock && blk?.source_pack && (
+                      <span
+                        className="badge badge-cyan"
+                        title="Derived Pack Mechanic"
+                      >
+                        <Sparkles size={10} />
+                        <span>{blk.source_pack}</span>
+                      </span>
+                    )}
+                    {typeof blk?.helper_module === "string" &&
+                      blk.helper_module && (
+                        <span
+                          className="badge"
+                          title="Auto-bundled helper script"
+                        >
+                          {blk.helper_module}
+                        </span>
+                      )}
+                    {step.node_id && (
+                      <span className="ve-node-id-tag mono">
+                        #{step.node_id}
+                      </span>
+                    )}
                   </div>
+
                   <div className="ve-block-actions">
-                    <button
-                      type="button"
-                      className="btn btn-sm btn-ghost"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        onSelectTarget({
-                          effectIndex,
-                          lane,
-                          branchPath: [...branchPath, idx, "body"],
-                        });
-                      }}
-                    >
-                      <Plus size={11} />
-                      <span>Target Loop Body</span>
-                    </button>
+                    {canAddFilterPipeline && (
+                      <button
+                        type="button"
+                        className="ve-add-filter-btn"
+                        title="Attach a Blender-style composable card filter pipeline"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          updateStepParam("filter_pipeline", {
+                            combinator: "and",
+                          });
+                        }}
+                      >
+                        <Filter size={10} />
+                        <span>+ Filter</span>
+                      </button>
+                    )}
                     <button
                       type="button"
                       className="ve-icon-btn"
+                      title="Move Up"
                       disabled={idx === 0}
                       onClick={(e) => {
                         e.stopPropagation();
@@ -1317,6 +2545,7 @@ export function HybridCanvas({
                     <button
                       type="button"
                       className="ve-icon-btn"
+                      title="Move Down"
                       disabled={idx === steps.length - 1}
                       onClick={(e) => {
                         e.stopPropagation();
@@ -1328,6 +2557,7 @@ export function HybridCanvas({
                     <button
                       type="button"
                       className="ve-icon-btn ve-icon-danger"
+                      title="Remove Block"
                       onClick={(e) => {
                         e.stopPropagation();
                         deleteStep();
@@ -1337,152 +2567,80 @@ export function HybridCanvas({
                     </button>
                   </div>
                 </div>
-                <div className="ve-param-row">
-                  {inputSpecs.map((spec) => (
-                    <div key={spec.name} className="ve-param-pill">
-                      <span className="ve-param-key">{spec.name}:</span>
-                      {renderParamInput(
-                        spec,
-                        step.params?.[spec.name] ?? spec.default,
-                        (v) => updateStepParam(spec.name, v)
-                      )}
-                    </div>
-                  ))}
-                </div>
-                <div className="ve-loop-body">
-                  {renderStepList(
-                    effectIndex,
-                    eff,
-                    lane,
-                    bodySteps,
-                    [...branchPath, idx, "body"],
-                    depth + 1
-                  )}
-                </div>
+
+                {inputSpecs.length > 0 && (
+                  <div
+                    className="ve-param-row"
+                    onClick={(e) => e.stopPropagation()}
+                  >
+                    {inputSpecs
+                      .filter(
+                        (spec) =>
+                          spec.name !== "filter_pipeline" &&
+                          !(spec.name === "filter" && filterParamKey === "filter")
+                      )
+                      .map((spec) => {
+                        const edge = stepEdges.find(
+                          (ed) => ed.to_port === spec.name
+                        );
+                        return (
+                          <div key={spec.name} className="ve-param-pill">
+                            <span className="ve-param-key">{spec.name}:</span>
+                            {renderParamInput(
+                              spec,
+                              step.params?.[spec.name] ?? spec.default,
+                              (v) => updateStepParam(spec.name, v),
+                              edge ? `${edge.from_node}.${edge.from_port}` : undefined
+                            )}
+                            {edge ? (
+                              <button
+                                type="button"
+                                className="ve-icon-btn"
+                                title="Disconnect wire"
+                                onClick={() => {
+                                  updateEffect(effectIndex, (prev) => ({
+                                    ...prev,
+                                    data_edges: (prev.data_edges || []).filter(
+                                      (d) =>
+                                        !(
+                                          d.to_node === edge.to_node &&
+                                          d.to_port === edge.to_port
+                                        )
+                                    ),
+                                  }));
+                                }}
+                              >
+                                <Unlink size={10} />
+                              </button>
+                            ) : (
+                              wiringFrom &&
+                              wiringFrom.effectIndex === effectIndex && (
+                                <button
+                                  type="button"
+                                  className="ve-wire-target-btn"
+                                  title={`Wire ${wiringFrom.nodeId} → ${spec.name}`}
+                                  onClick={() => attachWireToStepPort(spec.name)}
+                                >
+                                  <Link2 size={10} />
+                                  <span>Plug</span>
+                                </button>
+                              )
+                            )}
+                          </div>
+                        );
+                      })}
+                  </div>
+                )}
+
+                {filterParamKey && filterObj && (
+                  <FilterPipelineBuilder
+                    value={filterObj}
+                    onChange={(nextFp) => updateStepParam(filterParamKey, nextFp)}
+                    compact
+                  />
+                )}
               </div>
-            );
-          }
-
-          // 5. Standard Scratch Block (Condition Pill, Cost, Target, Action, Custom Pack Block)
-          return (
-            <div
-              key={`${idx}-${step.block_id}`}
-              className={`ve-scratch-block ve-lane-${lane} ${
-                isPackBlock ? "is-pack-block" : ""
-              }`}
-            >
-              <div className="ve-block-head">
-                <div className="ve-block-title-row">
-                  <span className={`ve-scratch-dot ve-dot-${lane}`} />
-                  <span className="ve-block-name">{displayName}</span>
-                  {isPackBlock && blk?.source_pack && (
-                    <span className="badge badge-cyan" title="Derived Pack Mechanic">
-                      <Sparkles size={10} />
-                      <span>{blk.source_pack}</span>
-                    </span>
-                  )}
-                  {typeof blk?.helper_module === "string" && blk.helper_module && (
-                    <span className="badge" title="Auto-bundled helper script">
-                      {blk.helper_module}
-                    </span>
-                  )}
-                  {step.node_id && (
-                    <span className="ve-node-id-tag mono">#{step.node_id}</span>
-                  )}
-                </div>
-
-                <div className="ve-block-actions">
-                  <button
-                    type="button"
-                    className="ve-icon-btn"
-                    title="Move Up"
-                    disabled={idx === 0}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      moveStep(-1);
-                    }}
-                  >
-                    <ArrowUp size={12} />
-                  </button>
-                  <button
-                    type="button"
-                    className="ve-icon-btn"
-                    title="Move Down"
-                    disabled={idx === steps.length - 1}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      moveStep(1);
-                    }}
-                  >
-                    <ArrowDown size={12} />
-                  </button>
-                  <button
-                    type="button"
-                    className="ve-icon-btn ve-icon-danger"
-                    title="Remove Block"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      deleteStep();
-                    }}
-                  >
-                    <Trash2 size={12} />
-                  </button>
-                </div>
-              </div>
-
-              {inputSpecs.length > 0 && (
-                <div className="ve-param-row" onClick={(e) => e.stopPropagation()}>
-                  {inputSpecs.map((spec) => {
-                    const edge = stepEdges.find((ed) => ed.to_port === spec.name);
-                    return (
-                      <div key={spec.name} className="ve-param-pill">
-                        <span className="ve-param-key">{spec.name}:</span>
-                        {renderParamInput(
-                          spec,
-                          step.params?.[spec.name] ?? spec.default,
-                          (v) => updateStepParam(spec.name, v),
-                          edge ? `${edge.from_node}.${edge.from_port}` : undefined
-                        )}
-                        {edge ? (
-                          <button
-                            type="button"
-                            className="ve-icon-btn"
-                            title="Disconnect wire"
-                            onClick={() => {
-                              updateEffect(effectIndex, (prev) => ({
-                                ...prev,
-                                data_edges: (prev.data_edges || []).filter(
-                                  (d) =>
-                                    !(
-                                      d.to_node === edge.to_node &&
-                                      d.to_port === edge.to_port
-                                    )
-                                ),
-                              }));
-                            }}
-                          >
-                            <Unlink size={10} />
-                          </button>
-                        ) : (
-                          wiringFrom &&
-                          wiringFrom.effectIndex === effectIndex && (
-                            <button
-                              type="button"
-                              className="ve-wire-target-btn"
-                              title={`Wire ${wiringFrom.nodeId} → ${spec.name}`}
-                              onClick={() => attachWireToStepPort(spec.name)}
-                            >
-                              <Link2 size={10} />
-                              <span>Plug</span>
-                            </button>
-                          )
-                        )}
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
-            </div>
+            </React.Fragment>
           );
         })}
       </div>
@@ -1506,7 +2664,10 @@ export function HybridCanvas({
         node_id: nid,
         kind,
         block_id: `builtin:${kind}`,
-        params: { ...(blk?.defaults || {}) },
+        params:
+          kind === "filter_pipeline"
+            ? { combinator: "and" }
+            : { ...(blk?.defaults || {}) },
       };
       updateEffect(effectIndex, (prev) => ({
         ...prev,
@@ -1555,8 +2716,11 @@ export function HybridCanvas({
 
     const maxBottom = vnodes.reduce((acc, vn, i) => {
       const p = getNodePos(vn.node_id, i);
-      return Math.max(acc, p.y + 150);
-    }, 210);
+      const isFp =
+        vn.kind === "filter_pipeline" ||
+        vn.block_id === "builtin:filter_pipeline";
+      return Math.max(acc, p.y + (isFp ? 240 : 160));
+    }, 220);
 
     return (
       <div className="ve-dataflow-section">
@@ -1573,7 +2737,7 @@ export function HybridCanvas({
           >
             <Sliders size={13} color="var(--accent-cyan)" />
             <span>
-              Blender Value Nodes &amp; Data Wires ({vnodes.length} nodes,{" "}
+              Blender Value &amp; Filter Nodes ({vnodes.length} nodes,{" "}
               {edges.length} wires)
             </span>
           </button>
@@ -1581,8 +2745,8 @@ export function HybridCanvas({
           <div className="ve-dataflow-actions">
             {wiringFrom && wiringFrom.effectIndex === effectIndex && (
               <span className="badge badge-amber">
-                Wiring {wiringFrom.nodeId}.{wiringFrom.port} → click an input socket
-                (or{" "}
+                Wiring {wiringFrom.nodeId}.{wiringFrom.port} → click an input
+                socket (or{" "}
                 <button
                   type="button"
                   className="ve-inline-cancel"
@@ -1600,7 +2764,7 @@ export function HybridCanvas({
                 if (e.target.value) addValueNode(e.target.value);
               }}
             >
-              <option value="">+ Add Value Node...</option>
+              <option value="">+ Add Value / Filter Node...</option>
               {valueExprBlocks.map((vb) => {
                 const short = vb.short_id || vb.block_id;
                 return (
@@ -1616,30 +2780,43 @@ export function HybridCanvas({
         {isExpanded && (
           <div
             className="ve-node-board"
-            style={{ minHeight: Math.max(200, maxBottom) }}
+            style={{ minHeight: Math.max(220, maxBottom) }}
           >
             {/* SVG Cubic Bezier Wires */}
             <svg className="ve-wire-svg">
               <defs>
-                <linearGradient id={`wire-grad-${effectIndex}`} x1="0%" y1="0%" x2="100%" y2="0%">
+                <linearGradient
+                  id={`wire-grad-${effectIndex}`}
+                  x1="0%"
+                  y1="0%"
+                  x2="100%"
+                  y2="0%"
+                >
                   <stop offset="0%" stopColor="#22d3ee" />
                   <stop offset="100%" stopColor="#f59e0b" />
                 </linearGradient>
               </defs>
               {edges.map((ed, edgeIdx) => {
-                const fromIdx = vnodes.findIndex((v) => v.node_id === ed.from_node);
+                const fromIdx = vnodes.findIndex(
+                  (v) => v.node_id === ed.from_node
+                );
                 const toIdx = vnodes.findIndex((v) => v.node_id === ed.to_node);
                 if (fromIdx === -1 || toIdx === -1) return null;
                 const p1 = getNodePos(ed.from_node, fromIdx);
                 const p2 = getNodePos(ed.to_node, toIdx);
-                const x1 = p1.x + 216;
+                const fromIsFp =
+                  vnodes[fromIdx]?.kind === "filter_pipeline" ||
+                  vnodes[fromIdx]?.block_id === "builtin:filter_pipeline";
+                const x1 = p1.x + (fromIsFp ? 308 : 216);
                 const y1 = p1.y + 42;
                 const x2 = p2.x + 4;
                 const y2 = p2.y + 52;
                 const cx = Math.max(45, Math.abs(x2 - x1) * 0.5);
                 const pathD = `M ${x1} ${y1} C ${x1 + cx} ${y1}, ${x2 - cx} ${y2}, ${x2} ${y2}`;
                 return (
-                  <g key={`${edgeIdx}-${ed.from_node}-${ed.to_node}-${ed.to_port}`}>
+                  <g
+                    key={`${edgeIdx}-${ed.from_node}-${ed.to_node}-${ed.to_port}`}
+                  >
                     <path
                       d={pathD}
                       fill="none"
@@ -1656,14 +2833,18 @@ export function HybridCanvas({
 
             {vnodes.length === 0 ? (
               <div className="ve-node-board-empty">
-                Add Value Nodes (e.g. <strong>ATK of Card</strong>,{" "}
-                <strong>Count Matching</strong>, <strong>Compare Higher ATK</strong>)
+                Add Value &amp; Filter Nodes (e.g.{" "}
+                <strong>Composable Card Filter Pipeline</strong>,{" "}
+                <strong>ATK of Card</strong>, <strong>Count Matching</strong>)
                 and drag them or plug their output sockets into Scratch block
                 parameters or Branch conditions.
               </div>
             ) : (
               vnodes.map((vn, idx) => {
                 const pos = getNodePos(vn.node_id, idx);
+                const isFilterPipelineNode =
+                  vn.kind === "filter_pipeline" ||
+                  vn.block_id === "builtin:filter_pipeline";
                 const spec = VALUE_NODE_SPECS[vn.kind] || {
                   label: vn.kind,
                   inputs: Object.keys(vn.params || {}),
@@ -1672,15 +2853,18 @@ export function HybridCanvas({
                 };
                 const blk = findBlock(blocks, vn.block_id || vn.kind);
                 const blkInputs = normalizeInputs(blk?.inputs);
-                const inputNames =
-                  blkInputs.length > 0
-                    ? blkInputs.map((i) => i.name)
-                    : spec.inputs;
+                const inputNames = isFilterPipelineNode
+                  ? []
+                  : blkInputs.length > 0
+                  ? blkInputs.map((i) => i.name)
+                  : spec.inputs;
 
                 return (
                   <div
                     key={vn.node_id}
-                    className="ve-blender-node"
+                    className={`ve-blender-node ${
+                      isFilterPipelineNode ? "ve-blender-node-wide" : ""
+                    }`}
                     style={{
                       left: pos.x,
                       top: pos.y,
@@ -1691,7 +2875,9 @@ export function HybridCanvas({
                     <div className="ve-blender-node-hdr">
                       <span className="ve-blender-node-title">{spec.label}</span>
                       <div className="ve-block-actions">
-                        <span className="mono ve-node-id-tag">{vn.node_id}</span>
+                        <span className="mono ve-node-id-tag">
+                          {vn.node_id}
+                        </span>
                         <button
                           type="button"
                           className="ve-icon-btn ve-icon-danger"
@@ -1705,7 +2891,9 @@ export function HybridCanvas({
                     <div className="ve-blender-node-body">
                       {/* Output Socket */}
                       <div className="ve-socket-out-row">
-                        <span className="ve-socket-port-name">out: {spec.output}</span>
+                        <span className="ve-socket-port-name">
+                          out: {spec.output}
+                        </span>
                         <button
                           type="button"
                           className={`ve-socket-dot ve-socket-out ${
@@ -1726,109 +2914,142 @@ export function HybridCanvas({
                         />
                       </div>
 
-                      {/* Inputs / Inline Defaults */}
-                      {inputNames.map((iname) => {
-                        const incoming = edges.find(
-                          (ed) =>
-                            ed.to_node === vn.node_id && ed.to_port === iname
-                        );
-                        const inSpec = blkInputs.find((b) => b.name === iname) || {
-                          name: iname,
-                          type: "any",
-                        };
-                        return (
-                          <div key={iname} className="ve-socket-in-row">
-                            <button
-                              type="button"
-                              className={`ve-socket-dot ve-socket-in ${
-                                incoming ? "is-connected" : ""
-                              }`}
-                              title={
-                                incoming
-                                  ? `Connected: ${incoming.from_node}.${incoming.from_port} (click to disconnect)`
-                                  : wiringFrom
-                                  ? `Plug ${wiringFrom.nodeId} here`
-                                  : `Input socket: ${iname}`
-                              }
-                              onClick={() => {
-                                if (wiringFrom) {
-                                  connectNodes(vn.node_id, iname);
-                                } else if (incoming) {
-                                  updateEffect(effectIndex, (prev) => ({
-                                    ...prev,
-                                    data_edges: (prev.data_edges || []).filter(
-                                      (d) =>
-                                        !(
-                                          d.to_node === vn.node_id &&
-                                          d.to_port === iname
-                                        )
-                                    ),
-                                  }));
-                                }
-                              }}
-                            />
-                            <span className="ve-socket-port-name">{iname}:</span>
-                            {incoming ? (
-                              <span className="ve-param-wired">
-                                {incoming.from_node}.{incoming.from_port}
-                              </span>
-                            ) : (
-                              renderParamInput(
-                                inSpec,
-                                vn.params?.[iname] ?? inSpec.default ?? "",
-                                (val) => {
-                                  updateEffect(effectIndex, (prev) => ({
-                                    ...prev,
-                                    value_nodes: (prev.value_nodes || []).map(
-                                      (node) =>
-                                        node.node_id === vn.node_id
-                                          ? {
-                                              ...node,
-                                              params: {
-                                                ...(node.params || {}),
-                                                [iname]: val,
-                                              },
-                                            }
-                                          : node
-                                    ),
-                                  }));
-                                }
-                              )
-                            )}
-                          </div>
-                        );
-                      })}
+                      {/* Composable Filter Pipeline Builder inside ValueNode */}
+                      {isFilterPipelineNode ? (
+                        <FilterPipelineBuilder
+                          value={(vn.params || {}) as FilterPipelineSpec}
+                          onChange={(nextFp) => {
+                            updateEffect(effectIndex, (prev) => ({
+                              ...prev,
+                              value_nodes: (prev.value_nodes || []).map((node) =>
+                                node.node_id === vn.node_id
+                                  ? {
+                                      ...node,
+                                      params: nextFp as Record<string, unknown>,
+                                    }
+                                  : node
+                              ),
+                            }));
+                          }}
+                          defaultOpen
+                        />
+                      ) : (
+                        <>
+                          {/* Inputs / Inline Defaults */}
+                          {inputNames.map((iname) => {
+                            const incoming = edges.find(
+                              (ed) =>
+                                ed.to_node === vn.node_id &&
+                                ed.to_port === iname
+                            );
+                            const inSpec = blkInputs.find(
+                              (b) => b.name === iname
+                            ) || {
+                              name: iname,
+                              type: "any",
+                            };
+                            return (
+                              <div key={iname} className="ve-socket-in-row">
+                                <button
+                                  type="button"
+                                  className={`ve-socket-dot ve-socket-in ${
+                                    incoming ? "is-connected" : ""
+                                  }`}
+                                  title={
+                                    incoming
+                                      ? `Connected: ${incoming.from_node}.${incoming.from_port} (click to disconnect)`
+                                      : wiringFrom
+                                      ? `Plug ${wiringFrom.nodeId} here`
+                                      : `Input socket: ${iname}`
+                                  }
+                                  onClick={() => {
+                                    if (wiringFrom) {
+                                      connectNodes(vn.node_id, iname);
+                                    } else if (incoming) {
+                                      updateEffect(effectIndex, (prev) => ({
+                                        ...prev,
+                                        data_edges: (
+                                          prev.data_edges || []
+                                        ).filter(
+                                          (d) =>
+                                            !(
+                                              d.to_node === vn.node_id &&
+                                              d.to_port === iname
+                                            )
+                                        ),
+                                      }));
+                                    }
+                                  }}
+                                />
+                                <span className="ve-socket-port-name">
+                                  {iname}:
+                                </span>
+                                {incoming ? (
+                                  <span className="ve-param-wired">
+                                    {incoming.from_node}.{incoming.from_port}
+                                  </span>
+                                ) : (
+                                  renderParamInput(
+                                    inSpec,
+                                    vn.params?.[iname] ?? inSpec.default ?? "",
+                                    (val) => {
+                                      updateEffect(effectIndex, (prev) => ({
+                                        ...prev,
+                                        value_nodes: (
+                                          prev.value_nodes || []
+                                        ).map((node) =>
+                                          node.node_id === vn.node_id
+                                            ? {
+                                                ...node,
+                                                params: {
+                                                  ...(node.params || {}),
+                                                  [iname]: val,
+                                                },
+                                              }
+                                            : node
+                                        ),
+                                      }));
+                                    }
+                                  )
+                                )}
+                              </div>
+                            );
+                          })}
 
-                      {/* Special param for constant/setcode_ref */}
-                      {inputNames.length === 0 &&
-                        Object.entries(vn.params || {}).map(([k, v]) => (
-                          <div key={k} className="ve-socket-in-row">
-                            <span className="ve-socket-port-name">{k}:</span>
-                            <input
-                              type="text"
-                              className="ve-pill-input mono"
-                              value={String(v ?? "")}
-                              onChange={(e) => {
-                                const raw = e.target.value;
-                                updateEffect(effectIndex, (prev) => ({
-                                  ...prev,
-                                  value_nodes: (prev.value_nodes || []).map(
-                                    (node) =>
-                                      node.node_id === vn.node_id
-                                        ? {
-                                            ...node,
-                                            params: {
-                                              ...(node.params || {}),
-                                              [k]: raw,
-                                            },
-                                          }
-                                        : node
-                                  ),
-                                }));
-                              }}
-                            />
-                          </div>
-                        ))}
+                          {/* Special param for constant/setcode_ref */}
+                          {inputNames.length === 0 &&
+                            Object.entries(vn.params || {}).map(([k, v]) => (
+                              <div key={k} className="ve-socket-in-row">
+                                <span className="ve-socket-port-name">
+                                  {k}:
+                                </span>
+                                <input
+                                  type="text"
+                                  className="ve-pill-input mono"
+                                  value={String(v ?? "")}
+                                  onChange={(e) => {
+                                    const raw = e.target.value;
+                                    updateEffect(effectIndex, (prev) => ({
+                                      ...prev,
+                                      value_nodes: (prev.value_nodes || []).map(
+                                        (node) =>
+                                          node.node_id === vn.node_id
+                                            ? {
+                                                ...node,
+                                                params: {
+                                                  ...(node.params || {}),
+                                                  [k]: raw,
+                                                },
+                                              }
+                                            : node
+                                      ),
+                                    }));
+                                  }}
+                                />
+                              </div>
+                            ))}
+                        </>
+                      )}
                     </div>
                   </div>
                 );
@@ -1836,7 +3057,9 @@ export function HybridCanvas({
             )}
 
             {/* Summary of edges to Scratch steps */}
-            {edges.some((ed) => !vnodes.some((v) => v.node_id === ed.to_node)) && (
+            {edges.some(
+              (ed) => !vnodes.some((v) => v.node_id === ed.to_node)
+            ) && (
               <div className="ve-step-wires-bar">
                 <span className="ve-socket-label">STEP PARAMETER WIRES:</span>
                 {edges
@@ -1863,7 +3086,8 @@ export function HybridCanvas({
             Hybrid Effect Pipeline Canvas
           </span>
           <span className="badge">
-            {program.effects.length} effect{program.effects.length === 1 ? "" : "s"}
+            {program.effects.length} effect
+            {program.effects.length === 1 ? "" : "s"}
           </span>
           {program.helpers.map((h) => (
             <span key={h} className="badge badge-cyan">
@@ -1886,8 +3110,9 @@ export function HybridCanvas({
           <Zap size={28} color="var(--accent-amber)" />
           <h3>No Effect Pipelines Yet</h3>
           <p>
-            Click <strong>+ Add Effect Pipeline</strong> or choose any Trigger or
-            ROES Custom Mechanic block from the left Block Palette to begin.
+            Click <strong>+ Add Effect Pipeline</strong>, parse PSCT text, or
+            choose any Trigger or ROES Custom Mechanic block from the left Block
+            Palette to begin.
           </p>
         </div>
       ) : (
@@ -1994,7 +3219,10 @@ export function HybridCanvas({
 
                   <div className="ve-block-actions">
                     {!isCustom && (
-                      <label className="ve-desc-pill" title="aux.Stringid(id, idx)">
+                      <label
+                        className="ve-desc-pill"
+                        title="aux.Stringid(id, idx)"
+                      >
                         <span>str#</span>
                         <input
                           type="number"

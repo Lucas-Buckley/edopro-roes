@@ -94,12 +94,173 @@ export interface WorkspacePackSummary {
   updated_at?: string;
 }
 
+export interface StudioSettings {
+  conflict_policy: ConflictPolicy;
+  allow_vanilla_lan_override: boolean;
+  auto_subscribe_followed_creators: string[];
+  github_oauth_client_id: string;
+  github_app_client_id: string;
+}
+
+export interface FollowedCreatorEntry {
+  catalog_url: string;
+  source: string;
+  display_name: string;
+  auto_subscribe_new: boolean;
+  known_packs: string[];
+  followed_at: string;
+  last_checked_at: string;
+}
+
+export interface SettingsResponse {
+  ok: boolean;
+  profile: string;
+  settings: StudioSettings;
+  followed_creators: Record<string, FollowedCreatorEntry>;
+}
+
+export interface SettingsPatch {
+  conflict_policy?: ConflictPolicy;
+  allow_vanilla_lan_override?: boolean;
+  auto_subscribe_followed_creators?: string[];
+  github_oauth_client_id?: string;
+  github_app_client_id?: string;
+}
+
+export interface CatalogPackItem {
+  pack_id: string;
+  pack_key: string;
+  pack_version: string;
+  title: string;
+  description?: string;
+  card_count: number;
+  pack_json_url: string;
+  compat_sha256: string;
+  art_privacy?: "public" | "private_vault" | string;
+}
+
+export interface CreatorCatalog {
+  schema_version?: number;
+  creator_id: string;
+  display_name: string;
+  updated_at?: string;
+  catalog_url?: string;
+  fallback_single_pack?: boolean;
+  packs: CatalogPackItem[];
+}
+
+export interface CatalogFetchResponse {
+  ok: boolean;
+  source: string;
+  creator_id: string;
+  display_name: string;
+  catalog_url: string;
+  fallback_single_pack: boolean;
+  pack_count: number;
+  packs: CatalogPackItem[];
+  catalog: CreatorCatalog;
+}
+
+export interface CatalogSubscribeRequest {
+  source: string;
+  pack_ids?: string[];
+  all?: boolean;
+  follow_new_packs?: boolean;
+  policy?: ConflictPolicy;
+  allow_unsigned?: boolean;
+  no_vendor_check?: boolean;
+}
+
+export interface CatalogSubscribeResponse {
+  ok: boolean;
+  creator_id: string;
+  catalog_url: string;
+  follow_new_packs: boolean;
+  subscribed: string[];
+  count: number;
+  known_packs: string[];
+  followed_creator: FollowedCreatorEntry;
+  results: Record<string, SyncResult>;
+  profile_compat_sha256: string;
+}
+
+export interface DependencyUpdateItem {
+  pack_key: string;
+  block_id: string;
+  pinned_version: string;
+  latest_version: string;
+  pinned_sha256: string;
+  latest_sha256: string;
+  release_notes?: string;
+  breaking_hint?: string;
+  source_url?: string;
+}
+
+export interface DependencyUpdatesResponse {
+  ok: boolean;
+  workspace_key: string;
+  checked_count: number;
+  has_updates: boolean;
+  updates: DependencyUpdateItem[];
+}
+
+export interface UpgradeDependencyResponse {
+  ok: boolean;
+  workspace_key: string;
+  pack_key: string;
+  block_id: string;
+  previous_version: string;
+  pinned_version: string;
+  previous_sha256: string;
+  pinned_sha256: string;
+  block_path: string;
+  helper_path?: string | null;
+  pinned_dependency: Record<string, unknown>;
+  ready_for_engine_verify: boolean;
+}
+
+export interface VisualToPsctRequest {
+  program: Record<string, unknown>;
+  pack?: string;
+  card?: Partial<CardRecord>;
+}
+
+export interface VisualToPsctResponse {
+  ok: boolean;
+  psct: string;
+  psct_text: string;
+  text?: string;
+  [key: string]: unknown;
+}
+
+export interface VisualFromPsctRequest {
+  psct?: string;
+  psct_text?: string;
+  effect_text?: string;
+  text?: string;
+  passcode?: number;
+  name?: string;
+  card_type_hint?: string;
+  pack?: string;
+  card?: Partial<CardRecord>;
+}
+
+export interface VisualFromPsctResponse {
+  ok: boolean;
+  program: Record<string, unknown>;
+  [key: string]: unknown;
+}
+
 export interface StudioStatus {
   ok: boolean;
   profile: string;
   schema_version: number;
   profile_compat_sha256: string;
   conflict_policy: ConflictPolicy;
+  allow_vanilla_lan_override?: boolean;
+  settings?: StudioSettings;
+  followed_creators?: Record<string, FollowedCreatorEntry>;
+  followed_creator_count?: number;
   subscription_count: number;
   friend_count: number;
   trusted_creator_count: number;
@@ -384,11 +545,74 @@ export interface MechanicsDescriptor {
   [key: string]: unknown;
 }
 
+export type GitHubAuthMode = "oauth_app" | "github_app" | "pat" | "gh_cli";
+
+export interface AuthMethodInfo {
+  mode: GitHubAuthMode;
+  label: string;
+  badge?: string;
+  description?: string;
+  recommended?: boolean;
+  default?: boolean;
+  flow?: string;
+  scopes?: string;
+  can_create_repos?: boolean;
+  repo_scope?: string;
+  client_id?: string;
+  client_id_configured?: boolean;
+  needs_client_id?: boolean;
+  client_id_source?: string;
+  env_vars?: string[];
+  settings_key?: string;
+  install_url?: string | null;
+  cli_installed?: boolean;
+  authenticated?: boolean;
+  available: boolean;
+  status: string;
+}
+
+export interface ActiveAuthSummary {
+  authenticated: boolean;
+  auth_mode: GitHubAuthMode | string | null;
+  token_kind: string | null;
+  source: string | null;
+  granted_repos: string[] | null;
+  user: { login?: string; name?: string; [key: string]: unknown } | null;
+}
+
 export interface PublishAuthStatus {
   ok: boolean;
   authenticated: boolean;
   user: { login?: string; name?: string; [key: string]: unknown } | null;
   remote_error: string | null;
+  default_mode?: GitHubAuthMode;
+  recommended_mode?: GitHubAuthMode;
+  active_auth?: ActiveAuthSummary;
+  methods?: AuthMethodInfo[];
+  modes?: Record<string, AuthMethodInfo>;
+}
+
+export interface PublishAuthStartRequest {
+  client_id?: string;
+  scopes?: string;
+  auth_mode?: "oauth_app" | "github_app";
+}
+
+export interface PublishAuthPollRequest {
+  device_code: string;
+  client_id?: string;
+  auth_mode?: "oauth_app" | "github_app";
+}
+
+export interface PublishPatResponse {
+  ok: boolean;
+  authenticated: boolean;
+  auth_mode: string;
+  auth_label: string;
+  token_kind: string;
+  scopes: string[];
+  user: { login?: string; name?: string; [key: string]: unknown } | null;
+  token_store: string;
 }
 
 export class ApiError extends Error {
@@ -615,6 +839,25 @@ export const studioApi = {
       pack_key: packKey,
     }),
 
+  // Settings & Multi-Pack Creator Catalogs
+  getSettings: () => requestJson<SettingsResponse>("GET", "/api/settings"),
+
+  updateSettings: (patch: SettingsPatch) =>
+    requestJson<SettingsResponse>("POST", "/api/settings", patch),
+
+  fetchCreatorCatalog: (source: string) =>
+    requestJson<CatalogFetchResponse>(
+      "GET",
+      `/api/catalog${buildQuery({ source })}`
+    ),
+
+  subscribeCatalog: (payload: CatalogSubscribeRequest) =>
+    requestJson<CatalogSubscribeResponse>(
+      "POST",
+      "/api/catalog/subscribe",
+      payload
+    ),
+
   // Friends, Vault Invites & Trust
   listFriends: () => requestJson<FriendsListResponse>("GET", "/api/friends"),
 
@@ -761,6 +1004,32 @@ export const studioApi = {
       { no_vendor_check: noVendorCheck }
     ),
 
+  getDependencyUpdates: (creatorId: string, packId: string) =>
+    requestJson<DependencyUpdatesResponse>(
+      "GET",
+      `/api/workspace/${encodeURIComponent(creatorId)}/${encodeURIComponent(
+        packId
+      )}/dep-updates`
+    ),
+
+  upgradeDependencyPin: (
+    creatorId: string,
+    packId: string,
+    depPackKey: string,
+    blockId: string
+  ) =>
+    requestJson<UpgradeDependencyResponse>(
+      "POST",
+      `/api/workspace/${encodeURIComponent(creatorId)}/${encodeURIComponent(
+        packId
+      )}/upgrade-dep`,
+      {
+        pack_key: depPackKey,
+        dep_pack_key: depPackKey,
+        block_id: blockId,
+      }
+    ),
+
   listCards: (packRef: string) =>
     requestJson<{
       ok: boolean;
@@ -896,6 +1165,16 @@ export const studioApi = {
   }) =>
     requestJson<Record<string, unknown>>("POST", "/api/visual/roundtrip", opts),
 
+  visualToPsct: (payload: VisualToPsctRequest) =>
+    requestJson<VisualToPsctResponse>("POST", "/api/visual/to-psct", payload),
+
+  visualFromPsct: (payload: VisualFromPsctRequest) =>
+    requestJson<VisualFromPsctResponse>(
+      "POST",
+      "/api/visual/from-psct",
+      payload
+    ),
+
   listMechanics: (packRef?: string) =>
     requestJson<{
       ok: boolean;
@@ -922,17 +1201,49 @@ export const studioApi = {
       `/api/publish/auth${buildQuery({ check_remote: checkRemote })}`
     ),
 
-  publishAuthStart: (opts?: { client_id?: string; scopes?: string }) =>
+  publishAuthStart: (opts?: PublishAuthStartRequest) =>
     requestJson<Record<string, unknown>>(
       "POST",
       "/api/publish/auth/start",
-      opts ?? {}
+      {
+        auth_mode: opts?.auth_mode ?? "oauth_app",
+        client_id: opts?.client_id,
+        scopes: opts?.scopes,
+      }
     ),
 
-  publishAuthPoll: (deviceCode: string, clientId?: string) =>
-    requestJson<Record<string, unknown>>("POST", "/api/publish/auth/poll", {
-      device_code: deviceCode,
-      client_id: clientId,
+  publishAuthPoll: (
+    optsOrDeviceCode: PublishAuthPollRequest | string,
+    clientId?: string,
+    authMode?: "oauth_app" | "github_app"
+  ) => {
+    const body: PublishAuthPollRequest =
+      typeof optsOrDeviceCode === "string"
+        ? {
+            device_code: optsOrDeviceCode,
+            client_id: clientId,
+            auth_mode: authMode ?? "oauth_app",
+          }
+        : {
+            auth_mode: optsOrDeviceCode.auth_mode ?? "oauth_app",
+            device_code: optsOrDeviceCode.device_code,
+            client_id: optsOrDeviceCode.client_id,
+          };
+    return requestJson<Record<string, unknown>>(
+      "POST",
+      "/api/publish/auth/poll",
+      body
+    );
+  },
+
+  publishPat: (
+    token: string,
+    opts?: { validate?: boolean; granted_repos?: string[] }
+  ) =>
+    requestJson<PublishPatResponse>("POST", "/api/publish/auth/pat", {
+      token,
+      validate: opts?.validate ?? true,
+      granted_repos: opts?.granted_repos,
     }),
 
   publishAuthLogout: () =>

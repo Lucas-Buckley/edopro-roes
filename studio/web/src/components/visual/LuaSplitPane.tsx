@@ -161,7 +161,7 @@ export function LuaSplitPane({
         <div className="ve-lua-actions">
           <label
             className="ve-autosync-toggle"
-            title="Automatically parse Lua edits back into visual blocks after typing stops"
+            title="Automatically parse Lua edits back into Visual Blocks & PSCT after typing stops"
           >
             <input
               type="checkbox"
@@ -176,10 +176,10 @@ export function LuaSplitPane({
             className="btn btn-sm btn-primary"
             disabled={parsing || !luaSource.trim()}
             onClick={() => void onParseLua(luaSource)}
-            title="Reverse-parse Lua source back into Scratch + Branch blocks"
+            title="Reverse-parse Lua source into Visual Blocks and regenerate PSCT text"
           >
             <ArrowLeftRight size={12} />
-            <span>Parse Lua → Visual Blocks</span>
+            <span>Parse Lua → Visual &amp; PSCT</span>
           </button>
 
           <button

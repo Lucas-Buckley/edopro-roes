@@ -1,8 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
+  ArrowRight,
+  ArrowUpCircle,
   Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Copy,
   ExternalLink,
   FlaskConical,
@@ -13,12 +17,15 @@ import {
   LogOut,
   RefreshCw,
   Rocket,
+  Shield,
   ShieldCheck,
+  Terminal,
   XCircle,
 } from "lucide-react";
 import {
   studioApi,
   type CardRecord,
+  type DependencyUpdateItem,
   type PublishAuthStatus,
 } from "../../api/client";
 
@@ -50,6 +57,7 @@ export interface PublishPanelProps {
 }
 
 interface DeviceFlowState {
+  auth_mode: "oauth_app" | "github_app";
   client_id: string;
   device_code: string;
   user_code: string;
@@ -58,6 +66,21 @@ interface DeviceFlowState {
   expires_in: number;
   interval: number;
   statusText: string;
+}
+
+function formatAuthModeLabel(mode?: string | null): string {
+  switch (mode) {
+    case "oauth_app":
+      return "OAuth App";
+    case "github_app":
+      return "GitHub App (Per-Repo)";
+    case "pat":
+      return "Personal Access Token";
+    case "gh_cli":
+      return "gh CLI";
+    default:
+      return "GitHub";
+  }
 }
 
 function parseRepoFromSourceUrl(sourceUrl?: string): {
@@ -99,10 +122,23 @@ export function PublishPanel({
   // 3. GitHub Auth state
   const [authStatus, setAuthStatus] = useState<PublishAuthStatus | null>(null);
   const [checkingAuth, setCheckingAuth] = useState(false);
+  const [selectedAuthMode, setSelectedAuthMode] = useState<
+    "oauth_app" | "github_app"
+  >("oauth_app");
+  const [githubAppClientIdInput, setGithubAppClientIdInput] = useState("");
   const [startingDeviceFlow, setStartingDeviceFlow] = useState(false);
   const [deviceFlow, setDeviceFlow] = useState<DeviceFlowState | null>(null);
   const [copiedUserCode, setCopiedUserCode] = useState(false);
+  const [showPatSection, setShowPatSection] = useState(false);
+  const [patInput, setPatInput] = useState("");
+  const [savingPat, setSavingPat] = useState(false);
   const pollTimerRef = useRef<number | null>(null);
+
+  // 3b. Pinned Dependency Updates state
+  const [depUpdates, setDepUpdates] = useState<DependencyUpdateItem[]>([]);
+  const [dismissedDepKeys, setDismissedDepKeys] = useState<string[]>([]);
+  const [upgradingDepKey, setUpgradingDepKey] = useState<string | null>(null);
+  const [upgradedNotice, setUpgradedNotice] = useState<string | null>(null);
 
   // 4. Privacy & Release Settings
   const parsedRepo = useMemo(
@@ -184,6 +220,76 @@ export function PublishPanel({
       clearPollTimer();
     };
   }, [refreshAuthStatus, clearPollTimer]);
+
+  const checkPinnedDepUpdates = useCallback(async () => {
+    if (!creatorId || !packId) {
+      setDepUpdates([]);
+      return;
+    }
+    try {
+      const res = await studioApi.getDependencyUpdates(creatorId, packId);
+      setDepUpdates(Array.isArray(res.updates) ? res.updates : []);
+    } catch {
+      // Non-blocking: ignore offline/unconfigured upstream check errors
+      setDepUpdates([]);
+    }
+  }, [creatorId, packId]);
+
+  useEffect(() => {
+    setUpgradedNotice(null);
+    checkPinnedDepUpdates();
+  }, [checkPinnedDepUpdates]);
+
+  const depNoticeKey = (dep: DependencyUpdateItem) =>
+    `${dep.pack_key}:${dep.block_id}:${dep.latest_version}`;
+
+  const visibleDepUpdates = useMemo(
+    () => depUpdates.filter((d) => !dismissedDepKeys.includes(depNoticeKey(d))),
+    [depUpdates, dismissedDepKeys]
+  );
+
+  const handleKeepCurrentPin = (dep: DependencyUpdateItem) => {
+    const k = depNoticeKey(dep);
+    setDismissedDepKeys((prev) => (prev.includes(k) ? prev : [...prev, k]));
+  };
+
+  const handleUpgradeDependencyPin = async (dep: DependencyUpdateItem) => {
+    const k = depNoticeKey(dep);
+    setUpgradingDepKey(k);
+    try {
+      const res = await studioApi.upgradeDependencyPin(
+        creatorId,
+        packId,
+        dep.pack_key,
+        dep.block_id
+      );
+      setDepUpdates((prev) =>
+        prev.filter(
+          (item) =>
+            !(
+              item.pack_key === dep.pack_key &&
+              item.block_id === dep.block_id
+            )
+        )
+      );
+      setUpgradedNotice(
+        `Upgraded ${dep.pack_key}:${dep.block_id} from v${res.previous_version || dep.pinned_version} to v${res.pinned_version}. Click "Verify All" below to test your cards in the ocgcore engine.`
+      );
+      onToast(
+        "success",
+        `Upgraded ${dep.block_id} to v${res.pinned_version}. Click Verify All to test in the duel engine!`
+      );
+    } catch (err) {
+      onToast(
+        "error",
+        err instanceof Error
+          ? err.message
+          : "Failed to upgrade pinned dependency"
+      );
+    } finally {
+      setUpgradingDepKey(null);
+    }
+  };
 
   const copyText = async (
     text: string,
@@ -303,16 +409,17 @@ export function PublishPanel({
     }
   };
 
-  // --- 3. GitHub Device Flow ---
+  // --- 3. GitHub Device Flow & PAT ---
   const schedulePoll = useCallback(
     (flow: DeviceFlowState, delaySeconds: number) => {
       clearPollTimer();
       pollTimerRef.current = window.setTimeout(async () => {
         try {
-          const pollRes = await studioApi.publishAuthPoll(
-            flow.device_code,
-            flow.client_id
-          );
+          const pollRes = await studioApi.publishAuthPoll({
+            device_code: flow.device_code,
+            client_id: flow.client_id,
+            auth_mode: flow.auth_mode,
+          });
           const st = String(pollRes.status || "");
           if (st === "authorized") {
             setDeviceFlow(null);
@@ -323,7 +430,7 @@ export function PublishPanel({
             }
             onToast(
               "success",
-              `Signed in to GitHub${
+              `Signed in to GitHub (${formatAuthModeLabel(flow.auth_mode)})${
                 userObj?.login ? ` as @${userObj.login}` : ""
               }!`
             );
@@ -378,13 +485,26 @@ export function PublishPanel({
     [clearPollTimer, onToast, ownerInput, refreshAuthStatus]
   );
 
-  const handleStartGithubAuth = async () => {
+  const handleStartGithubAuth = async (
+    modeOverride?: "oauth_app" | "github_app"
+  ) => {
+    const mode = modeOverride ?? selectedAuthMode;
+    setSelectedAuthMode(mode);
     setStartingDeviceFlow(true);
     clearPollTimer();
     try {
-      const res = await studioApi.publishAuthStart();
+      const explicitClientId =
+        mode === "github_app" && githubAppClientIdInput.trim()
+          ? githubAppClientIdInput.trim()
+          : undefined;
+      const res = await studioApi.publishAuthStart({
+        auth_mode: mode,
+        client_id: explicitClientId,
+        scopes: mode === "oauth_app" ? "repo" : undefined,
+      });
       const flow: DeviceFlowState = {
-        client_id: String(res.client_id || ""),
+        auth_mode: mode,
+        client_id: String(res.client_id || explicitClientId || ""),
         device_code: String(res.device_code || ""),
         user_code: String(res.user_code || ""),
         verification_uri: String(
@@ -400,16 +520,51 @@ export function PublishPanel({
       };
       setDeviceFlow(flow);
       schedulePoll(flow, flow.interval);
-      onToast("info", `GitHub Device Code ready: ${flow.user_code}`);
+      onToast(
+        "info",
+        `${formatAuthModeLabel(mode)} Device Code ready: ${flow.user_code}`
+      );
     } catch (err) {
       onToast(
         "error",
         err instanceof Error
           ? err.message
-          : "Failed to start GitHub OAuth Device Flow"
+          : "Failed to start GitHub Device Flow"
       );
     } finally {
       setStartingDeviceFlow(false);
+    }
+  };
+
+  const handleSavePat = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const tok = patInput.trim();
+    if (!tok) {
+      onToast("error", "Paste a GitHub Personal Access Token first.");
+      return;
+    }
+    setSavingPat(true);
+    try {
+      const res = await studioApi.publishPat(tok, { validate: true });
+      setPatInput("");
+      setShowPatSection(false);
+      await refreshAuthStatus();
+      if (res.user?.login && !ownerInput) {
+        setOwnerInput(res.user.login);
+      }
+      onToast(
+        "success",
+        `Saved validated GitHub PAT${
+          res.user?.login ? ` for @${res.user.login}` : ""
+        }.`
+      );
+    } catch (err) {
+      onToast(
+        "error",
+        err instanceof Error ? err.message : "GitHub PAT validation failed"
+      );
+    } finally {
+      setSavingPat(false);
     }
   };
 
@@ -421,13 +576,8 @@ export function PublishPanel({
   const handleLogout = async () => {
     try {
       await studioApi.publishAuthLogout();
-      setAuthStatus({
-        ok: true,
-        authenticated: false,
-        user: null,
-        remote_error: null,
-      });
-      onToast("info", "Signed out of GitHub.");
+      await refreshAuthStatus();
+      onToast("info", "Cleared stored Studio GitHub credentials.");
     } catch (err) {
       onToast(
         "error",
@@ -527,8 +677,138 @@ export function PublishPanel({
       ? `https://github.com/${ownerInput.trim()}/${repoNameInput.trim()}/releases/latest/download/pack.json`
       : "");
 
+  const oauthMethod = authStatus?.modes?.oauth_app;
+  const githubAppMethod = authStatus?.modes?.github_app;
+  const ghCliMethod = authStatus?.modes?.gh_cli;
+  const activeAuthMode = authStatus?.active_auth?.auth_mode || null;
+  const grantedRepos = authStatus?.active_auth?.granted_repos || null;
+
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+      {/* Non-Intrusive Pinned Dependency Update Banner */}
+      {upgradedNotice ? (
+        <div className="callout callout-emerald" style={{ justifyContent: "space-between", alignItems: "center", flexWrap: "wrap" }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 9 }}>
+            <CheckCircle2 size={16} style={{ flexShrink: 0 }} />
+            <span>{upgradedNotice}</span>
+          </div>
+          <button
+            type="button"
+            className="btn btn-cyan btn-sm"
+            disabled={verifyingAll || cards.length === 0}
+            onClick={handleVerifyAll}
+          >
+            <FlaskConical size={13} />
+            <span>Verify in Engine</span>
+          </button>
+        </div>
+      ) : null}
+
+      {visibleDepUpdates.length > 0 ? (
+        <section
+          className="panel"
+          style={{
+            borderColor: "var(--accent-amber-border)",
+            background: "rgba(245, 158, 11, 0.06)",
+          }}
+          aria-label="Pinned Dependency Updates"
+        >
+          <div className="panel-header" style={{ marginBottom: 10 }}>
+            <h3 className="panel-title">
+              <ArrowUpCircle size={16} color="var(--accent-amber)" />
+              <span>
+                Pinned Dependency Update{visibleDepUpdates.length === 1 ? "" : "s"} Available (
+                {visibleDepUpdates.length})
+              </span>
+            </h3>
+            <span className="badge badge-amber">Manual Upgrade Only</span>
+          </div>
+
+          <div className="list-stack" style={{ gap: 10 }}>
+            {visibleDepUpdates.map((dep) => {
+              const k = depNoticeKey(dep);
+              const isUpgrading = upgradingDepKey === k;
+              return (
+                <div
+                  key={k}
+                  style={{
+                    padding: 12,
+                    borderRadius: "var(--radius-sm)",
+                    background: "var(--bg-panel)",
+                    border: "1px solid var(--border-subtle)",
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 8,
+                  }}
+                >
+                  <div
+                    style={{
+                      display: "flex",
+                      flexWrap: "wrap",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 10,
+                    }}
+                  >
+                    <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
+                      <span className="mono" style={{ fontWeight: 600, color: "var(--text-primary)" }}>
+                        {dep.pack_key}
+                      </span>
+                      <span className="badge mono">{dep.block_id}</span>
+                      <span className="badge badge-amber mono" style={{ gap: 4 }}>
+                        <span>v{dep.pinned_version}</span>
+                        <ArrowRight size={11} />
+                        <span>v{dep.latest_version}</span>
+                      </span>
+                      {dep.breaking_hint ? (
+                        <span className="badge badge-rose">
+                          <AlertTriangle size={11} />
+                          <span>{dep.breaking_hint}</span>
+                        </span>
+                      ) : null}
+                    </div>
+
+                    <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
+                      <button
+                        type="button"
+                        className="btn btn-primary btn-sm"
+                        disabled={Boolean(upgradingDepKey)}
+                        onClick={() => handleUpgradeDependencyPin(dep)}
+                      >
+                        {isUpgrading ? (
+                          <RefreshCw size={13} className="spin" />
+                        ) : (
+                          <ArrowUpCircle size={13} />
+                        )}
+                        <span>
+                          {isUpgrading
+                            ? "Upgrading Pin..."
+                            : "Upgrade Pin to Latest & Test"}
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-sm"
+                        disabled={isUpgrading}
+                        onClick={() => handleKeepCurrentPin(dep)}
+                      >
+                        Keep Current Pin
+                      </button>
+                    </div>
+                  </div>
+
+                  {dep.release_notes ? (
+                    <div style={{ fontSize: 12, color: "var(--text-secondary)" }}>
+                      {dep.release_notes}
+                    </div>
+                  ) : null}
+                </div>
+              );
+            })}
+          </div>
+        </section>
+      ) : null}
+
       {/* Top Grid: Verify & Local Refresh */}
       <div className="grid-2">
         {/* 1. Verify Pack Cards (ocgcore) */}
@@ -688,21 +968,46 @@ export function PublishPanel({
 
       {/* 3. GitHub OAuth Device Flow + Artwork Privacy */}
       <div className="grid-2">
-        {/* GitHub Account */}
+        {/* GitHub Account (Dual Auth Selector) */}
         <section className="panel">
           <div className="panel-header">
             <h3 className="panel-title">
               <Github size={16} color="var(--text-primary)" />
-              <span>GitHub Account (OAuth Device Flow)</span>
+              <span>GitHub Publishing Account</span>
             </h3>
-            {authStatus?.authenticated ? (
-              <span className="badge badge-emerald">
-                <CheckCircle2 size={11} />
-                <span>Connected</span>
-              </span>
-            ) : (
-              <span className="badge badge-amber">Not Signed In</span>
-            )}
+            <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+              {ghCliMethod ? (
+                <span
+                  className={`badge ${
+                    ghCliMethod.available ? "badge-cyan" : ""
+                  }`}
+                  title={
+                    ghCliMethod.available
+                      ? "gh CLI session detected as silent fallback"
+                      : "gh CLI fallback status"
+                  }
+                >
+                  <Terminal size={11} />
+                  <span>
+                    {ghCliMethod.available
+                      ? "gh CLI ready"
+                      : ghCliMethod.status === "not_signed_in"
+                      ? "gh CLI (not signed in)"
+                      : "gh CLI unavailable"}
+                  </span>
+                </span>
+              ) : null}
+              {authStatus?.authenticated ? (
+                <span className="badge badge-emerald">
+                  <CheckCircle2 size={11} />
+                  <span>
+                    Connected ({formatAuthModeLabel(activeAuthMode)})
+                  </span>
+                </span>
+              ) : (
+                <span className="badge badge-amber">Not Signed In</span>
+              )}
+            </div>
           </div>
 
           {authStatus?.authenticated ? (
@@ -716,11 +1021,28 @@ export function PublishPanel({
                         authStatus.user?.login ||
                         "GitHub Token Active"}
                     </div>
-                    {authStatus.user?.login ? (
-                      <div className="mono" style={{ fontSize: 12, color: "var(--accent-cyan)" }}>
-                        @{authStatus.user.login}
-                      </div>
-                    ) : null}
+                    <div
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        gap: 8,
+                        flexWrap: "wrap",
+                      }}
+                    >
+                      {authStatus.user?.login ? (
+                        <span
+                          className="mono"
+                          style={{ fontSize: 12, color: "var(--accent-cyan)" }}
+                        >
+                          @{authStatus.user.login}
+                        </span>
+                      ) : null}
+                      {activeAuthMode ? (
+                        <span className="badge" style={{ fontSize: 10.5 }}>
+                          {formatAuthModeLabel(activeAuthMode)}
+                        </span>
+                      ) : null}
+                    </div>
                   </div>
                 </div>
                 <div style={{ display: "flex", gap: 8 }}>
@@ -729,6 +1051,7 @@ export function PublishPanel({
                     className="btn btn-ghost btn-sm"
                     disabled={checkingAuth}
                     onClick={refreshAuthStatus}
+                    title="Re-verify GitHub authentication"
                   >
                     <RefreshCw size={13} className={checkingAuth ? "spin" : ""} />
                   </button>
@@ -742,6 +1065,17 @@ export function PublishPanel({
                   </button>
                 </div>
               </div>
+
+              {grantedRepos && grantedRepos.length > 0 ? (
+                <div className="callout callout-cyan" style={{ fontSize: 12 }}>
+                  <Shield size={14} style={{ flexShrink: 0, marginTop: 1 }} />
+                  <div>
+                    <strong>Scoped Repo Access:</strong>{" "}
+                    <span className="mono">{grantedRepos.join(", ")}</span>
+                  </div>
+                </div>
+              ) : null}
+
               {authStatus.remote_error ? (
                 <div className="callout callout-amber">
                   <AlertTriangle size={15} />
@@ -755,7 +1089,8 @@ export function PublishPanel({
               style={{ flexDirection: "column", gap: 10 }}
             >
               <div style={{ fontWeight: 600 }}>
-                Authorize EDOPro Custom Studio on GitHub
+                Authorize EDOPro Custom Studio via{" "}
+                {formatAuthModeLabel(deviceFlow.auth_mode)}
               </div>
               <div style={{ fontSize: 12 }}>
                 1. Open{" "}
@@ -818,29 +1153,278 @@ export function PublishPanel({
             </div>
           ) : (
             <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-              <p style={{ margin: 0, fontSize: 12.5, color: "var(--text-secondary)" }}>
-                Sign in securely via GitHub OAuth Device Flow (no personal access
-                token copy-pasting needed; tokens stay in macOS Keychain / local
-                mode-0600 store).
-              </p>
-              <div>
+              {/* Side-by-Side Dual Auth Mode Selector */}
+              <div
+                style={{
+                  display: "grid",
+                  gridTemplateColumns: "repeat(auto-fit, minmax(210px, 1fr))",
+                  gap: 10,
+                }}
+              >
+                {/* Option 1: 1-Click GitHub OAuth (Recommended Default) */}
+                <div
+                  role="button"
+                  tabIndex={0}
+                  onClick={() => setSelectedAuthMode("oauth_app")}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" || e.key === " ") {
+                      e.preventDefault();
+                      setSelectedAuthMode("oauth_app");
+                    }
+                  }}
+                  style={{
+                    padding: 12,
+                    borderRadius: "var(--radius-sm)",
+                    border: `1px solid ${
+                      selectedAuthMode === "oauth_app"
+                        ? "var(--accent-amber-border)"
+                        : "var(--border-subtle)"
+                    }`,
+                    background:
+                      selectedAuthMode === "oauth_app"
+                        ? "var(--accent-amber-dim)"
+                        : "var(--bg-elevated)",
+                    cursor: "pointer",
+                    display: "flex",
+                    flexDirection: "column",
+                    justifyContent: "space-between",
+                    gap: 10,
+                  }}
+                >
+                  <div>
+                    <div
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: 6,
+                        marginBottom: 5,
+                      }}
+                    >
+                      <span style={{ fontWeight: 600, fontSize: 13 }}>
+                        1-Click GitHub OAuth
+                      </span>
+                      <span className="badge badge-amber" style={{ fontSize: 10 }}>
+                        Recommended
+                      </span>
+                    </div>
+                    <p style={{ margin: 0, fontSize: 11.5, color: "var(--text-secondary)" }}>
+                      {oauthMethod?.description ||
+                        "Device Flow with automatic repo setup and GitHub Release publishing."}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-sm"
+                    disabled={startingDeviceFlow}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      handleStartGithubAuth("oauth_app");
+                    }}
+                  >
+                    {startingDeviceFlow && selectedAuthMode === "oauth_app" ? (
+                      <RefreshCw size={13} className="spin" />
+                    ) : (
+                      <Github size={13} />
+                    )}
+                    <span>
+                      {startingDeviceFlow && selectedAuthMode === "oauth_app"
+                        ? "Starting..."
+                        : "Sign in with OAuth"}
+                    </span>
+                  </button>
+                </div>
+
+                {/* Option 2: GitHub App (Per-Repo Fine-Grained Scope) */}
+                <div
+                  role="button"
+                  tabIndex={0}
+                  onClick={() => setSelectedAuthMode("github_app")}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" || e.key === " ") {
+                      e.preventDefault();
+                      setSelectedAuthMode("github_app");
+                    }
+                  }}
+                  style={{
+                    padding: 12,
+                    borderRadius: "var(--radius-sm)",
+                    border: `1px solid ${
+                      selectedAuthMode === "github_app"
+                        ? "var(--accent-cyan-border)"
+                        : "var(--border-subtle)"
+                    }`,
+                    background:
+                      selectedAuthMode === "github_app"
+                        ? "var(--accent-cyan-dim)"
+                        : "var(--bg-elevated)",
+                    cursor: "pointer",
+                    display: "flex",
+                    flexDirection: "column",
+                    justifyContent: "space-between",
+                    gap: 10,
+                  }}
+                >
+                  <div>
+                    <div
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: 6,
+                        marginBottom: 5,
+                      }}
+                    >
+                      <span style={{ fontWeight: 600, fontSize: 13 }}>
+                        GitHub App
+                      </span>
+                      <span className="badge badge-cyan" style={{ fontSize: 10 }}>
+                        Per-Repo Scope
+                      </span>
+                    </div>
+                    <p style={{ margin: 0, fontSize: 11.5, color: "var(--text-secondary)" }}>
+                      Fine-grained per-repository access via Device Flow. Install
+                      the App on your target repo first (does not create new repos
+                      automatically).
+                    </p>
+                  </div>
+
+                  {githubAppMethod?.needs_client_id &&
+                  !githubAppClientIdInput.trim() ? (
+                    <div
+                      onClick={(e) => e.stopPropagation()}
+                      style={{ display: "flex", flexDirection: "column", gap: 6 }}
+                    >
+                      <input
+                        type="text"
+                        className="input mono"
+                        style={{ fontSize: 11.5, padding: "6px 8px" }}
+                        value={githubAppClientIdInput}
+                        onChange={(e) =>
+                          setGithubAppClientIdInput(e.target.value)
+                        }
+                        placeholder="GitHub App Client ID (or set in Settings)"
+                      />
+                    </div>
+                  ) : null}
+
+                  <div
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      gap: 6,
+                      flexWrap: "wrap",
+                    }}
+                  >
+                    <button
+                      type="button"
+                      className="btn btn-cyan btn-sm"
+                      disabled={
+                        startingDeviceFlow ||
+                        Boolean(
+                          githubAppMethod?.needs_client_id &&
+                            !githubAppClientIdInput.trim()
+                        )
+                      }
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        handleStartGithubAuth("github_app");
+                      }}
+                    >
+                      {startingDeviceFlow && selectedAuthMode === "github_app" ? (
+                        <RefreshCw size={13} className="spin" />
+                      ) : (
+                        <Shield size={13} />
+                      )}
+                      <span>
+                        {startingDeviceFlow && selectedAuthMode === "github_app"
+                          ? "Starting..."
+                          : "Sign in with GitHub App"}
+                      </span>
+                    </button>
+                    {githubAppMethod?.install_url ? (
+                      <a
+                        href={githubAppMethod.install_url}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="btn btn-ghost btn-sm"
+                        onClick={(e) => e.stopPropagation()}
+                      >
+                        <span>Repo Permissions</span>
+                        <ExternalLink size={11} />
+                      </a>
+                    ) : null}
+                  </div>
+                </div>
+              </div>
+
+              {/* Collapsible Manual Token (PAT) Paste Option */}
+              <div
+                style={{
+                  borderTop: "1px solid var(--border-subtle)",
+                  paddingTop: 8,
+                }}
+              >
                 <button
                   type="button"
-                  className="btn btn-primary"
-                  disabled={startingDeviceFlow}
-                  onClick={handleStartGithubAuth}
+                  className="btn btn-ghost btn-sm"
+                  onClick={() => setShowPatSection((v) => !v)}
+                  style={{ paddingLeft: 4, paddingRight: 8 }}
                 >
-                  {startingDeviceFlow ? (
-                    <RefreshCw size={14} className="spin" />
+                  <KeyRound size={13} />
+                  <span>Manual Token (PAT)</span>
+                  {showPatSection ? (
+                    <ChevronUp size={13} />
                   ) : (
-                    <Github size={14} />
+                    <ChevronDown size={13} />
                   )}
-                  <span>
-                    {startingDeviceFlow
-                      ? "Starting Device Flow..."
-                      : "Sign in with GitHub"}
-                  </span>
                 </button>
+
+                {showPatSection ? (
+                  <form
+                    onSubmit={handleSavePat}
+                    style={{
+                      marginTop: 8,
+                      padding: 10,
+                      borderRadius: "var(--radius-sm)",
+                      background: "var(--bg-elevated)",
+                      border: "1px solid var(--border-subtle)",
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: 8,
+                    }}
+                  >
+                    <div style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>
+                      Paste a fine-grained (<span className="mono">github_pat_...</span>)
+                      or classic (<span className="mono">ghp_...</span>) Personal
+                      Access Token with release/repo permissions.
+                    </div>
+                    <div className="inline-form">
+                      <div className="input-grow">
+                        <input
+                          type="password"
+                          className="input mono"
+                          value={patInput}
+                          onChange={(e) => setPatInput(e.target.value)}
+                          placeholder="github_pat_... or ghp_..."
+                          aria-label="GitHub Personal Access Token"
+                        />
+                      </div>
+                      <button
+                        type="submit"
+                        className="btn btn-cyan btn-sm"
+                        disabled={savingPat}
+                      >
+                        {savingPat ? (
+                          <RefreshCw size={13} className="spin" />
+                        ) : (
+                          <KeyRound size={13} />
+                        )}
+                        <span>{savingPat ? "Validating..." : "Save PAT"}</span>
+                      </button>
+                    </div>
+                  </form>
+                ) : null}
               </div>
             </div>
           )}

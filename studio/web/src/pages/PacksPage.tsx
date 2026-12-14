@@ -1,16 +1,23 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   AlertTriangle,
+  BookOpen,
   Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Copy,
   Eye,
   GitCompare,
+  Globe,
   Layers,
+  Lock,
   Plus,
   RefreshCw,
   RotateCcw,
+  Save,
   Search,
+  Settings,
   Shield,
   ShieldAlert,
   ShieldCheck,
@@ -22,11 +29,15 @@ import {
   ApiError,
   getArtPreviewUrl,
   studioApi,
+  type CatalogFetchResponse,
+  type CatalogPackItem,
   type ConflictPolicy,
   type ConflictReport,
   type ConflictsResponse,
+  type FollowedCreatorEntry,
   type PackInfoResponse,
   type PackSubscription,
+  type StudioSettings,
   type StudioStatus,
   type SubscribePackRequest,
 } from "../api/client";
@@ -151,6 +162,84 @@ export function PacksPage({
     overview?: ConflictsResponse;
   } | null>(null);
 
+  // Multi-Pack Creator Catalog Drawer state
+  const [catalogOpen, setCatalogOpen] = useState(false);
+  const [catalogLoading, setCatalogLoading] = useState(false);
+  const [catalogError, setCatalogError] = useState<string | null>(null);
+  const [catalogData, setCatalogData] = useState<CatalogFetchResponse | null>(
+    null
+  );
+  const [catalogSource, setCatalogSource] = useState("");
+  const [selectedCatalogPackIds, setSelectedCatalogPackIds] = useState<
+    string[]
+  >([]);
+  const [followNewPacks, setFollowNewPacks] = useState(false);
+  const [subscribingCatalog, setSubscribingCatalog] = useState(false);
+  const [subscribingCatalogPackId, setSubscribingCatalogPackId] = useState<
+    string | null
+  >(null);
+
+  // Studio Settings card state
+  const [settingsExpanded, setSettingsExpanded] = useState(false);
+  const [settingsLoading, setSettingsLoading] = useState(false);
+  const [savingSettings, setSavingSettings] = useState(false);
+  const [studioSettings, setStudioSettings] = useState<StudioSettings>({
+    conflict_policy: status?.conflict_policy || "auto_remap",
+    allow_vanilla_lan_override: Boolean(
+      status?.settings?.allow_vanilla_lan_override ??
+        status?.allow_vanilla_lan_override ??
+        false
+    ),
+    auto_subscribe_followed_creators:
+      status?.settings?.auto_subscribe_followed_creators || [],
+    github_oauth_client_id: status?.settings?.github_oauth_client_id || "",
+    github_app_client_id: status?.settings?.github_app_client_id || "",
+  });
+  const [followedCreators, setFollowedCreators] = useState<
+    Record<string, FollowedCreatorEntry>
+  >(status?.followed_creators || {});
+  const [oauthClientIdDraft, setOauthClientIdDraft] = useState(
+    status?.settings?.github_oauth_client_id || ""
+  );
+  const [appClientIdDraft, setAppClientIdDraft] = useState(
+    status?.settings?.github_app_client_id || ""
+  );
+
+  useEffect(() => {
+    let cancelled = false;
+    const loadSettings = async () => {
+      setSettingsLoading(true);
+      try {
+        const res = await studioApi.getSettings();
+        if (cancelled) return;
+        setStudioSettings(res.settings);
+        setFollowedCreators(res.followed_creators || {});
+        setOauthClientIdDraft(res.settings.github_oauth_client_id || "");
+        setAppClientIdDraft(res.settings.github_app_client_id || "");
+      } catch {
+        // Fall back to status values if /api/settings is temporarily unreachable
+      } finally {
+        if (!cancelled) setSettingsLoading(false);
+      }
+    };
+    loadSettings();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!status?.settings) return;
+    setStudioSettings((prev) => ({
+      ...prev,
+      ...status.settings,
+      conflict_policy: status.conflict_policy || status.settings!.conflict_policy,
+    }));
+    if (status.followed_creators) {
+      setFollowedCreators(status.followed_creators);
+    }
+  }, [status]);
+
   const packs = useMemo(() => {
     const subs = status?.subscriptions || {};
     return Object.entries(subs)
@@ -172,8 +261,165 @@ export function PacksPage({
   }, [status]);
 
   const currentPolicy: ConflictPolicy =
-    status?.conflict_policy || "auto_remap";
+    status?.conflict_policy || studioSettings.conflict_policy || "auto_remap";
   const compatHash = status?.profile_compat_sha256 || "";
+
+  const isBareGithubHandle = (raw: string) =>
+    /^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?$/.test(raw.trim());
+
+  const openCreatorCatalog = async (rawSource?: string): Promise<boolean> => {
+    const src = (rawSource ?? sourceInput).trim();
+    if (!src) {
+      notify(
+        "warning",
+        "Enter a creator handle or source",
+        "Provide a GitHub handle (e.g. Lucas-Buckley), owner/repo, or catalog URL to browse packs."
+      );
+      return false;
+    }
+    setCatalogOpen(true);
+    setCatalogLoading(true);
+    setCatalogError(null);
+    setCatalogData(null);
+    setCatalogSource(src);
+    setSelectedCatalogPackIds([]);
+    try {
+      const res = await studioApi.fetchCreatorCatalog(src);
+      setCatalogData(res);
+      const existingFollow =
+        followedCreators[res.creator_id]?.auto_subscribe_new ??
+        status?.followed_creators?.[res.creator_id]?.auto_subscribe_new ??
+        false;
+      setFollowNewPacks(Boolean(existingFollow));
+      return true;
+    } catch (err) {
+      const msg =
+        err instanceof Error ? err.message : "Failed to load creator catalog";
+      setCatalogError(msg);
+      return false;
+    } finally {
+      setCatalogLoading(false);
+    }
+  };
+
+  const handleToggleCatalogPack = (packId: string) => {
+    setSelectedCatalogPackIds((prev) =>
+      prev.includes(packId)
+        ? prev.filter((id) => id !== packId)
+        : [...prev, packId]
+    );
+  };
+
+  const handleSubscribeCatalog = async (
+    packIds?: string[],
+    singlePackId?: string
+  ) => {
+    if (!catalogData) return;
+    const src = catalogSource || catalogData.source || sourceInput.trim();
+    if (singlePackId) {
+      setSubscribingCatalogPackId(singlePackId);
+    } else {
+      setSubscribingCatalog(true);
+    }
+    try {
+      const res = await studioApi.subscribeCatalog({
+        source: src,
+        pack_ids: packIds,
+        all: !packIds,
+        follow_new_packs: followNewPacks,
+        policy: currentPolicy,
+      });
+      await onRefresh();
+      try {
+        const refreshed = await studioApi.getSettings();
+        setStudioSettings(refreshed.settings);
+        setFollowedCreators(refreshed.followed_creators || {});
+      } catch {
+        // Ignore non-fatal refresh error
+      }
+      notify(
+        "success",
+        `Subscribed to ${res.count} pack${res.count === 1 ? "" : "s"} from ${
+          catalogData.display_name || res.creator_id
+        }`,
+        [
+          res.subscribed.join(", "),
+          res.follow_new_packs ? "Auto-subscribe enabled for new packs" : null,
+        ]
+          .filter(Boolean)
+          .join(" • ")
+      );
+      if (!singlePackId) {
+        setCatalogOpen(false);
+        setSourceInput("");
+      } else {
+        setSelectedCatalogPackIds((prev) =>
+          prev.filter((id) => id !== singlePackId)
+        );
+      }
+    } catch (err) {
+      notify(
+        "error",
+        "Catalog subscribe failed",
+        err instanceof Error ? err.message : "Unable to subscribe from catalog"
+      );
+    } finally {
+      setSubscribingCatalog(false);
+      setSubscribingCatalogPackId(null);
+    }
+  };
+
+  const handleFollowNewToggle = async (nextFollow: boolean) => {
+    setFollowNewPacks(nextFollow);
+    if (!catalogData) return;
+    const currentAuto = new Set(
+      studioSettings.auto_subscribe_followed_creators || []
+    );
+    if (nextFollow) {
+      currentAuto.add(catalogData.creator_id);
+    } else {
+      currentAuto.delete(catalogData.creator_id);
+    }
+    try {
+      const res = await studioApi.updateSettings({
+        auto_subscribe_followed_creators: Array.from(currentAuto).sort(),
+      });
+      setStudioSettings(res.settings);
+      setFollowedCreators(res.followed_creators || {});
+      await onRefresh();
+    } catch (err) {
+      notify(
+        "error",
+        "Could not update follow setting",
+        err instanceof Error ? err.message : "Settings update failed"
+      );
+    }
+  };
+
+  const handleUpdateSettings = async (
+    patch: Partial<StudioSettings>,
+    successTitle: string,
+    successMsg?: string
+  ) => {
+    setSavingSettings(true);
+    try {
+      const res = await studioApi.updateSettings(patch);
+      setStudioSettings(res.settings);
+      setFollowedCreators(res.followed_creators || {});
+      setOauthClientIdDraft(res.settings.github_oauth_client_id || "");
+      setAppClientIdDraft(res.settings.github_app_client_id || "");
+      await onRefresh();
+      notify("success", successTitle, successMsg);
+    } catch (err) {
+      notify(
+        "error",
+        "Settings update failed",
+        err instanceof Error ? err.message : "Could not save Studio settings"
+      );
+    } finally {
+      setSavingSettings(false);
+    }
+  };
 
   const handleSubscribe = async (
     e?: React.FormEvent,
@@ -199,6 +445,34 @@ export function PacksPage({
         "Provide a GitHub handle, owner/repo, URL, or local pack folder."
       );
       return;
+    }
+
+    const hasOverrides = Boolean(
+      req.creator_id || req.pack_id || req.vault_invite || req.pic_url || savedRequest
+    );
+    if (!hasOverrides && isBareGithubHandle(req.source)) {
+      setSubscribing(true);
+      try {
+        const cat = await studioApi.fetchCreatorCatalog(req.source);
+        if (!cat.fallback_single_pack || cat.pack_count > 1) {
+          setCatalogSource(req.source);
+          setCatalogData(cat);
+          setCatalogError(null);
+          setSelectedCatalogPackIds([]);
+          const existingFollow =
+            followedCreators[cat.creator_id]?.auto_subscribe_new ??
+            status?.followed_creators?.[cat.creator_id]?.auto_subscribe_new ??
+            false;
+          setFollowNewPacks(Boolean(existingFollow));
+          setCatalogOpen(true);
+          setSubscribing(false);
+          return;
+        }
+      } catch {
+        // Fall through to normal single-pack subscribe (e.g. friend alias)
+      } finally {
+        setSubscribing(false);
+      }
     }
 
     setSubscribing(true);
@@ -281,6 +555,7 @@ export function PacksPage({
     setUpdatingPolicy(true);
     try {
       await studioApi.setConflictPolicy(newPolicy);
+      setStudioSettings((prev) => ({ ...prev, conflict_policy: newPolicy }));
       await onRefresh();
       const label =
         POLICY_OPTIONS.find((p) => p.value === newPolicy)?.label || newPolicy;
@@ -491,6 +766,18 @@ export function PacksPage({
               />
             </div>
             <button
+              type="button"
+              className="btn btn-cyan"
+              disabled={subscribing || catalogLoading}
+              onClick={() => openCreatorCatalog()}
+              title="Inspect all packs published by a creator before subscribing"
+            >
+              <BookOpen size={15} />
+              <span>
+                {catalogLoading ? "Loading Catalog..." : "Browse Creator Packs"}
+              </span>
+            </button>
+            <button
               type="submit"
               className="btn btn-primary"
               disabled={subscribing}
@@ -615,8 +902,216 @@ export function PacksPage({
             <GitCompare size={14} />
             <span>Compare / Copy</span>
           </button>
+          <button
+            type="button"
+            className={`btn btn-sm ${settingsExpanded ? "btn-cyan" : "btn-ghost"}`}
+            onClick={() => setSettingsExpanded((v) => !v)}
+            aria-expanded={settingsExpanded}
+          >
+            <Settings size={14} />
+            <span>Studio Settings</span>
+            {settingsExpanded ? (
+              <ChevronUp size={13} />
+            ) : (
+              <ChevronDown size={13} />
+            )}
+          </button>
         </div>
       </div>
+
+      {/* Expandable Studio Settings Card */}
+      <section className="panel" style={{ marginBottom: 16 }}>
+        <div
+          className="panel-header"
+          style={{ marginBottom: settingsExpanded ? 14 : 0, cursor: "pointer" }}
+          onClick={() => setSettingsExpanded((v) => !v)}
+        >
+          <h2 className="panel-title">
+            <Settings size={16} color="var(--accent-cyan)" />
+            <span>Studio Settings</span>
+            {studioSettings.allow_vanilla_lan_override ? (
+              <span className="badge badge-amber">LAN Override ON</span>
+            ) : (
+              <span className="badge badge-emerald">
+                <ShieldCheck size={11} />
+                <span>LAN Safeguard Active</span>
+              </span>
+            )}
+          </h2>
+          <button
+            type="button"
+            className="btn btn-ghost btn-sm"
+            onClick={(e) => {
+              e.stopPropagation();
+              setSettingsExpanded((v) => !v);
+            }}
+          >
+            <span>{settingsExpanded ? "Collapse" : "Configure"}</span>
+            {settingsExpanded ? (
+              <ChevronUp size={14} />
+            ) : (
+              <ChevronDown size={14} />
+            )}
+          </button>
+        </div>
+
+        {settingsExpanded ? (
+          <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+            <div className="grid-2">
+              {/* Conflict Policy */}
+              <div className="field-group">
+                <label className="field-label" htmlFor="settings-conflict-policy">
+                  Conflict Policy
+                </label>
+                <select
+                  id="settings-conflict-policy"
+                  className="select"
+                  value={currentPolicy}
+                  disabled={savingSettings || updatingPolicy || settingsLoading}
+                  onChange={(e) =>
+                    handleUpdateSettings(
+                      { conflict_policy: e.target.value as ConflictPolicy },
+                      "Conflict policy saved",
+                      POLICY_OPTIONS.find((o) => o.value === e.target.value)
+                        ?.label || e.target.value
+                    )
+                  }
+                >
+                  {POLICY_OPTIONS.map((opt) => (
+                    <option key={opt.value} value={opt.value}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+                <span style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
+                  Controls how custom race bits, counters, and setcodes from
+                  multiple creators are reconciled during sync.
+                </span>
+              </div>
+
+              {/* LAN Vanilla Override Safeguard (Option 5A) */}
+              <div
+                style={{
+                  padding: 12,
+                  borderRadius: "var(--radius-sm)",
+                  background: studioSettings.allow_vanilla_lan_override
+                    ? "var(--accent-amber-dim)"
+                    : "var(--bg-elevated)",
+                  border: `1px solid ${
+                    studioSettings.allow_vanilla_lan_override
+                      ? "var(--accent-amber-border)"
+                      : "var(--border-subtle)"
+                  }`,
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 8,
+                }}
+              >
+                <label className="checkbox-row" style={{ alignItems: "flex-start" }}>
+                  <input
+                    type="checkbox"
+                    checked={Boolean(studioSettings.allow_vanilla_lan_override)}
+                    disabled={savingSettings || settingsLoading}
+                    onChange={(e) =>
+                      handleUpdateSettings(
+                        { allow_vanilla_lan_override: e.target.checked },
+                        e.target.checked
+                          ? "LAN Vanilla Override enabled"
+                          : "LAN Vanilla Safeguard restored",
+                        e.target.checked
+                          ? "Custom decks are now allowed in LAN rooms with vanilla clients."
+                          : "Vanilla LAN rooms will guard against missing custom card files."
+                      )
+                    }
+                    style={{ marginTop: 2 }}
+                  />
+                  <span style={{ fontSize: 12.5, lineHeight: 1.45 }}>
+                    <strong style={{ color: "var(--text-primary)" }}>
+                      Allow custom decks in LAN rooms with vanilla clients
+                    </strong>{" "}
+                    <span style={{ color: "var(--text-secondary)" }}>
+                      (Advanced — off by default; keep off unless your friend
+                      manually installed your card files)
+                    </span>
+                  </span>
+                </label>
+              </div>
+            </div>
+
+            {/* Optional GitHub Client IDs */}
+            <div
+              style={{
+                paddingTop: 12,
+                borderTop: "1px solid var(--border-subtle)",
+                display: "flex",
+                flexDirection: "column",
+                gap: 10,
+              }}
+            >
+              <div className="grid-2">
+                <div className="field-group">
+                  <label className="field-label" htmlFor="settings-oauth-client-id">
+                    GitHub OAuth Client ID (optional)
+                  </label>
+                  <input
+                    id="settings-oauth-client-id"
+                    type="text"
+                    className="input mono"
+                    value={oauthClientIdDraft}
+                    onChange={(e) => setOauthClientIdDraft(e.target.value)}
+                    placeholder="Ov23li... (leave blank for built-in default)"
+                  />
+                </div>
+                <div className="field-group">
+                  <label className="field-label" htmlFor="settings-app-client-id">
+                    GitHub App Client ID (optional, for per-repo scope)
+                  </label>
+                  <input
+                    id="settings-app-client-id"
+                    type="text"
+                    className="input mono"
+                    value={appClientIdDraft}
+                    onChange={(e) => setAppClientIdDraft(e.target.value)}
+                    placeholder="Iv23li... (for fine-grained GitHub App Device Flow)"
+                  />
+                </div>
+              </div>
+
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  flexWrap: "wrap",
+                  gap: 10,
+                }}
+              >
+                <span style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
+                  Optional overrides saved locally in{" "}
+                  <span className="mono">config/edopro_studio.json</span>.
+                </span>
+                <button
+                  type="button"
+                  className="btn btn-cyan btn-sm"
+                  disabled={savingSettings || settingsLoading}
+                  onClick={() =>
+                    handleUpdateSettings(
+                      {
+                        github_oauth_client_id: oauthClientIdDraft.trim(),
+                        github_app_client_id: appClientIdDraft.trim(),
+                      },
+                      "GitHub Client IDs saved"
+                    )
+                  }
+                >
+                  <Save size={13} />
+                  <span>{savingSettings ? "Saving..." : "Save Client IDs"}</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        ) : null}
+      </section>
 
       {/* Installed Packs Grid */}
       {packs.length === 0 ? (
@@ -1251,6 +1746,332 @@ export function PacksPage({
               </button>
             </div>
           </div>
+        </div>
+      ) : null}
+
+      {/* Multi-Pack Creator Catalog Drawer */}
+      {catalogOpen ? (
+        <div
+          className="modal-backdrop"
+          style={{
+            display: "flex",
+            justifyContent: "flex-end",
+            alignItems: "stretch",
+            padding: 0,
+          }}
+          onClick={() => {
+            if (!subscribingCatalog && !subscribingCatalogPackId) {
+              setCatalogOpen(false);
+            }
+          }}
+        >
+          <aside
+            onClick={(e) => e.stopPropagation()}
+            role="dialog"
+            aria-modal="true"
+            aria-label="Creator Pack Catalog"
+            style={{
+              width: "min(620px, 100vw)",
+              height: "100%",
+              overflowY: "auto",
+              background: "var(--bg-panel)",
+              borderLeft: "1px solid var(--border-strong)",
+              boxShadow: "var(--shadow-lg)",
+              padding: 22,
+              display: "flex",
+              flexDirection: "column",
+              gap: 16,
+            }}
+          >
+            <div className="modal-header" style={{ marginBottom: 0 }}>
+              <div>
+                <h2 className="modal-title" style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                  <BookOpen size={18} color="var(--accent-cyan)" />
+                  <span>
+                    {catalogData
+                      ? `${catalogData.display_name || catalogData.creator_id} — Pack Catalog`
+                      : "Creator Pack Catalog"}
+                  </span>
+                </h2>
+                <div className="pack-key" style={{ marginTop: 4 }}>
+                  {catalogData
+                    ? `@${catalogData.creator_id} • ${catalogData.pack_count} pack${
+                        catalogData.pack_count === 1 ? "" : "s"
+                      }${
+                        catalogData.fallback_single_pack
+                          ? " (single-pack fallback)"
+                          : ""
+                      }`
+                    : catalogSource}
+                </div>
+              </div>
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm"
+                disabled={subscribingCatalog || Boolean(subscribingCatalogPackId)}
+                onClick={() => setCatalogOpen(false)}
+                aria-label="Close catalog drawer"
+              >
+                <X size={16} />
+              </button>
+            </div>
+
+            {catalogLoading ? (
+              <div
+                style={{
+                  padding: 40,
+                  textAlign: "center",
+                  color: "var(--text-secondary)",
+                }}
+              >
+                <RefreshCw size={22} className="spin" />
+                <p style={{ marginTop: 10 }}>
+                  Fetching creator catalog for <span className="mono">{catalogSource}</span>...
+                </p>
+              </div>
+            ) : catalogError ? (
+              <div className="callout callout-rose">
+                <AlertTriangle size={16} style={{ flexShrink: 0, marginTop: 2 }} />
+                <div>
+                  <strong>Could not load creator catalog</strong>
+                  <div style={{ marginTop: 4 }}>{catalogError}</div>
+                </div>
+              </div>
+            ) : catalogData ? (
+              <>
+                {/* Follow & Subscribe All Controls */}
+                <div
+                  style={{
+                    padding: 13,
+                    borderRadius: "var(--radius-md)",
+                    background: "var(--bg-elevated)",
+                    border: "1px solid var(--border-subtle)",
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 12,
+                  }}
+                >
+                  <label className="checkbox-row">
+                    <input
+                      type="checkbox"
+                      checked={followNewPacks}
+                      disabled={subscribingCatalog}
+                      onChange={(e) => handleFollowNewToggle(e.target.checked)}
+                    />
+                    <span style={{ fontSize: 13 }}>
+                      <strong>Auto-subscribe to new packs from this creator</strong>
+                      <span
+                        style={{
+                          display: "block",
+                          fontSize: 11.5,
+                          color: "var(--text-muted)",
+                        }}
+                      >
+                        Future <span className="mono">Sync All</span> runs will
+                        automatically pull newly published packs by{" "}
+                        <span className="mono">{catalogData.creator_id}</span>.
+                      </span>
+                    </span>
+                  </label>
+
+                  <div
+                    style={{
+                      display: "flex",
+                      flexWrap: "wrap",
+                      gap: 8,
+                      alignItems: "center",
+                    }}
+                  >
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      disabled={
+                        subscribingCatalog ||
+                        Boolean(subscribingCatalogPackId) ||
+                        catalogData.packs.length === 0
+                      }
+                      onClick={() => handleSubscribeCatalog(undefined)}
+                    >
+                      {subscribingCatalog ? (
+                        <RefreshCw size={14} className="spin" />
+                      ) : (
+                        <Plus size={14} />
+                      )}
+                      <span>
+                        {subscribingCatalog
+                          ? "Subscribing..."
+                          : `Subscribe to All Packs (${catalogData.packs.length})`}
+                      </span>
+                    </button>
+
+                    {selectedCatalogPackIds.length > 0 ? (
+                      <button
+                        type="button"
+                        className="btn btn-cyan"
+                        disabled={
+                          subscribingCatalog || Boolean(subscribingCatalogPackId)
+                        }
+                        onClick={() =>
+                          handleSubscribeCatalog(selectedCatalogPackIds)
+                        }
+                      >
+                        <Check size={14} />
+                        <span>
+                          Subscribe Selected ({selectedCatalogPackIds.length})
+                        </span>
+                      </button>
+                    ) : null}
+                  </div>
+                </div>
+
+                {/* Pack List */}
+                {catalogData.packs.length === 0 ? (
+                  <div className="empty-state">
+                    <p>This creator catalog currently lists zero packs.</p>
+                  </div>
+                ) : (
+                  <div className="list-stack" style={{ gap: 10 }}>
+                    {catalogData.packs.map((item: CatalogPackItem) => {
+                      const alreadySubscribed = Boolean(
+                        status?.subscriptions?.[item.pack_key]
+                      );
+                      const isChecked = selectedCatalogPackIds.includes(
+                        item.pack_id
+                      );
+                      const isPrivateArt =
+                        item.art_privacy === "private_vault";
+                      const isRowBusy =
+                        subscribingCatalog ||
+                        subscribingCatalogPackId === item.pack_id;
+
+                      return (
+                        <article
+                          key={item.pack_key}
+                          style={{
+                            padding: 14,
+                            borderRadius: "var(--radius-md)",
+                            background: "var(--bg-elevated)",
+                            border: `1px solid ${
+                              isChecked
+                                ? "var(--accent-cyan-border)"
+                                : "var(--border-subtle)"
+                            }`,
+                            display: "flex",
+                            flexDirection: "column",
+                            gap: 10,
+                          }}
+                        >
+                          <div
+                            style={{
+                              display: "flex",
+                              alignItems: "flex-start",
+                              justifyContent: "space-between",
+                              gap: 10,
+                            }}
+                          >
+                            <label
+                              className="checkbox-row"
+                              style={{ alignItems: "flex-start", flex: 1 }}
+                            >
+                              <input
+                                type="checkbox"
+                                checked={isChecked}
+                                disabled={isRowBusy}
+                                onChange={() =>
+                                  handleToggleCatalogPack(item.pack_id)
+                                }
+                                style={{ marginTop: 3 }}
+                              />
+                              <div>
+                                <div
+                                  style={{
+                                    fontWeight: 600,
+                                    fontSize: 14.5,
+                                    color: "var(--text-primary)",
+                                  }}
+                                >
+                                  {item.title || item.pack_id}
+                                </div>
+                                <div className="pack-key">{item.pack_key}</div>
+                              </div>
+                            </label>
+
+                            <button
+                              type="button"
+                              className={`btn btn-sm ${
+                                alreadySubscribed ? "btn-ghost" : "btn-cyan"
+                              }`}
+                              disabled={isRowBusy}
+                              onClick={() =>
+                                handleSubscribeCatalog(
+                                  [item.pack_id],
+                                  item.pack_id
+                                )
+                              }
+                            >
+                              {subscribingCatalogPackId === item.pack_id ? (
+                                <RefreshCw size={13} className="spin" />
+                              ) : alreadySubscribed ? (
+                                <RefreshCw size={13} />
+                              ) : (
+                                <Plus size={13} />
+                              )}
+                              <span>
+                                {subscribingCatalogPackId === item.pack_id
+                                  ? "Syncing..."
+                                  : alreadySubscribed
+                                  ? "Re-Sync"
+                                  : "Subscribe"}
+                              </span>
+                            </button>
+                          </div>
+
+                          <div className="pack-meta-row">
+                            <span className="badge mono">
+                              v{item.pack_version || "1.0.0"}
+                            </span>
+                            <span className="badge">
+                              {item.card_count} card
+                              {item.card_count === 1 ? "" : "s"}
+                            </span>
+                            {isPrivateArt ? (
+                              <span className="badge badge-amber">
+                                <Lock size={11} />
+                                <span>Private Art Vault</span>
+                              </span>
+                            ) : (
+                              <span className="badge badge-emerald">
+                                <Globe size={11} />
+                                <span>Public Art</span>
+                              </span>
+                            )}
+                            {alreadySubscribed ? (
+                              <span className="badge badge-cyan">
+                                <CheckCircle2 size={11} />
+                                <span>Installed</span>
+                              </span>
+                            ) : null}
+                          </div>
+
+                          {item.description ? (
+                            <p
+                              style={{
+                                margin: 0,
+                                fontSize: 12.5,
+                                color: "var(--text-secondary)",
+                              }}
+                            >
+                              {item.description}
+                            </p>
+                          ) : null}
+                        </article>
+                      );
+                    })}
+                  </div>
+                )}
+              </>
+            ) : null}
+          </aside>
         </div>
       ) : null}
     </div>
