@@ -1,0 +1,1195 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  AlertTriangle,
+  Check,
+  CheckCircle2,
+  Copy,
+  ExternalLink,
+  FlaskConical,
+  Github,
+  Globe,
+  KeyRound,
+  Lock,
+  LogOut,
+  RefreshCw,
+  Rocket,
+  ShieldCheck,
+  XCircle,
+} from "lucide-react";
+import {
+  studioApi,
+  type CardRecord,
+  type PublishAuthStatus,
+} from "../../api/client";
+
+export interface CardVerifyResult {
+  passcode: number;
+  name?: string;
+  ok: boolean;
+  engine_tested: boolean;
+  errors: string[];
+  warnings: string[];
+  trace_events: number;
+}
+
+export interface PublishPanelProps {
+  packKey: string;
+  creatorId: string;
+  packId: string;
+  packVersion: string;
+  sourceUrl?: string;
+  defaultArtPrivacy?: string;
+  cards: CardRecord[];
+  artSubstantive: boolean;
+  artChangeNote: string;
+  verifyResults: Record<number, CardVerifyResult>;
+  onVerifyResultsUpdate: (
+    next: Record<number, CardVerifyResult>
+  ) => void;
+  onToast: (kind: "success" | "error" | "info", msg: string) => void;
+}
+
+interface DeviceFlowState {
+  client_id: string;
+  device_code: string;
+  user_code: string;
+  verification_uri: string;
+  verification_uri_complete?: string;
+  expires_in: number;
+  interval: number;
+  statusText: string;
+}
+
+function parseRepoFromSourceUrl(sourceUrl?: string): {
+  owner?: string;
+  repo?: string;
+} {
+  if (!sourceUrl) return {};
+  const m = sourceUrl.match(/github\.com[/:]([^/]+)\/([^/.#?]+)/i);
+  if (!m) return {};
+  return { owner: m[1], repo: m[2] };
+}
+
+export function PublishPanel({
+  packKey,
+  creatorId,
+  packId,
+  packVersion,
+  sourceUrl,
+  defaultArtPrivacy,
+  cards,
+  artSubstantive,
+  artChangeNote,
+  verifyResults,
+  onVerifyResultsUpdate,
+  onToast,
+}: PublishPanelProps) {
+  // 1. Verify state
+  const [verifyingAll, setVerifyingAll] = useState(false);
+
+  // 2. Local EDOPro Refresh state
+  const [refreshingLocal, setRefreshingLocal] = useState(false);
+  const [localRefreshResult, setLocalRefreshResult] = useState<{
+    cdb_sha256?: string;
+    card_count?: number;
+    public_key?: string;
+    profile_compat_sha256?: string;
+  } | null>(null);
+
+  // 3. GitHub Auth state
+  const [authStatus, setAuthStatus] = useState<PublishAuthStatus | null>(null);
+  const [checkingAuth, setCheckingAuth] = useState(false);
+  const [startingDeviceFlow, setStartingDeviceFlow] = useState(false);
+  const [deviceFlow, setDeviceFlow] = useState<DeviceFlowState | null>(null);
+  const [copiedUserCode, setCopiedUserCode] = useState(false);
+  const pollTimerRef = useRef<number | null>(null);
+
+  // 4. Privacy & Release Settings
+  const parsedRepo = useMemo(
+    () => parseRepoFromSourceUrl(sourceUrl),
+    [sourceUrl]
+  );
+  const [artPrivacy, setArtPrivacy] = useState<"public" | "private_vault">(
+    defaultArtPrivacy === "private_vault" ? "private_vault" : "public"
+  );
+  const [ownerInput, setOwnerInput] = useState(parsedRepo.owner || "");
+  const [repoNameInput, setRepoNameInput] = useState(
+    parsedRepo.repo || "edopro-custom-packs"
+  );
+  const [versionInput, setVersionInput] = useState(packVersion || "1.0.0");
+  const [tagInput, setTagInput] = useState(`v${packVersion || "1.0.0"}`);
+  const [vaultRepoInput, setVaultRepoInput] = useState(
+    `${packId || "custom"}-art-vault`
+  );
+  const [vaultReadToken, setVaultReadToken] = useState("");
+  const [dryRun, setDryRun] = useState(false);
+
+  const [generatingInvite, setGeneratingInvite] = useState(false);
+  const [inviteCode, setInviteCode] = useState("");
+  const [copiedInvite, setCopiedInvite] = useState(false);
+
+  const [publishing, setPublishing] = useState(false);
+  const [publishResult, setPublishResult] = useState<Record<
+    string,
+    unknown
+  > | null>(null);
+  const [copiedSubscribeUrl, setCopiedSubscribeUrl] = useState(false);
+
+  useEffect(() => {
+    setVersionInput(packVersion || "1.0.0");
+    setTagInput(`v${packVersion || "1.0.0"}`);
+  }, [packVersion]);
+
+  useEffect(() => {
+    setVaultRepoInput(`${packId || "custom"}-art-vault`);
+    if (parsedRepo.owner && !ownerInput) {
+      setOwnerInput(parsedRepo.owner);
+    }
+    if (parsedRepo.repo) {
+      setRepoNameInput(parsedRepo.repo);
+    }
+  }, [packId, parsedRepo, ownerInput]);
+
+  useEffect(() => {
+    setArtPrivacy(
+      defaultArtPrivacy === "private_vault" ? "private_vault" : "public"
+    );
+  }, [defaultArtPrivacy]);
+
+  const clearPollTimer = useCallback(() => {
+    if (pollTimerRef.current !== null) {
+      window.clearTimeout(pollTimerRef.current);
+      pollTimerRef.current = null;
+    }
+  }, []);
+
+  const refreshAuthStatus = useCallback(async () => {
+    setCheckingAuth(true);
+    try {
+      const res = await studioApi.getPublishAuth(true);
+      setAuthStatus(res);
+      if (res.authenticated && res.user?.login && !ownerInput) {
+        setOwnerInput(res.user.login);
+      }
+    } catch {
+      // Ignore silent startup auth check failures
+    } finally {
+      setCheckingAuth(false);
+    }
+  }, [ownerInput]);
+
+  useEffect(() => {
+    refreshAuthStatus();
+    return () => {
+      clearPollTimer();
+    };
+  }, [refreshAuthStatus, clearPollTimer]);
+
+  const copyText = async (
+    text: string,
+    onFlag: (val: boolean) => void,
+    label: string
+  ) => {
+    if (!text) return;
+    try {
+      await navigator.clipboard.writeText(text);
+      onFlag(true);
+      window.setTimeout(() => onFlag(false), 1800);
+      onToast("info", `Copied ${label} to clipboard.`);
+    } catch {
+      onToast("error", "Clipboard access unavailable in this context.");
+    }
+  };
+
+  // --- 1. Verify Pack Cards ---
+  const handleVerifyAll = async () => {
+    if (cards.length === 0) {
+      onToast("info", "Add at least one card to the pack before verifying.");
+      return;
+    }
+    setVerifyingAll(true);
+    const results: Record<number, CardVerifyResult> = { ...verifyResults };
+    let passed = 0;
+    let failed = 0;
+    try {
+      for (const card of cards) {
+        try {
+          const res = await studioApi.verifyCard({
+            pack: packKey,
+            passcode: card.passcode,
+          });
+          const ok = Boolean(res.ok);
+          const item: CardVerifyResult = {
+            passcode: card.passcode,
+            name: card.name,
+            ok,
+            engine_tested: Boolean(res.engine_tested),
+            errors: Array.isArray(res.errors)
+              ? res.errors.map(String)
+              : [],
+            warnings: Array.isArray(res.warnings)
+              ? res.warnings.map(String)
+              : [],
+            trace_events:
+              typeof res.trace_events === "number" ? res.trace_events : 0,
+          };
+          results[card.passcode] = item;
+          if (ok) passed += 1;
+          else failed += 1;
+        } catch (err) {
+          results[card.passcode] = {
+            passcode: card.passcode,
+            name: card.name,
+            ok: false,
+            engine_tested: false,
+            errors: [
+              err instanceof Error ? err.message : "Verification request failed",
+            ],
+            warnings: [],
+            trace_events: 0,
+          };
+          failed += 1;
+        }
+      }
+      onVerifyResultsUpdate(results);
+      if (failed === 0) {
+        onToast(
+          "success",
+          `Verified all ${passed} card(s) cleanly in ocgcore.`
+        );
+      } else {
+        onToast(
+          "error",
+          `Verification finished: ${passed} passed, ${failed} failed.`
+        );
+      }
+    } finally {
+      setVerifyingAll(false);
+    }
+  };
+
+  // --- 2. Refresh Local EDOPro Client ---
+  const handleRefreshLocal = async () => {
+    setRefreshingLocal(true);
+    try {
+      const res = await studioApi.refreshWorkspace(packKey);
+      const build = (res.build ?? {}) as Record<string, unknown>;
+      const sync = (res.sync ?? {}) as Record<string, unknown>;
+      setLocalRefreshResult({
+        cdb_sha256:
+          typeof build.cdb_sha256 === "string" ? build.cdb_sha256 : undefined,
+        card_count:
+          typeof build.card_count === "number" ? build.card_count : undefined,
+        public_key:
+          typeof build.public_key === "string" ? build.public_key : undefined,
+        profile_compat_sha256:
+          typeof sync.profile_compat_sha256 === "string"
+            ? sync.profile_compat_sha256
+            : undefined,
+      });
+      onToast(
+        "success",
+        `Rebuilt CDB/strings/lflists and synced ${packKey} into local EDOPro!`
+      );
+    } catch (err) {
+      onToast(
+        "error",
+        err instanceof Error
+          ? err.message
+          : "Failed to refresh local EDOPro client"
+      );
+    } finally {
+      setRefreshingLocal(false);
+    }
+  };
+
+  // --- 3. GitHub Device Flow ---
+  const schedulePoll = useCallback(
+    (flow: DeviceFlowState, delaySeconds: number) => {
+      clearPollTimer();
+      pollTimerRef.current = window.setTimeout(async () => {
+        try {
+          const pollRes = await studioApi.publishAuthPoll(
+            flow.device_code,
+            flow.client_id
+          );
+          const st = String(pollRes.status || "");
+          if (st === "authorized") {
+            setDeviceFlow(null);
+            await refreshAuthStatus();
+            const userObj = pollRes.user as { login?: string } | undefined;
+            if (userObj?.login && !ownerInput) {
+              setOwnerInput(userObj.login);
+            }
+            onToast(
+              "success",
+              `Signed in to GitHub${
+                userObj?.login ? ` as @${userObj.login}` : ""
+              }!`
+            );
+            return;
+          }
+          if (st === "expired" || st === "error") {
+            setDeviceFlow((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    statusText:
+                      String(
+                        pollRes.error_description ||
+                          pollRes.error ||
+                          "Authorization expired or failed."
+                      ),
+                  }
+                : null
+            );
+            onToast(
+              "error",
+              `GitHub sign-in stopped: ${String(
+                pollRes.error_description || pollRes.error || st
+              )}`
+            );
+            return;
+          }
+          const nextInterval =
+            typeof pollRes.interval === "number"
+              ? pollRes.interval
+              : pollRes.slow_down
+              ? delaySeconds + 5
+              : delaySeconds;
+          setDeviceFlow((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  interval: nextInterval,
+                  statusText: "Waiting for browser authorization...",
+                }
+              : null
+          );
+          schedulePoll(flow, nextInterval);
+        } catch (err) {
+          onToast(
+            "error",
+            err instanceof Error ? err.message : "Device flow polling error"
+          );
+        }
+      }, Math.max(2, delaySeconds) * 1000);
+    },
+    [clearPollTimer, onToast, ownerInput, refreshAuthStatus]
+  );
+
+  const handleStartGithubAuth = async () => {
+    setStartingDeviceFlow(true);
+    clearPollTimer();
+    try {
+      const res = await studioApi.publishAuthStart();
+      const flow: DeviceFlowState = {
+        client_id: String(res.client_id || ""),
+        device_code: String(res.device_code || ""),
+        user_code: String(res.user_code || ""),
+        verification_uri: String(
+          res.verification_uri || "https://github.com/login/device"
+        ),
+        verification_uri_complete:
+          typeof res.verification_uri_complete === "string"
+            ? res.verification_uri_complete
+            : undefined,
+        expires_in: Number(res.expires_in || 900),
+        interval: Number(res.interval || 5),
+        statusText: "Enter the code on GitHub — polling automatically...",
+      };
+      setDeviceFlow(flow);
+      schedulePoll(flow, flow.interval);
+      onToast("info", `GitHub Device Code ready: ${flow.user_code}`);
+    } catch (err) {
+      onToast(
+        "error",
+        err instanceof Error
+          ? err.message
+          : "Failed to start GitHub OAuth Device Flow"
+      );
+    } finally {
+      setStartingDeviceFlow(false);
+    }
+  };
+
+  const handleCancelDeviceFlow = () => {
+    clearPollTimer();
+    setDeviceFlow(null);
+  };
+
+  const handleLogout = async () => {
+    try {
+      await studioApi.publishAuthLogout();
+      setAuthStatus({
+        ok: true,
+        authenticated: false,
+        user: null,
+        remote_error: null,
+      });
+      onToast("info", "Signed out of GitHub.");
+    } catch (err) {
+      onToast(
+        "error",
+        err instanceof Error ? err.message : "Failed to sign out"
+      );
+    }
+  };
+
+  // --- 4. Generate Vault Invite ---
+  const handleGenerateVaultInvite = async () => {
+    const owner =
+      ownerInput.trim() || authStatus?.user?.login || creatorId.trim();
+    const vrepo = vaultRepoInput.trim() || `${packId}-art-vault`;
+    if (!owner) {
+      onToast("error", "Enter your GitHub Owner / Username first.");
+      return;
+    }
+    setGeneratingInvite(true);
+    try {
+      const res = await studioApi.publishVaultInvite({
+        owner,
+        vault_repo: vrepo,
+        pack_key: packKey,
+        read_token: vaultReadToken.trim() || undefined,
+      });
+      setInviteCode(res.invite_code);
+      await copyText(res.invite_code, setCopiedInvite, "Friend Art Invite Code");
+    } catch (err) {
+      onToast(
+        "error",
+        err instanceof Error ? err.message : "Failed to create vault invite"
+      );
+    } finally {
+      setGeneratingInvite(false);
+    }
+  };
+
+  // --- 5. Publish Release ---
+  const handlePublishRelease = async () => {
+    const effOwner = ownerInput.trim() || authStatus?.user?.login || undefined;
+    const effRepo = repoNameInput.trim() || "edopro-custom-packs";
+    const effVersion = versionInput.trim() || "1.0.0";
+    const effTag = tagInput.trim() || `v${effVersion}`;
+
+    setPublishing(true);
+    try {
+      const res = await studioApi.publishRelease({
+        pack: packKey,
+        owner: effOwner,
+        repo_name: effRepo,
+        tag: effTag,
+        pack_version: effVersion,
+        art_privacy: artPrivacy,
+        vault_repo:
+          artPrivacy === "private_vault"
+            ? vaultRepoInput.trim() || `${packId}-art-vault`
+            : undefined,
+        dry_run: dryRun,
+      });
+      setPublishResult(res);
+      if (typeof res.vault_invite === "string" && res.vault_invite) {
+        setInviteCode(res.vault_invite);
+      }
+      onToast(
+        "success",
+        dryRun
+          ? "Dry-run bundle built & signed successfully!"
+          : `Published ${packKey} ${effTag} to GitHub Releases!`
+      );
+    } catch (err) {
+      onToast(
+        "error",
+        err instanceof Error ? err.message : "Failed to publish pack release"
+      );
+    } finally {
+      setPublishing(false);
+    }
+  };
+
+  const verifyList = useMemo(
+    () =>
+      cards.map((c) => ({
+        card: c,
+        result: verifyResults[c.passcode],
+      })),
+    [cards, verifyResults]
+  );
+
+  const releaseObj = (publishResult?.release ?? null) as Record<
+    string,
+    unknown
+  > | null;
+  const subscribeLink =
+    (typeof releaseObj?.pack_json_url === "string" &&
+      releaseObj.pack_json_url) ||
+    (ownerInput.trim() && repoNameInput.trim()
+      ? `https://github.com/${ownerInput.trim()}/${repoNameInput.trim()}/releases/latest/download/pack.json`
+      : "");
+
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+      {/* Top Grid: Verify & Local Refresh */}
+      <div className="grid-2">
+        {/* 1. Verify Pack Cards (ocgcore) */}
+        <section className="panel">
+          <div className="panel-header">
+            <h3 className="panel-title">
+              <FlaskConical size={16} color="var(--accent-cyan)" />
+              <span>Test Pack &amp; Cards (ocgcore)</span>
+            </h3>
+            <button
+              type="button"
+              className="btn btn-cyan btn-sm"
+              disabled={verifyingAll || cards.length === 0}
+              onClick={handleVerifyAll}
+            >
+              {verifyingAll ? (
+                <RefreshCw size={13} className="spin" />
+              ) : (
+                <FlaskConical size={13} />
+              )}
+              <span>
+                {verifyingAll
+                  ? "Verifying..."
+                  : `Verify All (${cards.length})`}
+              </span>
+            </button>
+          </div>
+
+          <p style={{ marginTop: 0, fontSize: 12.5, color: "var(--text-secondary)" }}>
+            Compiles temporary CDB/scripts and runs each card inside the headless{" "}
+            <span className="mono">ygopro-core</span> duel engine to catch Lua
+            syntax or registration errors before sharing.
+          </p>
+
+          {cards.length === 0 ? (
+            <div className="callout">No cards in this pack yet.</div>
+          ) : (
+            <div style={{ maxHeight: 250, overflowY: "auto" }}>
+              <table className="data-table">
+                <thead>
+                  <tr>
+                    <th>Passcode</th>
+                    <th>Card</th>
+                    <th>Status</th>
+                    <th>Details</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {verifyList.map(({ card, result }) => (
+                    <tr key={card.passcode}>
+                      <td className="mono" style={{ fontSize: 11.5 }}>
+                        {card.passcode}
+                      </td>
+                      <td style={{ fontWeight: 500 }}>{card.name}</td>
+                      <td>
+                        {!result ? (
+                          <span className="badge">Not Run</span>
+                        ) : result.ok ? (
+                          <span className="badge badge-emerald">
+                            <CheckCircle2 size={11} />
+                            <span>
+                              {result.engine_tested ? "Engine Pass" : "Syntax Pass"}
+                            </span>
+                          </span>
+                        ) : (
+                          <span className="badge badge-rose">
+                            <XCircle size={11} />
+                            <span>Failed</span>
+                          </span>
+                        )}
+                      </td>
+                      <td style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>
+                        {result?.errors.length ? (
+                          <span style={{ color: "var(--accent-rose)" }}>
+                            {result.errors[0]}
+                          </span>
+                        ) : result?.warnings.length ? (
+                          <span style={{ color: "var(--accent-amber)" }}>
+                            {result.warnings[0]}
+                          </span>
+                        ) : result ? (
+                          <span>{result.trace_events} trace events</span>
+                        ) : (
+                          "—"
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </section>
+
+        {/* 2. Refresh My Local EDOPro Client */}
+        <section className="panel" style={{ marginTop: 0 }}>
+          <div className="panel-header">
+            <h3 className="panel-title">
+              <RefreshCw size={16} color="var(--accent-emerald)" />
+              <span>Refresh My Local EDOPro Client</span>
+            </h3>
+            <button
+              type="button"
+              className="btn btn-primary btn-sm"
+              disabled={refreshingLocal}
+              onClick={handleRefreshLocal}
+            >
+              {refreshingLocal ? (
+                <RefreshCw size={13} className="spin" />
+              ) : (
+                <RefreshCw size={13} />
+              )}
+              <span>
+                {refreshingLocal
+                  ? "Building & Syncing..."
+                  : "Refresh Local EDOPro"}
+              </span>
+            </button>
+          </div>
+
+          <p style={{ marginTop: 0, fontSize: 12.5, color: "var(--text-secondary)" }}>
+            1-click builds <span className="mono">{packId}.cdb</span>,{" "}
+            <span className="mono">strings.conf</span>,{" "}
+            <span className="mono">lflists</span>, Lua scripts, and artwork, signs
+            your Ed25519 manifest, and syncs straight into your local EDOPro
+            profile (zero CLI).
+          </p>
+
+          {localRefreshResult ? (
+            <div className="callout callout-emerald" style={{ flexDirection: "column", gap: 6 }}>
+              <div style={{ display: "flex", alignItems: "center", gap: 7, fontWeight: 600 }}>
+                <CheckCircle2 size={15} />
+                <span>
+                  Synced {localRefreshResult.card_count ?? cards.length} card(s) to
+                  local EDOPro
+                </span>
+              </div>
+              {localRefreshResult.cdb_sha256 ? (
+                <div className="mono" style={{ fontSize: 11 }}>
+                  CDB SHA-256: {localRefreshResult.cdb_sha256.slice(0, 24)}...
+                </div>
+              ) : null}
+              {localRefreshResult.profile_compat_sha256 ? (
+                <div className="mono" style={{ fontSize: 11 }}>
+                  Profile Compat: {localRefreshResult.profile_compat_sha256.slice(0, 24)}...
+                </div>
+              ) : null}
+            </div>
+          ) : (
+            <div className="callout">
+              Click <strong>Refresh Local EDOPro</strong> whenever you edit cards or
+              custom mechanics to playtest immediately in EDOPro.
+            </div>
+          )}
+        </section>
+      </div>
+
+      {/* 3. GitHub OAuth Device Flow + Artwork Privacy */}
+      <div className="grid-2">
+        {/* GitHub Account */}
+        <section className="panel">
+          <div className="panel-header">
+            <h3 className="panel-title">
+              <Github size={16} color="var(--text-primary)" />
+              <span>GitHub Account (OAuth Device Flow)</span>
+            </h3>
+            {authStatus?.authenticated ? (
+              <span className="badge badge-emerald">
+                <CheckCircle2 size={11} />
+                <span>Connected</span>
+              </span>
+            ) : (
+              <span className="badge badge-amber">Not Signed In</span>
+            )}
+          </div>
+
+          {authStatus?.authenticated ? (
+            <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+              <div className="list-row">
+                <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+                  <ShieldCheck size={18} color="var(--accent-emerald)" />
+                  <div>
+                    <div style={{ fontWeight: 600 }}>
+                      {authStatus.user?.name ||
+                        authStatus.user?.login ||
+                        "GitHub Token Active"}
+                    </div>
+                    {authStatus.user?.login ? (
+                      <div className="mono" style={{ fontSize: 12, color: "var(--accent-cyan)" }}>
+                        @{authStatus.user.login}
+                      </div>
+                    ) : null}
+                  </div>
+                </div>
+                <div style={{ display: "flex", gap: 8 }}>
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-sm"
+                    disabled={checkingAuth}
+                    onClick={refreshAuthStatus}
+                  >
+                    <RefreshCw size={13} className={checkingAuth ? "spin" : ""} />
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-danger btn-sm"
+                    onClick={handleLogout}
+                  >
+                    <LogOut size={13} />
+                    <span>Sign Out</span>
+                  </button>
+                </div>
+              </div>
+              {authStatus.remote_error ? (
+                <div className="callout callout-amber">
+                  <AlertTriangle size={15} />
+                  <span>{authStatus.remote_error}</span>
+                </div>
+              ) : null}
+            </div>
+          ) : deviceFlow ? (
+            <div
+              className="callout callout-cyan"
+              style={{ flexDirection: "column", gap: 10 }}
+            >
+              <div style={{ fontWeight: 600 }}>
+                Authorize EDOPro Custom Studio on GitHub
+              </div>
+              <div style={{ fontSize: 12 }}>
+                1. Open{" "}
+                <a
+                  href={
+                    deviceFlow.verification_uri_complete ||
+                    deviceFlow.verification_uri
+                  }
+                  target="_blank"
+                  rel="noreferrer"
+                  style={{
+                    color: "var(--accent-cyan)",
+                    textDecoration: "underline",
+                    display: "inline-flex",
+                    alignItems: "center",
+                    gap: 4,
+                  }}
+                >
+                  <span>{deviceFlow.verification_uri}</span>
+                  <ExternalLink size={12} />
+                </a>
+              </div>
+              <div style={{ fontSize: 12 }}>2. Enter this 8-character code:</div>
+              <div className="code-box" style={{ width: "100%" }}>
+                <span style={{ fontSize: 18, fontWeight: 700, letterSpacing: "0.14em" }}>
+                  {deviceFlow.user_code}
+                </span>
+                <button
+                  type="button"
+                  className="btn btn-cyan btn-sm"
+                  onClick={() =>
+                    copyText(deviceFlow.user_code, setCopiedUserCode, "GitHub code")
+                  }
+                >
+                  {copiedUserCode ? <Check size={13} /> : <Copy size={13} />}
+                  <span>{copiedUserCode ? "Copied" : "Copy Code"}</span>
+                </button>
+              </div>
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  width: "100%",
+                  fontSize: 12,
+                }}
+              >
+                <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                  <RefreshCw size={12} className="spin" />
+                  <span>{deviceFlow.statusText}</span>
+                </span>
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-sm"
+                  onClick={handleCancelDeviceFlow}
+                >
+                  Cancel
+                </button>
+              </div>
+            </div>
+          ) : (
+            <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+              <p style={{ margin: 0, fontSize: 12.5, color: "var(--text-secondary)" }}>
+                Sign in securely via GitHub OAuth Device Flow (no personal access
+                token copy-pasting needed; tokens stay in macOS Keychain / local
+                mode-0600 store).
+              </p>
+              <div>
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  disabled={startingDeviceFlow}
+                  onClick={handleStartGithubAuth}
+                >
+                  {startingDeviceFlow ? (
+                    <RefreshCw size={14} className="spin" />
+                  ) : (
+                    <Github size={14} />
+                  )}
+                  <span>
+                    {startingDeviceFlow
+                      ? "Starting Device Flow..."
+                      : "Sign in with GitHub"}
+                  </span>
+                </button>
+              </div>
+            </div>
+          )}
+        </section>
+
+        {/* Artwork Privacy Toggle */}
+        <section className="panel" style={{ marginTop: 0 }}>
+          <div className="panel-header">
+            <h3 className="panel-title">
+              {artPrivacy === "private_vault" ? (
+                <Lock size={16} color="var(--accent-amber)" />
+              ) : (
+                <Globe size={16} color="var(--accent-emerald)" />
+              )}
+              <span>Artwork Privacy &amp; Vault Mode</span>
+            </h3>
+          </div>
+
+          <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+            <label
+              style={{
+                display: "flex",
+                alignItems: "flex-start",
+                gap: 10,
+                padding: 11,
+                borderRadius: "var(--radius-sm)",
+                border: `1px solid ${
+                  artPrivacy === "public"
+                    ? "var(--accent-emerald-border)"
+                    : "var(--border-subtle)"
+                }`,
+                background:
+                  artPrivacy === "public"
+                    ? "var(--accent-emerald-dim)"
+                    : "var(--bg-elevated)",
+                cursor: "pointer",
+              }}
+            >
+              <input
+                type="radio"
+                name="art-privacy-mode"
+                checked={artPrivacy === "public"}
+                onChange={() => setArtPrivacy("public")}
+                style={{ marginTop: 3, accentColor: "var(--accent-emerald)" }}
+              />
+              <div>
+                <div style={{ fontWeight: 600, fontSize: 13 }}>
+                  Public GitHub Release Art
+                </div>
+                <div style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>
+                  Zero setup — bundles artwork directly into 24/7 GitHub Release
+                  assets alongside <span className="mono">pack.json</span>.
+                </div>
+              </div>
+            </label>
+
+            <label
+              style={{
+                display: "flex",
+                alignItems: "flex-start",
+                gap: 10,
+                padding: 11,
+                borderRadius: "var(--radius-sm)",
+                border: `1px solid ${
+                  artPrivacy === "private_vault"
+                    ? "var(--accent-amber-border)"
+                    : "var(--border-subtle)"
+                }`,
+                background:
+                  artPrivacy === "private_vault"
+                    ? "var(--accent-amber-dim)"
+                    : "var(--bg-elevated)",
+                cursor: "pointer",
+              }}
+            >
+              <input
+                type="radio"
+                name="art-privacy-mode"
+                checked={artPrivacy === "private_vault"}
+                onChange={() => setArtPrivacy("private_vault")}
+                style={{ marginTop: 3, accentColor: "var(--accent-amber)" }}
+              />
+              <div>
+                <div style={{ fontWeight: 600, fontSize: 13 }}>
+                  Friends-Only Private Art Vault
+                </div>
+                <div style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>
+                  Keeps code/CDB public while storing copyrighted PNGs in a private
+                  vault repo; strangers see copyright-safe procedural card frames.
+                </div>
+              </div>
+            </label>
+
+            {artPrivacy === "private_vault" ? (
+              <div
+                style={{
+                  padding: 12,
+                  borderRadius: "var(--radius-sm)",
+                  background: "var(--bg-elevated)",
+                  border: "1px solid var(--border-subtle)",
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 9,
+                }}
+              >
+                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
+                  <div className="field-group">
+                    <label className="field-label">Private Vault Repo Name</label>
+                    <input
+                      type="text"
+                      className="input mono"
+                      value={vaultRepoInput}
+                      onChange={(e) => setVaultRepoInput(e.target.value)}
+                      placeholder={`${packId}-art-vault`}
+                    />
+                  </div>
+                  <div className="field-group">
+                    <label className="field-label">
+                      Scoped Read Token (optional)
+                    </label>
+                    <input
+                      type="password"
+                      className="input mono"
+                      value={vaultReadToken}
+                      onChange={(e) => setVaultReadToken(e.target.value)}
+                      placeholder="github_pat_..."
+                    />
+                  </div>
+                </div>
+                <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                  <button
+                    type="button"
+                    className="btn btn-cyan btn-sm"
+                    disabled={generatingInvite}
+                    onClick={handleGenerateVaultInvite}
+                  >
+                    {generatingInvite ? (
+                      <RefreshCw size={13} className="spin" />
+                    ) : (
+                      <KeyRound size={13} />
+                    )}
+                    <span>Generate &amp; Copy Friend Art Invite Code</span>
+                  </button>
+                </div>
+                {inviteCode ? (
+                  <div className="code-box">
+                    <span>{inviteCode}</span>
+                    <button
+                      type="button"
+                      className="btn btn-ghost btn-sm"
+                      onClick={() =>
+                        copyText(inviteCode, setCopiedInvite, "Vault Invite Code")
+                      }
+                    >
+                      {copiedInvite ? <Check size={13} /> : <Copy size={13} />}
+                    </button>
+                  </div>
+                ) : null}
+              </div>
+            ) : null}
+          </div>
+        </section>
+      </div>
+
+      {/* 4. Publish Pack Release */}
+      <section className="panel">
+        <div className="panel-header">
+          <h3 className="panel-title">
+            <Rocket size={16} color="var(--accent-amber)" />
+            <span>Publish Pack Release to GitHub</span>
+          </h3>
+          {artSubstantive ? (
+            <span className="badge badge-amber">
+              <AlertTriangle size={11} />
+              <span>
+                Substantive Art Alert{artChangeNote ? `: ${artChangeNote}` : ""}
+              </span>
+            </span>
+          ) : null}
+        </div>
+
+        <div
+          style={{
+            display: "grid",
+            gridTemplateColumns: "repeat(auto-fit, minmax(175px, 1fr))",
+            gap: 10,
+            marginBottom: 14,
+          }}
+        >
+          <div className="field-group">
+            <label className="field-label">GitHub Owner</label>
+            <input
+              type="text"
+              className="input mono"
+              value={ownerInput}
+              onChange={(e) => setOwnerInput(e.target.value)}
+              placeholder={authStatus?.user?.login || creatorId}
+            />
+          </div>
+          <div className="field-group">
+            <label className="field-label">GitHub Release Repo</label>
+            <input
+              type="text"
+              className="input mono"
+              value={repoNameInput}
+              onChange={(e) => setRepoNameInput(e.target.value)}
+              placeholder="edopro-custom-packs"
+            />
+          </div>
+          <div className="field-group">
+            <label className="field-label">Pack Version</label>
+            <input
+              type="text"
+              className="input mono"
+              value={versionInput}
+              onChange={(e) => {
+                setVersionInput(e.target.value);
+                setTagInput(`v${e.target.value.replace(/^v/, "")}`);
+              }}
+              placeholder="1.0.0"
+            />
+          </div>
+          <div className="field-group">
+            <label className="field-label">Release Tag</label>
+            <input
+              type="text"
+              className="input mono"
+              value={tagInput}
+              onChange={(e) => setTagInput(e.target.value)}
+              placeholder="v1.0.0"
+            />
+          </div>
+        </div>
+
+        <div
+          style={{
+            display: "flex",
+            flexWrap: "wrap",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 12,
+          }}
+        >
+          <label className="checkbox-row">
+            <input
+              type="checkbox"
+              checked={dryRun}
+              onChange={(e) => setDryRun(e.target.checked)}
+            />
+            <span style={{ fontSize: 13 }}>
+              Dry Run (build &amp; sign local bundle without uploading to GitHub)
+            </span>
+          </label>
+
+          <button
+            type="button"
+            className="btn btn-primary"
+            disabled={publishing}
+            onClick={handlePublishRelease}
+          >
+            {publishing ? (
+              <RefreshCw size={15} className="spin" />
+            ) : (
+              <Rocket size={15} />
+            )}
+            <span>
+              {publishing
+                ? dryRun
+                  ? "Building Bundle..."
+                  : "Publishing to GitHub..."
+                : dryRun
+                ? "Run Dry-Run Bundle"
+                : "Publish Release to GitHub"}
+            </span>
+          </button>
+        </div>
+
+        {publishResult ? (
+          <div
+            style={{
+              marginTop: 16,
+              padding: 14,
+              borderRadius: "var(--radius-md)",
+              background: "var(--bg-elevated)",
+              border: "1px solid var(--accent-emerald-border)",
+              display: "flex",
+              flexDirection: "column",
+              gap: 10,
+            }}
+          >
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
+              <div style={{ display: "flex", alignItems: "center", gap: 8, fontWeight: 600 }}>
+                <CheckCircle2 size={16} color="var(--accent-emerald)" />
+                <span>
+                  {publishResult.dry_run
+                    ? "Dry-Run Bundle Ready"
+                    : "Published to GitHub Releases"}
+                </span>
+              </div>
+              {typeof releaseObj?.html_url === "string" && releaseObj.html_url ? (
+                <a
+                  href={releaseObj.html_url}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="btn btn-ghost btn-sm"
+                >
+                  <span>View Release</span>
+                  <ExternalLink size={12} />
+                </a>
+              ) : null}
+            </div>
+
+            {subscribeLink && !publishResult.dry_run ? (
+              <div className="field-group">
+                <label className="field-label">
+                  1-Click Friend Subscribe Link
+                </label>
+                <div className="code-box">
+                  <span>{subscribeLink}</span>
+                  <button
+                    type="button"
+                    className="btn btn-cyan btn-sm"
+                    onClick={() =>
+                      copyText(
+                        subscribeLink,
+                        setCopiedSubscribeUrl,
+                        "Subscribe URL"
+                      )
+                    }
+                  >
+                    {copiedSubscribeUrl ? (
+                      <Check size={13} />
+                    ) : (
+                      <Copy size={13} />
+                    )}
+                    <span>{copiedSubscribeUrl ? "Copied" : "Copy Link"}</span>
+                  </button>
+                </div>
+              </div>
+            ) : null}
+
+            {typeof publishResult.public_key === "string" ? (
+              <div className="mono" style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>
+                Ed25519 TOFU Key: {publishResult.public_key}
+              </div>
+            ) : null}
+          </div>
+        ) : null}
+      </section>
+    </div>
+  );
+}

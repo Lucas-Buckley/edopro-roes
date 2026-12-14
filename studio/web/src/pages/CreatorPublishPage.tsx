@@ -1,0 +1,844 @@
+import { useCallback, useEffect, useMemo, useState } from "react";
+import {
+  Blocks,
+  Cpu,
+  FolderPlus,
+  Layers,
+  Plus,
+  RefreshCw,
+  Rocket,
+  Sparkles,
+  X,
+} from "lucide-react";
+import {
+  studioApi,
+  type CardRecord,
+  type MechanicsDescriptor,
+  type WorkspacePackSummary,
+} from "../api/client";
+import { CardFormEditor } from "../components/creator/CardFormEditor";
+import {
+  MechanicsEditor,
+  type BlockRange,
+} from "../components/creator/MechanicsEditor";
+import {
+  PublishPanel,
+  type CardVerifyResult,
+} from "../components/creator/PublishPanel";
+
+type SubView = "cards" | "mechanics" | "publish";
+
+interface WorkspaceManifest {
+  creator_id: string;
+  pack_id: string;
+  pack_key: string;
+  display_name?: string;
+  pack_version?: string;
+  source_url?: string;
+  art_privacy?: string;
+  art_fallback_mode?: string;
+  passcode_block?: BlockRange;
+  setcode_block?: BlockRange;
+  counter_block?: BlockRange;
+  [key: string]: unknown;
+}
+
+interface PreviewBlocks {
+  passcode: { start: number; end: number; block_index: number };
+  setcode: { start: number; end: number };
+  counter: { start: number; end: number };
+}
+
+function normalizeCreatorSlug(raw: string): string {
+  return raw
+    .trim()
+    .toLowerCase()
+    .replace(/[\s./\\]+/g, "-")
+    .replace(/-{2,}/g, "-")
+    .replace(/^[_-]+|[_-]+$/g, "");
+}
+
+function readUint64BigEndianPrefix(bytes: Uint8Array): bigint {
+  let out = 0n;
+  for (let i = 0; i < 8; i += 1) {
+    out = (out << 8n) | BigInt(bytes[i] ?? 0);
+  }
+  return out;
+}
+
+async function computePreviewBlocks(rawCreatorId: string): Promise<PreviewBlocks | null> {
+  const norm = normalizeCreatorSlug(rawCreatorId);
+  if (!norm) return null;
+
+  if (norm === "lucas-buckley") {
+    return {
+      passcode: { block_index: 400, start: 990400000, end: 990400999 },
+      setcode: { start: 0x0e00, end: 0x0e0f },
+      counter: { start: 0x1e00, end: 0x1e0f },
+    };
+  }
+
+  if (typeof crypto === "undefined" || !crypto.subtle) {
+    return null;
+  }
+
+  const enc = new TextEncoder();
+  const [pHash, sHash, cHash] = await Promise.all([
+    crypto.subtle.digest("SHA-256", enc.encode(norm)),
+    crypto.subtle.digest("SHA-256", enc.encode(`setcode:${norm}`)),
+    crypto.subtle.digest("SHA-256", enc.encode(`counter:${norm}`)),
+  ]);
+
+  let pIdx = Number(readUint64BigEndianPrefix(new Uint8Array(pHash)) % 9999n);
+  if (pIdx >= 400) pIdx += 1;
+  const pStart = 990000000 + pIdx * 1000;
+
+  const sSpan = 0x8fff - 0x8000 + 1;
+  const sNumBlocks = BigInt(Math.floor(sSpan / 16));
+  const sIdx = Number(readUint64BigEndianPrefix(new Uint8Array(sHash)) % sNumBlocks);
+  const sStart = 0x8000 + sIdx * 16;
+
+  const cSpan = 0x1eff - 0x1e10 + 1;
+  const cNumBlocks = BigInt(Math.floor(cSpan / 16));
+  const cIdx = Number(readUint64BigEndianPrefix(new Uint8Array(cHash)) % cNumBlocks);
+  const cStart = 0x1e10 + cIdx * 16;
+
+  return {
+    passcode: { block_index: pIdx, start: pStart, end: pStart + 999 },
+    setcode: { start: sStart, end: sStart + 15 },
+    counter: { start: cStart, end: cStart + 15 },
+  };
+}
+
+function toHex4(val: number): string {
+  return `0x${Math.max(0, val).toString(16).padStart(4, "0")}`;
+}
+
+export function CreatorPublishPage(props: {
+  onToast?: (kind: "success" | "error" | "info", msg: string) => void;
+  onOpenVisualEditor?: (workspaceKey: string, passcode: number) => void;
+}): JSX.Element {
+  const { onToast, onOpenVisualEditor } = props;
+
+  const [inlineToast, setInlineToast] = useState<{
+    kind: "success" | "error" | "info";
+    msg: string;
+  } | null>(null);
+
+  const emitToast = useCallback(
+    (kind: "success" | "error" | "info", msg: string) => {
+      if (onToast) {
+        onToast(kind, msg);
+      } else {
+        setInlineToast({ kind, msg });
+        window.setTimeout(() => setInlineToast(null), 5000);
+      }
+    },
+    [onToast]
+  );
+
+  // Workspace Pack State
+  const [packs, setPacks] = useState<WorkspacePackSummary[]>([]);
+  const [loadingPacks, setLoadingPacks] = useState(true);
+  const [selectedPackKey, setSelectedPackKey] = useState<string>("");
+  const [loadingPackDetail, setLoadingPackDetail] = useState(false);
+
+  const [manifest, setManifest] = useState<WorkspaceManifest | null>(null);
+  const [mechanics, setMechanics] = useState<MechanicsDescriptor>({
+    schema_version: 1,
+    custom_types: [],
+    custom_races: [],
+    custom_counters: [],
+    custom_setcodes: [],
+    keywords: [],
+  });
+  const [allMechanicsByPack, setAllMechanicsByPack] = useState<
+    Record<string, MechanicsDescriptor>
+  >({});
+  const [cards, setCards] = useState<CardRecord[]>([]);
+  const [selectedPasscode, setSelectedPasscode] = useState<number | null>(null);
+
+  // Per-pack UI metadata & shared state
+  const [subView, setSubView] = useState<SubView>("cards");
+  const [setCodeByPack, setSetCodeByPack] = useState<Record<string, string>>({});
+  const [verifyResults, setVerifyResults] = useState<
+    Record<number, CardVerifyResult>
+  >({});
+  const [artRevisions, setArtRevisions] = useState<Record<number, number>>({});
+  const [artSubstantive, setArtSubstantive] = useState(false);
+  const [artChangeNote, setArtChangeNote] = useState("");
+
+  // New Custom Pack Modal
+  const [newPackModalOpen, setNewPackModalOpen] = useState(false);
+  const [newCreatorId, setNewCreatorId] = useState("");
+  const [newPackId, setNewPackId] = useState("");
+  const [newSetCode, setNewSetCode] = useState("");
+  const [newSetTitle, setNewSetTitle] = useState("");
+  const [newSourceUrl, setNewSourceUrl] = useState("");
+  const [newPackVersion, setNewPackVersion] = useState("1.0.0");
+  const [newArtPrivacy, setNewArtPrivacy] = useState<"public" | "private_vault">(
+    "public"
+  );
+  const [creatingPack, setCreatingPack] = useState(false);
+  const [previewBlocks, setPreviewBlocks] = useState<PreviewBlocks | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    computePreviewBlocks(newCreatorId).then((blocks) => {
+      if (!cancelled) setPreviewBlocks(blocks);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [newCreatorId]);
+
+  const loadAllMechanics = useCallback(async () => {
+    try {
+      const res = await studioApi.listMechanics();
+      if (res.mechanics_by_pack) {
+        setAllMechanicsByPack(res.mechanics_by_pack);
+      }
+    } catch {
+      // Optional enrichment; ignore errors
+    }
+  }, []);
+
+  const loadWorkspaceList = useCallback(
+    async (preferPackKey?: string) => {
+      setLoadingPacks(true);
+      try {
+        const res = await studioApi.listWorkspace();
+        const nextPacks = res.packs || [];
+        setPacks(nextPacks);
+        setSelectedPackKey((prev) => {
+          const target = preferPackKey || prev;
+          if (target && nextPacks.some((p) => p.pack_key === target)) {
+            return target;
+          }
+          return nextPacks[0]?.pack_key || "";
+        });
+      } catch (err) {
+        emitToast(
+          "error",
+          err instanceof Error ? err.message : "Failed to load workspace packs"
+        );
+      } finally {
+        setLoadingPacks(false);
+      }
+    },
+    [emitToast]
+  );
+
+  const loadSelectedPackDetail = useCallback(
+    async (packKey: string) => {
+      if (!packKey) {
+        setManifest(null);
+        setCards([]);
+        return;
+      }
+      setLoadingPackDetail(true);
+      try {
+        const [infoRes, mechAllRes] = await Promise.all([
+          studioApi.getWorkspaceInfo(packKey),
+          studioApi.listMechanics().catch(() => null),
+        ]);
+        const man = (infoRes.manifest ?? null) as WorkspaceManifest | null;
+        const mech = (infoRes.mechanics ?? {
+          schema_version: 1,
+          custom_types: [],
+          custom_races: [],
+          custom_counters: [],
+          custom_setcodes: [],
+          keywords: [],
+        }) as MechanicsDescriptor;
+        const nextCards = Array.isArray(infoRes.cards)
+          ? (infoRes.cards as CardRecord[])
+          : [];
+        setManifest(man);
+        setMechanics(mech);
+        setCards(nextCards);
+        if (mechAllRes?.mechanics_by_pack) {
+          setAllMechanicsByPack(mechAllRes.mechanics_by_pack);
+        }
+        setSelectedPasscode((prev) =>
+          prev && nextCards.some((c) => c.passcode === prev)
+            ? prev
+            : nextCards[0]?.passcode ?? null
+        );
+      } catch (err) {
+        emitToast(
+          "error",
+          err instanceof Error
+            ? err.message
+            : `Failed to load pack ${packKey}`
+        );
+      } finally {
+        setLoadingPackDetail(false);
+      }
+    },
+    [emitToast]
+  );
+
+  useEffect(() => {
+    loadWorkspaceList();
+    loadAllMechanics();
+  }, [loadWorkspaceList, loadAllMechanics]);
+
+  useEffect(() => {
+    if (selectedPackKey) {
+      setVerifyResults({});
+      loadSelectedPackDetail(selectedPackKey);
+    }
+  }, [selectedPackKey, loadSelectedPackDetail]);
+
+  const handleCreatePack = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const cid = normalizeCreatorSlug(newCreatorId);
+    const pid = normalizeCreatorSlug(newPackId);
+    if (!cid || !pid) {
+      emitToast("error", "Creator ID and Pack ID are required.");
+      return;
+    }
+    setCreatingPack(true);
+    try {
+      const res = await studioApi.initWorkspace({
+        creator_id: cid,
+        pack_id: pid,
+        display_name: newSetTitle.trim() || pid,
+        pack_version: newPackVersion.trim() || "1.0.0",
+        source_url: newSourceUrl.trim() || undefined,
+        art_privacy: newArtPrivacy,
+        art_fallback_mode: "procedural",
+      });
+      const createdKey = String(res.pack_key || `${cid}/${pid}`);
+      const trimmedSetCode = newSetCode.trim().toUpperCase();
+      if (trimmedSetCode) {
+        setSetCodeByPack((prev) => ({ ...prev, [createdKey]: trimmedSetCode }));
+      }
+      setNewPackModalOpen(false);
+      setNewCreatorId("");
+      setNewPackId("");
+      setNewSetCode("");
+      setNewSetTitle("");
+      setNewSourceUrl("");
+
+      const pb = res.passcode_block as BlockRange | undefined;
+      emitToast(
+        "success",
+        `Created ${createdKey}${
+          pb ? ` (Passcodes ${pb.start}..${pb.end} reserved)` : ""
+        }!`
+      );
+      await loadWorkspaceList(createdKey);
+      await loadSelectedPackDetail(createdKey);
+    } catch (err) {
+      emitToast(
+        "error",
+        err instanceof Error ? err.message : "Failed to initialize custom pack"
+      );
+    } finally {
+      setCreatingPack(false);
+    }
+  };
+
+  const handleCardsChanged = async () => {
+    if (!selectedPackKey) return;
+    await loadSelectedPackDetail(selectedPackKey);
+    await loadWorkspaceList(selectedPackKey);
+  };
+
+  const handleArtUpdated = (passcode: number, _kind: "uploaded" | "fallback") => {
+    setArtRevisions((prev) => ({
+      ...prev,
+      [passcode]: (prev[passcode] || 0) + 1,
+    }));
+    setCards((prev) =>
+      prev.map((c) => (c.passcode === passcode ? { ...c, has_art: true } : c))
+    );
+  };
+
+  const handleMechanicsSaved = (next: MechanicsDescriptor) => {
+    setMechanics(next);
+    setAllMechanicsByPack((prev) => ({
+      ...prev,
+      [`workspace:${selectedPackKey}`]: next,
+    }));
+  };
+
+  const activeSetCodePrefix = useMemo(() => {
+    if (selectedPackKey && setCodeByPack[selectedPackKey]) {
+      return setCodeByPack[selectedPackKey];
+    }
+    const fromMech =
+      typeof mechanics?.set_code === "string" ? mechanics.set_code : "";
+    if (fromMech) return fromMech;
+    const pid = manifest?.pack_id || selectedPackKey.split("/")[1] || "CUST";
+    return pid.slice(0, 4).toUpperCase();
+  }, [selectedPackKey, setCodeByPack, mechanics, manifest]);
+
+  return (
+    <div>
+      {/* Page Header & Pack Switcher */}
+      <header className="page-header">
+        <div>
+          <h1 className="page-title">
+            <Sparkles size={22} color="var(--accent-amber)" />
+            <span>Card Creator &amp; Publish</span>
+          </h1>
+          <p className="page-subtitle">
+            Author custom Yu-Gi-Oh! cards, import drag-and-drop PNG/JPG art or
+            copyright-safe frames, define custom Races &amp; Mechanics, verify
+            in <span className="mono">ocgcore</span>, and publish 1-click to
+            GitHub Releases.
+          </p>
+        </div>
+
+        <div className="header-actions">
+          {packs.length > 0 ? (
+            <select
+              className="select"
+              style={{ minWidth: 250 }}
+              value={selectedPackKey}
+              onChange={(e) => setSelectedPackKey(e.target.value)}
+              aria-label="Select workspace pack"
+            >
+              {packs.map((p) => (
+                <option key={p.pack_key} value={p.pack_key}>
+                  {p.display_name} ({p.pack_key}) · {p.card_count} cards
+                </option>
+              ))}
+            </select>
+          ) : null}
+
+          <button
+            type="button"
+            className="btn btn-ghost"
+            disabled={loadingPacks || loadingPackDetail}
+            onClick={() => {
+              loadWorkspaceList(selectedPackKey);
+              if (selectedPackKey) loadSelectedPackDetail(selectedPackKey);
+            }}
+            title="Reload workspace packs"
+          >
+            <RefreshCw
+              size={14}
+              className={loadingPacks || loadingPackDetail ? "spin" : ""}
+            />
+          </button>
+
+          <button
+            type="button"
+            className="btn btn-primary"
+            onClick={() => setNewPackModalOpen(true)}
+          >
+            <Plus size={15} />
+            <span>+ New Custom Pack</span>
+          </button>
+        </div>
+      </header>
+
+      {/* Fallback Toast Banner when parent doesn't supply onToast */}
+      {inlineToast ? (
+        <div
+          className={`callout ${
+            inlineToast.kind === "success"
+              ? "callout-emerald"
+              : inlineToast.kind === "error"
+              ? "callout-rose"
+              : "callout-cyan"
+          }`}
+          style={{ marginBottom: 14, justifyContent: "space-between" }}
+        >
+          <span>{inlineToast.msg}</span>
+          <button
+            type="button"
+            className="btn btn-ghost btn-sm"
+            onClick={() => setInlineToast(null)}
+            style={{ padding: "2px 5px" }}
+          >
+            <X size={13} />
+          </button>
+        </div>
+      ) : null}
+
+      {/* Empty Workspace State */}
+      {!loadingPacks && packs.length === 0 ? (
+        <div className="panel">
+          <div className="empty-state">
+            <FolderPlus size={38} color="var(--accent-amber)" />
+            <h3>Create Your First Custom Pack</h3>
+            <p>
+              Start a local creator workspace pack to automatically reserve your
+              collision-free passcode, setcode, and counter blocks.
+            </p>
+            <div style={{ marginTop: 18 }}>
+              <button
+                type="button"
+                className="btn btn-primary"
+                onClick={() => setNewPackModalOpen(true)}
+              >
+                <Plus size={15} />
+                <span>+ New Custom Pack</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
+
+      {/* Active Pack Workspace */}
+      {selectedPackKey ? (
+        <>
+          {/* Subview Tabs + Reserved Namespace Strip */}
+          <div className="toolbar-strip">
+            <div className="toolbar-group">
+              <button
+                type="button"
+                className={`btn btn-sm ${
+                  subView === "cards" ? "btn-primary" : "btn-ghost"
+                }`}
+                onClick={() => setSubView("cards")}
+              >
+                <Layers size={14} />
+                <span>Cards &amp; Art ({cards.length})</span>
+              </button>
+              <button
+                type="button"
+                className={`btn btn-sm ${
+                  subView === "mechanics" ? "btn-primary" : "btn-ghost"
+                }`}
+                onClick={() => setSubView("mechanics")}
+              >
+                <Cpu size={14} />
+                <span>Custom Mechanics</span>
+              </button>
+              <button
+                type="button"
+                className={`btn btn-sm ${
+                  subView === "publish" ? "btn-primary" : "btn-ghost"
+                }`}
+                onClick={() => setSubView("publish")}
+              >
+                <Rocket size={14} />
+                <span>Test &amp; Publish</span>
+              </button>
+            </div>
+
+            {manifest ? (
+              <div className="toolbar-group">
+                {manifest.passcode_block ? (
+                  <span
+                    className="badge badge-cyan mono"
+                    title="Automatically reserved 1,000-passcode creator block"
+                  >
+                    Passcodes {manifest.passcode_block.start}..
+                    {manifest.passcode_block.end}
+                  </span>
+                ) : null}
+                {manifest.setcode_block ? (
+                  <span
+                    className="badge badge-amber mono"
+                    title="Automatically reserved 16-slot setcode block"
+                  >
+                    Setcodes {toHex4(manifest.setcode_block.start)}..
+                    {toHex4(manifest.setcode_block.end)}
+                  </span>
+                ) : null}
+                {manifest.counter_block ? (
+                  <span
+                    className="badge badge-emerald mono"
+                    title="Automatically reserved 16-slot counter block"
+                  >
+                    Counters {toHex4(manifest.counter_block.start)}..
+                    {toHex4(manifest.counter_block.end)}
+                  </span>
+                ) : null}
+              </div>
+            ) : null}
+          </div>
+
+          {loadingPackDetail && !manifest ? (
+            <div className="panel" style={{ textAlign: "center", padding: 36 }}>
+              <RefreshCw
+                size={22}
+                className="spin"
+                color="var(--accent-cyan)"
+              />
+              <p style={{ color: "var(--text-secondary)", marginTop: 10 }}>
+                Loading workspace pack {selectedPackKey}...
+              </p>
+            </div>
+          ) : null}
+
+          {manifest && subView === "cards" ? (
+            <CardFormEditor
+              packKey={selectedPackKey}
+              setCodePrefix={activeSetCodePrefix}
+              passcodeBlock={manifest.passcode_block}
+              cards={cards}
+              mechanics={mechanics}
+              allMechanicsByPack={allMechanicsByPack}
+              selectedPasscode={selectedPasscode}
+              onSelectPasscode={setSelectedPasscode}
+              onCardsChanged={handleCardsChanged}
+              verifyResults={verifyResults}
+              onVerifyResult={(res) =>
+                setVerifyResults((prev) => ({
+                  ...prev,
+                  [res.passcode]: res,
+                }))
+              }
+              artRevisions={artRevisions}
+              onArtUpdated={handleArtUpdated}
+              artSubstantive={artSubstantive}
+              artChangeNote={artChangeNote}
+              onArtSubstantiveChange={setArtSubstantive}
+              onArtChangeNoteChange={setArtChangeNote}
+              onOpenVisualEditor={onOpenVisualEditor}
+              onToast={emitToast}
+            />
+          ) : null}
+
+          {manifest && subView === "mechanics" ? (
+            <MechanicsEditor
+              packKey={selectedPackKey}
+              mechanics={mechanics}
+              allMechanicsByPack={allMechanicsByPack}
+              setcodeBlock={manifest.setcode_block}
+              counterBlock={manifest.counter_block}
+              onMechanicsSaved={handleMechanicsSaved}
+              onToast={emitToast}
+            />
+          ) : null}
+
+          {manifest && subView === "publish" ? (
+            <PublishPanel
+              packKey={selectedPackKey}
+              creatorId={manifest.creator_id}
+              packId={manifest.pack_id}
+              packVersion={String(manifest.pack_version || "1.0.0")}
+              sourceUrl={
+                typeof manifest.source_url === "string"
+                  ? manifest.source_url
+                  : undefined
+              }
+              defaultArtPrivacy={
+                typeof manifest.art_privacy === "string"
+                  ? manifest.art_privacy
+                  : "public"
+              }
+              cards={cards}
+              artSubstantive={artSubstantive}
+              artChangeNote={artChangeNote}
+              verifyResults={verifyResults}
+              onVerifyResultsUpdate={setVerifyResults}
+              onToast={emitToast}
+            />
+          ) : null}
+        </>
+      ) : null}
+
+      {/* + New Custom Pack Modal */}
+      {newPackModalOpen ? (
+        <div
+          className="modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="new-pack-modal-title"
+        >
+          <div className="modal">
+            <div className="modal-header">
+              <div>
+                <h2 id="new-pack-modal-title" className="modal-title">
+                  Create New Custom Pack
+                </h2>
+                <div style={{ fontSize: 12, color: "var(--text-secondary)", marginTop: 3 }}>
+                  Initializes a local pack workspace and reserves collision-free
+                  passcode, setcode, and counter namespaces.
+                </div>
+              </div>
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm"
+                onClick={() => setNewPackModalOpen(false)}
+                aria-label="Close modal"
+              >
+                <X size={15} />
+              </button>
+            </div>
+
+            <form onSubmit={handleCreatePack}>
+              <div
+                style={{
+                  display: "grid",
+                  gridTemplateColumns: "1fr 1fr",
+                  gap: 12,
+                  marginBottom: 12,
+                }}
+              >
+                <div className="field-group">
+                  <label className="field-label">Creator ID *</label>
+                  <input
+                    type="text"
+                    className="input mono"
+                    value={newCreatorId}
+                    onChange={(e) => setNewCreatorId(e.target.value)}
+                    placeholder="e.g. alex-duelist"
+                    required
+                  />
+                </div>
+
+                <div className="field-group">
+                  <label className="field-label">Pack ID *</label>
+                  <input
+                    type="text"
+                    className="input mono"
+                    value={newPackId}
+                    onChange={(e) => setNewPackId(e.target.value)}
+                    placeholder="e.g. astral-knights"
+                    required
+                  />
+                </div>
+
+                <div className="field-group">
+                  <label className="field-label">Set Code (Card Prefix)</label>
+                  <input
+                    type="text"
+                    className="input mono"
+                    value={newSetCode}
+                    onChange={(e) => setNewSetCode(e.target.value)}
+                    placeholder="e.g. ASTR"
+                  />
+                </div>
+
+                <div className="field-group">
+                  <label className="field-label">Set Title</label>
+                  <input
+                    type="text"
+                    className="input"
+                    value={newSetTitle}
+                    onChange={(e) => setNewSetTitle(e.target.value)}
+                    placeholder="e.g. Astral Knights"
+                  />
+                </div>
+
+                <div className="field-group" style={{ gridColumn: "1 / -1" }}>
+                  <label className="field-label">
+                    Source Repo URL (optional)
+                  </label>
+                  <input
+                    type="text"
+                    className="input mono"
+                    value={newSourceUrl}
+                    onChange={(e) => setNewSourceUrl(e.target.value)}
+                    placeholder="https://github.com/your-handle/edopro-custom-packs"
+                  />
+                </div>
+
+                <div className="field-group">
+                  <label className="field-label">Initial Version</label>
+                  <input
+                    type="text"
+                    className="input mono"
+                    value={newPackVersion}
+                    onChange={(e) => setNewPackVersion(e.target.value)}
+                    placeholder="1.0.0"
+                  />
+                </div>
+
+                <div className="field-group">
+                  <label className="field-label">Default Art Privacy</label>
+                  <select
+                    className="select"
+                    value={newArtPrivacy}
+                    onChange={(e) =>
+                      setNewArtPrivacy(
+                        e.target.value as "public" | "private_vault"
+                      )
+                    }
+                  >
+                    <option value="public">Public GitHub Release Art</option>
+                    <option value="private_vault">
+                      Friends-Only Private Art Vault
+                    </option>
+                  </select>
+                </div>
+              </div>
+
+              {/* Reserved Block Preview */}
+              <div
+                style={{
+                  padding: 12,
+                  borderRadius: "var(--radius-md)",
+                  background: "var(--bg-elevated)",
+                  border: "1px solid var(--border-subtle)",
+                }}
+              >
+                <div
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    gap: 7,
+                    fontSize: 12.5,
+                    fontWeight: 600,
+                    marginBottom: 8,
+                  }}
+                >
+                  <Blocks size={14} color="var(--accent-cyan)" />
+                  <span>Automatically Reserved Creator Blocks</span>
+                </div>
+                {previewBlocks ? (
+                  <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
+                    <span className="badge badge-cyan mono">
+                      Passcodes: {previewBlocks.passcode.start}..
+                      {previewBlocks.passcode.end} (Block #
+                      {previewBlocks.passcode.block_index})
+                    </span>
+                    <span className="badge badge-amber mono">
+                      Setcodes: {toHex4(previewBlocks.setcode.start)}..
+                      {toHex4(previewBlocks.setcode.end)}
+                    </span>
+                    <span className="badge badge-emerald mono">
+                      Counters: {toHex4(previewBlocks.counter.start)}..
+                      {toHex4(previewBlocks.counter.end)}
+                    </span>
+                  </div>
+                ) : (
+                  <div style={{ fontSize: 12, color: "var(--text-muted)" }}>
+                    Enter a Creator ID to preview your deterministic 1,000-card
+                    passcode block, 16 setcodes, and 16 counters.
+                  </div>
+                )}
+              </div>
+
+              <div className="modal-footer">
+                <button
+                  type="button"
+                  className="btn btn-ghost"
+                  onClick={() => setNewPackModalOpen(false)}
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  className="btn btn-primary"
+                  disabled={creatingPack}
+                >
+                  {creatingPack ? (
+                    <RefreshCw size={14} className="spin" />
+                  ) : (
+                    <FolderPlus size={14} />
+                  )}
+                  <span>
+                    {creatingPack ? "Creating Pack..." : "Create Custom Pack"}
+                  </span>
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+export default CreatorPublishPage;

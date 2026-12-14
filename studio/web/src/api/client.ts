@@ -1,0 +1,968 @@
+export type ConflictPolicy =
+  | "auto_remap"
+  | "prefer_existing"
+  | "prefer_incoming"
+  | "prompt";
+
+export interface BootstrapInfo {
+  ok: boolean;
+  token: string;
+  profile: string;
+  version: string;
+  url: string;
+}
+
+export interface ArtFailureItem {
+  passcode?: number;
+  name?: string;
+  url?: string;
+  error?: string;
+  reason?: string;
+  pack_key?: string;
+}
+
+export interface SyncSummary {
+  synced_at?: string;
+  pack_key?: string;
+  synced?: string[];
+  count?: number;
+  updated_pic_codes?: number[];
+  art_failed_cards?: ArtFailureItem[];
+  art_substantive?: boolean;
+  art_change_note?: string;
+  substantive_art_changes?: Array<{
+    pack_key: string;
+    art_change_note?: string;
+  }>;
+  remaps_applied?: RemapEntry[];
+}
+
+export interface PackSubscription {
+  pack_key: string;
+  creator_id: string;
+  pack_id: string;
+  display_name: string;
+  pack_version: string;
+  source: string;
+  canonical_source?: string;
+  source_url?: string;
+  mode?: string;
+  repo_path?: string;
+  pack_dir?: string;
+  data_path?: string;
+  script_path?: string;
+  lflist_path?: string;
+  pics_path?: string;
+  pic_url?: string | null;
+  compat_sha256: string;
+  passcodes: number[];
+  setcodes?: number[];
+  race_bits?: number[];
+  system_ids?: number[];
+  counters?: number[];
+  tofu_status: string;
+  public_key?: string | null;
+  art_revision?: string | null;
+  art_sha256?: string | null;
+  art_substantive?: boolean;
+  art_change_note?: string | null;
+  synced_at?: string;
+  installed_on_disk?: boolean;
+}
+
+export interface FriendEntry {
+  source: string;
+  pic_url?: string | null;
+  note?: string;
+}
+
+export interface TrustedCreatorEntry {
+  display_name: string;
+  trusted_at?: string;
+  note?: string;
+}
+
+export interface WorkspacePackSummary {
+  pack_key: string;
+  creator_id: string;
+  pack_id: string;
+  display_name: string;
+  pack_version: string;
+  card_count: number;
+  passcode_block?: { start: number; end: number };
+  workspace_dir: string;
+  updated_at?: string;
+}
+
+export interface StudioStatus {
+  ok: boolean;
+  profile: string;
+  schema_version: number;
+  profile_compat_sha256: string;
+  conflict_policy: ConflictPolicy;
+  subscription_count: number;
+  friend_count: number;
+  trusted_creator_count: number;
+  subscriptions: Record<string, PackSubscription>;
+  friends: Record<string, FriendEntry>;
+  tofu_pins: Record<string, string>;
+  trusted_creators: Record<string, TrustedCreatorEntry>;
+  vault_credentials_keys: string[];
+  last_sync_summary?: SyncSummary | null;
+  user_configs_exists: boolean;
+  user_configs_backup_exists: boolean;
+  workspace_packs?: WorkspacePackSummary[];
+  workspace_pack_count?: number;
+}
+
+export interface PackListResponse {
+  ok: boolean;
+  profile: string;
+  profile_compat_sha256: string;
+  conflict_policy: ConflictPolicy;
+  count: number;
+  packs: PackSubscription[];
+}
+
+export interface CardRecord {
+  passcode: number;
+  name: string;
+  ot?: number;
+  alias?: number;
+  setcode?: number;
+  type: number;
+  atk: number;
+  def: number;
+  level: number;
+  lscale?: number | null;
+  rscale?: number | null;
+  race: number;
+  attribute: number;
+  category?: number;
+  limit?: number;
+  strings?: string[];
+  effect_text: string;
+  has_script?: boolean;
+  script_path?: string | null;
+  has_art?: boolean;
+  art_path?: string | null;
+  lua_source?: string;
+  visual_program?: Record<string, unknown>;
+  [key: string]: unknown;
+}
+
+export interface RemapEntry {
+  kind?: string;
+  old_value?: number | string;
+  new_value?: number | string;
+  reason?: string;
+  [key: string]: unknown;
+}
+
+export interface PackInfoResponse {
+  ok: boolean;
+  origin: "subscribed" | "workspace";
+  pack_key: string;
+  subscription?: PackSubscription;
+  pack_dir: string;
+  metadata: Record<string, unknown>;
+  mechanics?: MechanicsDescriptor;
+  blocks?: BlockDescriptor[];
+  remaps: RemapEntry[];
+  card_count: number;
+  cards: CardRecord[];
+}
+
+export interface ConflictItem {
+  kind: string;
+  value: number;
+  with_pack?: string;
+  suggested?: number | null;
+  reason?: string;
+  [key: string]: unknown;
+}
+
+export interface ConflictReport {
+  has_conflicts: boolean;
+  fatal_conflicts: ConflictItem[];
+  remappable_conflicts: ConflictItem[];
+  warnings: string[];
+}
+
+export interface ConflictsResponse {
+  ok: boolean;
+  conflict_policy: ConflictPolicy;
+  manual_conflict_overrides?: Record<string, unknown>;
+  has_conflicts: boolean;
+  target?: string;
+  pack_key?: string;
+  packs?: Record<string, ConflictReport>;
+  remaps_by_pack?: Record<string, RemapEntry[]>;
+  fatal_conflicts?: ConflictItem[];
+  remappable_conflicts?: ConflictItem[];
+  warnings?: string[];
+}
+
+export interface SubscribePackRequest {
+  source: string;
+  creator_id?: string;
+  pack_id?: string;
+  source_url?: string;
+  pic_url?: string;
+  vault_invite?: string;
+  policy?: ConflictPolicy;
+  manual_overrides?: Record<string, unknown>;
+  allow_unsigned?: boolean;
+  native_git?: boolean;
+  no_vendor_check?: boolean;
+}
+
+export interface SyncResult {
+  ok: boolean;
+  pack_key?: string;
+  creator_id?: string;
+  pack_id?: string;
+  tofu_status?: string;
+  public_key?: string | null;
+  remaps_applied?: RemapEntry[];
+  updated_pic_codes?: number[];
+  art_download_count?: number;
+  art_failed_cards?: ArtFailureItem[];
+  art_substantive?: boolean;
+  art_change_note?: string;
+  synced?: string[];
+  count?: number;
+  substantive_art_changes?: Array<{
+    pack_key: string;
+    art_change_note?: string;
+  }>;
+  profile_compat_sha256: string;
+}
+
+export interface RollbackResponse {
+  ok: boolean;
+  removed_packs: string[];
+  restored_from_backup: boolean;
+  cleaned_user_configs: boolean;
+}
+
+export interface FriendsListResponse {
+  ok: boolean;
+  profile: string;
+  count: number;
+  friends: Record<string, FriendEntry>;
+}
+
+export interface VaultInviteResponse {
+  ok: boolean;
+  pack_key: string;
+  owner: string;
+  vault_repo: string;
+  has_token: boolean;
+}
+
+export interface TrustedListResponse {
+  ok: boolean;
+  profile: string;
+  count: number;
+  trusted_creators: Record<string, TrustedCreatorEntry>;
+}
+
+export interface DiscoveredEndpoint {
+  kind: string;
+  host: string;
+  port: number;
+  transport_hint: string;
+  scope: string;
+  label: string;
+  reachable_by: string;
+}
+
+export interface EndpointsDiscovery {
+  ok?: boolean;
+  port: number;
+  endpoints: DiscoveredEndpoint[];
+  primary_endpoint: DiscoveredEndpoint;
+  tailscale: {
+    available: boolean;
+    ip: string | null;
+    binary: string | null;
+  };
+  cloudflared: {
+    available: boolean;
+    binary: string | null;
+    tunnel_url: string | null;
+    status: string;
+  };
+  upnp: {
+    ok: boolean;
+    method: string;
+    external_ip: string | null;
+    external_port: number | null;
+    error?: string | null;
+  };
+  lan_ip: string;
+  status_badge: string;
+  guidance: string[];
+  guidance_note: string;
+}
+
+export interface RoomRequiredPack {
+  pack_key: string;
+  source_url: string;
+  compat_sha256: string;
+  public_key: string;
+}
+
+export interface DecodedRoomPayload {
+  host: string;
+  port: number;
+  room_name: string;
+  room_password: string;
+  host_creator_id: string;
+  host_display_name: string;
+  transport_hint: string;
+  required_packs: RoomRequiredPack[];
+}
+
+export interface RoomStatusResponse {
+  ok: boolean;
+  active: boolean;
+  room_code: string | null;
+  port: number;
+  endpoints: DiscoveredEndpoint[];
+  primary_endpoint: DiscoveredEndpoint | null;
+  required_packs: RoomRequiredPack[];
+  started_at: number | null;
+  upnp_mapping: Record<string, unknown> | null;
+  process_pid: number | null;
+  process_running: boolean;
+  tunnel_url: string | null;
+  guidance_note: string | null;
+  room_info: DecodedRoomPayload | null;
+  discovery?: EndpointsDiscovery;
+  last_persisted?: Partial<RoomStatusResponse>;
+}
+
+export interface HostRoomRequest {
+  port?: number;
+  room_name?: string;
+  room_password?: string;
+  host_creator_id?: string;
+  host_display_name?: string;
+  required_packs?: RoomRequiredPack[];
+  include_subscribed_packs?: boolean;
+  try_upnp?: boolean;
+  host_override?: string;
+  transport_hint_override?: string;
+  use_quick_tunnel?: boolean;
+}
+
+export interface BlockDescriptor {
+  block_id: string;
+  full_id?: string;
+  short_id?: string;
+  category: string;
+  label: string;
+  description?: string;
+  inputs?: unknown[];
+  branches?: unknown[];
+  defaults?: Record<string, unknown>;
+  source_pack?: string;
+  [key: string]: unknown;
+}
+
+export interface MechanicsDescriptor {
+  schema_version?: number;
+  creator_id?: string;
+  pack_id?: string;
+  custom_types: Array<Record<string, unknown>>;
+  custom_races: Array<Record<string, unknown>>;
+  custom_counters: Array<Record<string, unknown>>;
+  custom_setcodes: Array<Record<string, unknown>>;
+  keywords: Array<Record<string, unknown>>;
+  [key: string]: unknown;
+}
+
+export interface PublishAuthStatus {
+  ok: boolean;
+  authenticated: boolean;
+  user: { login?: string; name?: string; [key: string]: unknown } | null;
+  remote_error: string | null;
+}
+
+export class ApiError extends Error {
+  status: number;
+  error: string;
+  details: Record<string, unknown>;
+
+  constructor(
+    status: number,
+    error: string,
+    message: string,
+    details: Record<string, unknown> = {}
+  ) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+    this.error = error;
+    this.details = details;
+  }
+}
+
+let cachedToken: string | null = null;
+let bootstrapPromise: Promise<string> | null = null;
+
+function readMetaToken(): string | null {
+  if (typeof document === "undefined") return null;
+  const meta = document.querySelector('meta[name="studio-token"]');
+  const content = meta?.getAttribute("content")?.trim();
+  if (content && !content.startsWith("__")) {
+    return content;
+  }
+  return null;
+}
+
+async function resolveStudioToken(forceRefresh = false): Promise<string> {
+  if (!forceRefresh) {
+    if (cachedToken) return cachedToken;
+    const fromMeta = readMetaToken();
+    if (fromMeta) {
+      cachedToken = fromMeta;
+      return fromMeta;
+    }
+  }
+
+  if (!bootstrapPromise || forceRefresh) {
+    bootstrapPromise = fetch("/api/bootstrap", {
+      method: "GET",
+      headers: { Accept: "application/json" },
+    })
+      .then(async (res) => {
+        if (!res.ok) {
+          throw new ApiError(
+            res.status,
+            "bootstrap_failed",
+            `Failed to bootstrap Studio session (${res.status})`
+          );
+        }
+        const data = (await res.json()) as BootstrapInfo;
+        if (!data.token) {
+          throw new ApiError(
+            500,
+            "missing_token",
+            "Server bootstrap did not return a session token"
+          );
+        }
+        cachedToken = data.token;
+        return data.token;
+      })
+      .finally(() => {
+        bootstrapPromise = null;
+      });
+  }
+
+  return bootstrapPromise;
+}
+
+async function requestJson<T>(
+  method: "GET" | "POST" | "PUT" | "PATCH" | "DELETE",
+  path: string,
+  body?: unknown,
+  retryAuth = true
+): Promise<T> {
+  const isMutation = method !== "GET";
+  const headers: Record<string, string> = {
+    Accept: "application/json",
+  };
+
+  if (isMutation) {
+    const token = await resolveStudioToken(false);
+    headers["X-Studio-Token"] = token;
+    if (body !== undefined) {
+      headers["Content-Type"] = "application/json";
+    }
+  }
+
+  const res = await fetch(path, {
+    method,
+    headers,
+    body: body !== undefined && isMutation ? JSON.stringify(body) : undefined,
+  });
+
+  const text = await res.text();
+  let parsed: Record<string, unknown> = {};
+  if (text.trim()) {
+    try {
+      parsed = JSON.parse(text) as Record<string, unknown>;
+    } catch {
+      parsed = { message: text };
+    }
+  }
+
+  if (
+    res.status === 403 &&
+    isMutation &&
+    retryAuth &&
+    parsed.error === "missing_or_invalid_studio_token"
+  ) {
+    await resolveStudioToken(true);
+    return requestJson<T>(method, path, body, false);
+  }
+
+  if (!res.ok) {
+    const errCode =
+      typeof parsed.error === "string" ? parsed.error : `http_${res.status}`;
+    const errMsg =
+      typeof parsed.message === "string"
+        ? parsed.message
+        : `Request failed with HTTP ${res.status}`;
+    throw new ApiError(res.status, errCode, errMsg, parsed);
+  }
+
+  return parsed as T;
+}
+
+function buildQuery(params: Record<string, string | boolean | number | undefined>): string {
+  const search = new URLSearchParams();
+  for (const [k, v] of Object.entries(params)) {
+    if (v !== undefined && v !== "") {
+      search.set(k, typeof v === "boolean" ? (v ? "1" : "0") : String(v));
+    }
+  }
+  const qs = search.toString();
+  return qs ? `?${qs}` : "";
+}
+
+export function getArtPreviewUrl(
+  packRef: string,
+  passcodeOrFilename: number | string,
+  fallback = true
+): string {
+  const filename =
+    typeof passcodeOrFilename === "number"
+      ? `${passcodeOrFilename}.png`
+      : passcodeOrFilename;
+  const cleanPack = packRef.replace(/^\/+|\/+$/g, "");
+  return `/api/art/preview/${encodeURIComponent(cleanPack)}/${encodeURIComponent(
+    filename
+  )}?fallback=${fallback ? "1" : "0"}`;
+}
+
+export const studioApi = {
+  // Core / Session
+  getHealth: () => requestJson<{ ok: boolean; version: string }>("GET", "/api/health"),
+  getBootstrap: () => requestJson<BootstrapInfo>("GET", "/api/bootstrap"),
+  getStatus: () => requestJson<StudioStatus>("GET", "/api/status"),
+
+  syncAll: (opts?: {
+    source?: string;
+    allow_unsigned?: boolean;
+    no_vendor_check?: boolean;
+  }) => requestJson<SyncResult>("POST", "/api/sync", opts ?? {}),
+
+  rollbackAll: () => requestJson<RollbackResponse>("POST", "/api/rollback", {}),
+
+  // Packs & Conflicts
+  listPacks: () => requestJson<PackListResponse>("GET", "/api/packs"),
+
+  subscribePack: (req: SubscribePackRequest) =>
+    requestJson<SyncResult>("POST", "/api/packs/subscribe", req),
+
+  unsubscribePack: (packRef: string, removeFiles = true) =>
+    requestJson<{
+      ok: boolean;
+      unsubscribed: string;
+      removed_dir: boolean;
+      profile_compat_sha256: string;
+    }>("POST", "/api/packs/unsubscribe", {
+      pack_key: packRef,
+      remove_files: removeFiles,
+    }),
+
+  getPackInfo: (packRef: string) =>
+    requestJson<PackInfoResponse>(
+      "GET",
+      `/api/packs/info${buildQuery({ pack: packRef })}`
+    ),
+
+  getConflicts: (opts?: {
+    source?: string;
+    pack?: string;
+    no_vendor_check?: boolean;
+  }) =>
+    requestJson<ConflictsResponse>(
+      "GET",
+      `/api/packs/conflicts${buildQuery({
+        source: opts?.source,
+        pack: opts?.pack,
+        no_vendor_check: opts?.no_vendor_check,
+      })}`
+    ),
+
+  setConflictPolicy: (
+    policy: ConflictPolicy,
+    manualOverrides?: Record<string, unknown>,
+    packKey?: string
+  ) =>
+    requestJson<{
+      ok: boolean;
+      conflict_policy: ConflictPolicy;
+      manual_conflict_overrides: Record<string, unknown>;
+    }>("POST", "/api/packs/policy", {
+      policy,
+      manual_overrides: manualOverrides,
+      pack_key: packKey,
+    }),
+
+  // Friends, Vault Invites & Trust
+  listFriends: () => requestJson<FriendsListResponse>("GET", "/api/friends"),
+
+  addFriend: (req: {
+    friend_id: string;
+    source: string;
+    pic_url?: string;
+    note?: string;
+  }) =>
+    requestJson<{ ok: boolean; friend_id: string; friend: FriendEntry }>(
+      "POST",
+      "/api/friends",
+      req
+    ),
+
+  removeFriend: (friendId: string) =>
+    requestJson<{ ok: boolean; removed_friend_id: string }>(
+      "DELETE",
+      `/api/friends/${encodeURIComponent(friendId)}`
+    ),
+
+  importFriends: (pathOrUrl: string) =>
+    requestJson<{ ok: boolean; imported: string[]; count: number }>(
+      "POST",
+      "/api/friends/import",
+      { path_or_url: pathOrUrl }
+    ),
+
+  importVaultInvite: (inviteCode: string, packKey?: string) =>
+    requestJson<VaultInviteResponse>("POST", "/api/friends/vault", {
+      invite_code: inviteCode,
+      pack_key: packKey || undefined,
+    }),
+
+  listTrusted: () => requestJson<TrustedListResponse>("GET", "/api/trust"),
+
+  addTrusted: (req: {
+    creator_id: string;
+    display_name?: string;
+    note?: string;
+  }) =>
+    requestJson<{
+      ok: boolean;
+      creator_id: string;
+      trusted_creator: TrustedCreatorEntry;
+    }>("POST", "/api/trust", req),
+
+  removeTrusted: (creatorId: string) =>
+    requestJson<{ ok: boolean; removed_creator_id: string }>(
+      "DELETE",
+      `/api/trust/${encodeURIComponent(creatorId)}`
+    ),
+
+  // Match-Temp Cache
+  stageMatchTemp: (req: {
+    source: string;
+    match_id: string;
+    allow_untrusted?: boolean;
+    allow_unsigned?: boolean;
+    creator_id?: string;
+    pack_id?: string;
+    vault_invite?: string;
+  }) => requestJson<Record<string, unknown>>("POST", "/api/match-temp/stage", req),
+
+  promoteMatchTemp: (matchId: string, packKey: string) =>
+    requestJson<Record<string, unknown>>("POST", "/api/match-temp/promote", {
+      match_id: matchId,
+      pack_key: packKey,
+    }),
+
+  purgeMatchTemp: (opts?: { match_id?: string; max_age_seconds?: number }) =>
+    requestJson<Record<string, unknown>>(
+      "POST",
+      "/api/match-temp/purge",
+      opts ?? {}
+    ),
+
+  // Room Hosting & Join-by-Code
+  hostRoom: (req: HostRoomRequest) =>
+    requestJson<RoomStatusResponse>("POST", "/api/room/host", req),
+
+  stopRoom: () =>
+    requestJson<{ ok: boolean; was_active: boolean }>(
+      "POST",
+      "/api/room/stop",
+      {}
+    ),
+
+  getRoomStatus: (probePort?: number) =>
+    requestJson<RoomStatusResponse>(
+      "GET",
+      `/api/room/status${buildQuery({ port: probePort })}`
+    ),
+
+  getRoomEndpoints: (port = 7911, tryUpnp = true) =>
+    requestJson<EndpointsDiscovery>(
+      "GET",
+      `/api/room/endpoints${buildQuery({ port, try_upnp: tryUpnp })}`
+    ),
+
+  decodeRoomCode: (code: string) =>
+    requestJson<{ ok: boolean; room: DecodedRoomPayload }>(
+      "POST",
+      "/api/room/decode",
+      { code }
+    ),
+
+  // Creator Workspace, Cards, Visual Studio, Mechanics & Publishing
+  listWorkspace: () =>
+    requestJson<{
+      ok: boolean;
+      workspace_root: string;
+      count: number;
+      packs: WorkspacePackSummary[];
+    }>("GET", "/api/workspace"),
+
+  initWorkspace: (req: {
+    creator_id: string;
+    pack_id: string;
+    display_name?: string;
+    pack_version?: string;
+    source_url?: string;
+    art_privacy?: string;
+    art_fallback_mode?: string;
+  }) => requestJson<Record<string, unknown>>("POST", "/api/workspace/init", req),
+
+  getWorkspaceInfo: (packRef: string) =>
+    requestJson<Record<string, unknown>>(
+      "GET",
+      `/api/workspace/${encodeURIComponent(packRef)}`
+    ),
+
+  buildWorkspace: (packRef: string) =>
+    requestJson<Record<string, unknown>>(
+      "POST",
+      `/api/workspace/${encodeURIComponent(packRef)}/build`,
+      {}
+    ),
+
+  refreshWorkspace: (packRef: string, noVendorCheck = false) =>
+    requestJson<Record<string, unknown>>(
+      "POST",
+      `/api/workspace/${encodeURIComponent(packRef)}/refresh`,
+      { no_vendor_check: noVendorCheck }
+    ),
+
+  listCards: (packRef: string) =>
+    requestJson<{
+      ok: boolean;
+      pack_key: string;
+      count: number;
+      cards: CardRecord[];
+    }>("GET", `/api/cards${buildQuery({ pack: packRef })}`),
+
+  getCard: (packRef: string, passcode: number | string) =>
+    requestJson<{ ok: boolean; pack_key: string; card: CardRecord }>(
+      "GET",
+      `/api/cards/${encodeURIComponent(String(passcode))}${buildQuery({
+        pack: packRef,
+      })}`
+    ),
+
+  createCard: (
+    packRef: string,
+    card: Partial<CardRecord>,
+    luaSource?: string
+  ) =>
+    requestJson<{
+      ok: boolean;
+      pack_key: string;
+      passcode: number;
+      card: CardRecord;
+    }>("POST", "/api/cards", {
+      pack: packRef,
+      card,
+      lua_source: luaSource,
+    }),
+
+  updateCard: (
+    packRef: string,
+    passcode: number | string,
+    updates: Partial<CardRecord>,
+    luaSource?: string
+  ) =>
+    requestJson<{
+      ok: boolean;
+      pack_key: string;
+      passcode: number;
+      card: CardRecord;
+    }>("PUT", `/api/cards/${encodeURIComponent(String(passcode))}`, {
+      pack: packRef,
+      card: updates,
+      lua_source: luaSource,
+    }),
+
+  deleteCard: (packRef: string, passcode: number | string) =>
+    requestJson<{ ok: boolean; deleted_passcode: number }>(
+      "DELETE",
+      `/api/cards/${encodeURIComponent(String(passcode))}${buildQuery({
+        pack: packRef,
+      })}`
+    ),
+
+  verifyCard: (req: {
+    pack?: string;
+    passcode?: number | string;
+    card?: Partial<CardRecord>;
+    lua_source?: string;
+    visual_program?: Record<string, unknown>;
+  }) => requestJson<Record<string, unknown>>("POST", "/api/cards/verify", req),
+
+  importCardArt: (req: {
+    pack: string;
+    passcode: number | string;
+    src_path?: string;
+    image_base64?: string;
+    filename?: string;
+  }) =>
+    requestJson<Record<string, unknown>>("POST", "/api/cards/import-art", req),
+
+  renderFallbackArt: (pack: string, passcode: number | string) =>
+    requestJson<Record<string, unknown>>("POST", "/api/cards/render-fallback", {
+      pack,
+      passcode,
+    }),
+
+  listBlocks: (opts?: {
+    category?: string;
+    source_pack?: string;
+    pack?: string;
+  }) =>
+    requestJson<{ ok: boolean; count: number; blocks: BlockDescriptor[] }>(
+      "GET",
+      `/api/blocks${buildQuery({
+        category: opts?.category,
+        source_pack: opts?.source_pack,
+        pack: opts?.pack,
+      })}`
+    ),
+
+  createBlock: (packRef: string, block: Record<string, unknown>) =>
+    requestJson<Record<string, unknown>>("POST", "/api/blocks", {
+      pack: packRef,
+      block,
+    }),
+
+  visualCompile: (program: Record<string, unknown>, packRef?: string) =>
+    requestJson<{
+      ok: boolean;
+      lua: string;
+      derived_blocks: BlockDescriptor[];
+      syntax_errors: string[];
+    }>("POST", "/api/visual/compile", {
+      program,
+      pack: packRef,
+    }),
+
+  visualParse: (
+    luaSource: string,
+    opts?: { passcode?: number; name?: string; pack?: string }
+  ) =>
+    requestJson<{
+      ok: boolean;
+      program: Record<string, unknown>;
+      syntax_errors: string[];
+    }>("POST", "/api/visual/parse", {
+      lua_source: luaSource,
+      passcode: opts?.passcode,
+      name: opts?.name,
+      pack: opts?.pack,
+    }),
+
+  visualRoundtrip: (opts: {
+    program?: Record<string, unknown>;
+    lua_source?: string;
+    passcode?: number;
+    name?: string;
+    pack?: string;
+  }) =>
+    requestJson<Record<string, unknown>>("POST", "/api/visual/roundtrip", opts),
+
+  listMechanics: (packRef?: string) =>
+    requestJson<{
+      ok: boolean;
+      pack_key?: string;
+      mechanics?: MechanicsDescriptor;
+      count?: number;
+      mechanics_by_pack?: Record<string, MechanicsDescriptor>;
+    }>("GET", `/api/mechanics${buildQuery({ pack: packRef })}`),
+
+  saveMechanics: (packRef: string, mechanics: MechanicsDescriptor) =>
+    requestJson<{
+      ok: boolean;
+      pack_key: string;
+      mechanics_path: string;
+      mechanics: MechanicsDescriptor;
+    }>("POST", "/api/mechanics", {
+      pack: packRef,
+      mechanics,
+    }),
+
+  getPublishAuth: (checkRemote = false) =>
+    requestJson<PublishAuthStatus>(
+      "GET",
+      `/api/publish/auth${buildQuery({ check_remote: checkRemote })}`
+    ),
+
+  publishAuthStart: (opts?: { client_id?: string; scopes?: string }) =>
+    requestJson<Record<string, unknown>>(
+      "POST",
+      "/api/publish/auth/start",
+      opts ?? {}
+    ),
+
+  publishAuthPoll: (deviceCode: string, clientId?: string) =>
+    requestJson<Record<string, unknown>>("POST", "/api/publish/auth/poll", {
+      device_code: deviceCode,
+      client_id: clientId,
+    }),
+
+  publishAuthLogout: () =>
+    requestJson<{ ok: boolean; removed: boolean }>(
+      "POST",
+      "/api/publish/auth/logout",
+      {}
+    ),
+
+  publishRelease: (req: {
+    pack: string;
+    owner?: string;
+    repo_name?: string;
+    tag?: string;
+    pack_version?: string;
+    art_privacy?: string;
+    vault_repo?: string;
+    token?: string;
+    dry_run?: boolean;
+  }) => requestJson<Record<string, unknown>>("POST", "/api/publish/release", req),
+
+  publishVaultInvite: (req: {
+    owner: string;
+    vault_repo: string;
+    pack_key?: string;
+    read_token?: string;
+  }) =>
+    requestJson<{ ok: boolean; invite_code: string }>(
+      "POST",
+      "/api/publish/vault-invite",
+      req
+    ),
+};

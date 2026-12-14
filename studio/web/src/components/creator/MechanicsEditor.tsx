@@ -1,0 +1,1061 @@
+import { useEffect, useMemo, useState } from "react";
+import {
+  BookOpen,
+  Cpu,
+  Plus,
+  RefreshCw,
+  Save,
+  Sparkles,
+  Tag,
+  Trash2,
+} from "lucide-react";
+import { studioApi, type MechanicsDescriptor } from "../../api/client";
+
+export interface BlockRange {
+  block_index?: number;
+  start: number;
+  end: number;
+  size?: number;
+  values?: number[];
+}
+
+export interface MechanicsEditorProps {
+  packKey: string;
+  mechanics: MechanicsDescriptor;
+  allMechanicsByPack: Record<string, MechanicsDescriptor>;
+  setcodeBlock?: BlockRange;
+  counterBlock?: BlockRange;
+  onMechanicsSaved: (next: MechanicsDescriptor) => void;
+  onToast: (kind: "success" | "error" | "info", msg: string) => void;
+}
+
+function parseIntOrHex(raw: unknown): number | null {
+  if (typeof raw === "number" && Number.isFinite(raw)) return Math.trunc(raw);
+  if (typeof raw === "string") {
+    const t = raw.trim();
+    if (!t) return null;
+    const parsed = t.toLowerCase().startsWith("0x")
+      ? Number.parseInt(t, 16)
+      : Number.parseInt(t, 10);
+    return Number.isFinite(parsed) ? parsed : null;
+  }
+  return null;
+}
+
+function toHex4(n: number): string {
+  return `0x${Math.max(0, n).toString(16).padStart(4, "0")}`;
+}
+
+function raceBitToValues(bit: number): {
+  bit: number;
+  system_id: number;
+  hex: string;
+  value: number;
+} {
+  const safeBit = Math.max(30, Math.min(52, Math.trunc(bit)));
+  const big = 1n << BigInt(safeBit);
+  return {
+    bit: safeBit,
+    system_id: 2500 + (safeBit - 30),
+    hex: `0x${big.toString(16)}`,
+    value: Number(big),
+  };
+}
+
+function normalizeMechanics(
+  mech: MechanicsDescriptor | undefined,
+  packKey: string
+): MechanicsDescriptor {
+  const [cid, pid] = packKey.split("/");
+  return {
+    schema_version: 1,
+    creator_id: mech?.creator_id || cid || "",
+    pack_id: mech?.pack_id || pid || "",
+    custom_types: Array.isArray(mech?.custom_types)
+      ? mech.custom_types.map((item) => ({ ...item }))
+      : [],
+    custom_races: Array.isArray(mech?.custom_races)
+      ? mech.custom_races.map((item) => ({ ...item }))
+      : [],
+    custom_counters: Array.isArray(mech?.custom_counters)
+      ? mech.custom_counters.map((item) => ({ ...item }))
+      : [],
+    custom_setcodes: Array.isArray(mech?.custom_setcodes)
+      ? mech.custom_setcodes.map((item) => ({ ...item }))
+      : [],
+    keywords: Array.isArray(mech?.keywords)
+      ? mech.keywords.map((item) => ({ ...item }))
+      : [],
+  };
+}
+
+export function MechanicsEditor({
+  packKey,
+  mechanics,
+  allMechanicsByPack,
+  setcodeBlock,
+  counterBlock,
+  onMechanicsSaved,
+  onToast,
+}: MechanicsEditorProps) {
+  const [draft, setDraft] = useState<MechanicsDescriptor>(() =>
+    normalizeMechanics(mechanics, packKey)
+  );
+  const [saving, setSaving] = useState(false);
+  const [dirty, setDirty] = useState(false);
+
+  // Add-item forms
+  const [newTypeName, setNewTypeName] = useState("");
+  const [newTypeCategory, setNewTypeCategory] = useState("monster_subtype");
+  const [newTypeSetcode, setNewTypeSetcode] = useState("");
+  const [newTypeLabel, setNewTypeLabel] = useState("");
+  const [newTypeHelper, setNewTypeHelper] = useState("");
+  const [newTypeRegister, setNewTypeRegister] = useState("");
+  const [newTypeSummary, setNewTypeSummary] = useState("");
+
+  const [newRaceName, setNewRaceName] = useState("");
+  const [newRaceBit, setNewRaceBit] = useState<string>("");
+  const [newRaceSummary, setNewRaceSummary] = useState("");
+
+  const [newCounterName, setNewCounterName] = useState("");
+  const [newCounterHex, setNewCounterHex] = useState("");
+  const [newCounterSummary, setNewCounterSummary] = useState("");
+
+  const [newSetcodeName, setNewSetcodeName] = useState("");
+  const [newSetcodeHex, setNewSetcodeHex] = useState("");
+  const [newSetcodeSummary, setNewSetcodeSummary] = useState("");
+
+  const [newKeywordName, setNewKeywordName] = useState("");
+  const [newKeywordHelper, setNewKeywordHelper] = useState("");
+  const [newKeywordCall, setNewKeywordCall] = useState("");
+  const [newKeywordSummary, setNewKeywordSummary] = useState("");
+
+  useEffect(() => {
+    setDraft(normalizeMechanics(mechanics, packKey));
+    setDirty(false);
+  }, [mechanics, packKey]);
+
+  // Compute next free race bit (>= 30), setcode, and counter
+  const suggestedRaceBit = useMemo(() => {
+    const usedBits = new Set<number>();
+    const collect = (list: Array<Record<string, unknown>>) => {
+      for (const item of list) {
+        const b = parseIntOrHex(item.bit ?? item.race_bit);
+        if (b !== null && b >= 30) usedBits.add(b);
+      }
+    };
+    collect(draft.custom_races);
+    for (const other of Object.values(allMechanicsByPack)) {
+      if (Array.isArray(other?.custom_races)) {
+        collect(other.custom_races);
+      }
+    }
+    for (let bit = 30; bit <= 52; bit += 1) {
+      if (!usedBits.has(bit)) return bit;
+    }
+    return 30;
+  }, [draft.custom_races, allMechanicsByPack]);
+
+  const suggestedSetcode = useMemo(() => {
+    const used = new Set<number>();
+    for (const item of draft.custom_setcodes) {
+      const v = parseIntOrHex(item.setcode ?? item.value ?? item.id);
+      if (v !== null) used.add(v);
+    }
+    for (const item of draft.custom_types) {
+      const v = parseIntOrHex(item.setcode ?? item.setcode_int);
+      if (v !== null) used.add(v);
+    }
+    const start = setcodeBlock?.start ?? 0x8000;
+    const end = setcodeBlock?.end ?? 0x8fff;
+    for (let v = start; v <= end; v += 1) {
+      if (!used.has(v)) return toHex4(v);
+    }
+    return toHex4(start);
+  }, [draft.custom_setcodes, draft.custom_types, setcodeBlock]);
+
+  const suggestedCounter = useMemo(() => {
+    const used = new Set<number>();
+    for (const item of draft.custom_counters) {
+      const v = parseIntOrHex(item.counter ?? item.hex ?? item.value ?? item.id);
+      if (v !== null) used.add(v);
+    }
+    const start = counterBlock?.start ?? 0x1e10;
+    const end = counterBlock?.end ?? 0x1eff;
+    for (let v = start; v <= end; v += 1) {
+      if (!used.has(v)) return toHex4(v);
+    }
+    return toHex4(start);
+  }, [draft.custom_counters, counterBlock]);
+
+  const effectiveRaceBit = useMemo(() => {
+    const parsed = parseIntOrHex(newRaceBit);
+    return parsed !== null && parsed >= 30 && parsed <= 52
+      ? parsed
+      : suggestedRaceBit;
+  }, [newRaceBit, suggestedRaceBit]);
+
+  const racePreview = useMemo(
+    () => raceBitToValues(effectiveRaceBit),
+    [effectiveRaceBit]
+  );
+
+  const stringsConfPreview = useMemo(() => {
+    const lines: string[] = [];
+    for (const r of draft.custom_races) {
+      const b = parseIntOrHex(r.bit ?? r.race_bit);
+      const sysId =
+        parseIntOrHex(r.system_id) ??
+        (b !== null && b >= 30 ? 2500 + (b - 30) : null);
+      const name = String(r.name || "").trim();
+      if (sysId !== null && name) {
+        lines.push(`!system ${sysId} ${name}`);
+      }
+    }
+    for (const sc of draft.custom_setcodes) {
+      const val = parseIntOrHex(sc.setcode ?? sc.value ?? sc.id);
+      const name = String(sc.name || "").trim();
+      if (val !== null && val > 0 && name) {
+        lines.push(`!setname ${toHex4(val)} ${name}`);
+      }
+    }
+    for (const ctr of draft.custom_counters) {
+      const val = parseIntOrHex(ctr.counter ?? ctr.hex ?? ctr.value ?? ctr.id);
+      const name = String(ctr.name || "").trim();
+      if (val !== null && val >= 0 && name) {
+        lines.push(`!counter ${toHex4(val)} ${name}`);
+      }
+    }
+    return lines;
+  }, [draft]);
+
+  const handleSave = async (nextDraft?: MechanicsDescriptor) => {
+    const payload = nextDraft ?? draft;
+    setSaving(true);
+    try {
+      const res = await studioApi.saveMechanics(packKey, payload);
+      setDraft(normalizeMechanics(res.mechanics, packKey));
+      setDirty(false);
+      onMechanicsSaved(res.mechanics);
+      onToast(
+        "success",
+        "Saved custom mechanics! Card editor dropdowns & pills updated."
+      );
+    } catch (err) {
+      onToast(
+        "error",
+        err instanceof Error ? err.message : "Failed to save custom mechanics"
+      );
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const addCustomType = () => {
+    const name = newTypeName.trim();
+    if (!name) {
+      onToast("error", "Enter a custom type name (e.g. Undying).");
+      return;
+    }
+    const scHex = newTypeSetcode.trim() || suggestedSetcode;
+    const scVal = parseIntOrHex(scHex);
+    const entry: Record<string, unknown> = {
+      name,
+      category: newTypeCategory,
+      setcode: scVal !== null ? toHex4(scVal) : scHex,
+      setcode_int: scVal ?? 0,
+      label: newTypeLabel.trim() || `[${name}]`,
+      summary: newTypeSummary.trim(),
+    };
+    if (newTypeHelper.trim()) entry.helper_module = newTypeHelper.trim();
+    if (newTypeRegister.trim()) entry.register_call = newTypeRegister.trim();
+
+    const next: MechanicsDescriptor = {
+      ...draft,
+      custom_types: [...draft.custom_types, entry],
+    };
+    // Also ensure corresponding setcode exists if valid and not already listed
+    if (scVal !== null && scVal > 0) {
+      const hasSc = next.custom_setcodes.some(
+        (s) => parseIntOrHex(s.setcode ?? s.value) === scVal
+      );
+      if (!hasSc) {
+        next.custom_setcodes = [
+          ...next.custom_setcodes,
+          {
+            name,
+            setcode: toHex4(scVal),
+            value: scVal,
+            summary: `Custom type setcode for ${name} (${toHex4(scVal)}).`,
+          },
+        ];
+      }
+    }
+    setDraft(next);
+    setDirty(true);
+    setNewTypeName("");
+    setNewTypeSetcode("");
+    setNewTypeLabel("");
+    setNewTypeHelper("");
+    setNewTypeRegister("");
+    setNewTypeSummary("");
+  };
+
+  const addCustomRace = () => {
+    const name = newRaceName.trim();
+    if (!name) {
+      onToast("error", "Enter a custom Monster Race name (e.g. Celestial).");
+      return;
+    }
+    const info = raceBitToValues(effectiveRaceBit);
+    const entry: Record<string, unknown> = {
+      name,
+      bit: info.bit,
+      system_id: info.system_id,
+      hex: info.hex,
+      value: info.value,
+      summary:
+        newRaceSummary.trim() ||
+        `Custom monster race (bit ${info.bit}, !system ${info.system_id} ${name}).`,
+    };
+    setDraft((prev) => ({
+      ...prev,
+      custom_races: [...prev.custom_races, entry],
+    }));
+    setDirty(true);
+    setNewRaceName("");
+    setNewRaceBit("");
+    setNewRaceSummary("");
+  };
+
+  const addCustomCounter = () => {
+    const name = newCounterName.trim();
+    if (!name) {
+      onToast("error", "Enter a counter name (e.g. Plague Counter).");
+      return;
+    }
+    const rawHex = newCounterHex.trim() || suggestedCounter;
+    const val = parseIntOrHex(rawHex);
+    if (val === null || val < 0) {
+      onToast("error", "Counter ID must be a valid hex or integer (e.g. 0x1e10).");
+      return;
+    }
+    const hexStr = toHex4(val);
+    const entry: Record<string, unknown> = {
+      name,
+      counter: hexStr,
+      hex: hexStr,
+      value: val,
+      summary: newCounterSummary.trim() || `Global counter (${hexStr} / ${val}).`,
+    };
+    setDraft((prev) => ({
+      ...prev,
+      custom_counters: [...prev.custom_counters, entry],
+    }));
+    setDirty(true);
+    setNewCounterName("");
+    setNewCounterHex("");
+    setNewCounterSummary("");
+  };
+
+  const addCustomSetcode = () => {
+    const name = newSetcodeName.trim();
+    if (!name) {
+      onToast("error", "Enter a setcode / archetype name.");
+      return;
+    }
+    const rawHex = newSetcodeHex.trim() || suggestedSetcode;
+    const val = parseIntOrHex(rawHex);
+    if (val === null || val <= 0 || val > 0xffff) {
+      onToast("error", "Setcode must be between 0x0001 and 0xffff.");
+      return;
+    }
+    const hexStr = toHex4(val);
+    const entry: Record<string, unknown> = {
+      name,
+      setcode: hexStr,
+      value: val,
+      summary: newSetcodeSummary.trim() || `Custom archetype setcode (${hexStr}).`,
+    };
+    setDraft((prev) => ({
+      ...prev,
+      custom_setcodes: [...prev.custom_setcodes, entry],
+    }));
+    setDirty(true);
+    setNewSetcodeName("");
+    setNewSetcodeHex("");
+    setNewSetcodeSummary("");
+  };
+
+  const addKeyword = () => {
+    const name = newKeywordName.trim();
+    if (!name) {
+      onToast("error", "Enter a keyword name (e.g. Seal).");
+      return;
+    }
+    const entry: Record<string, unknown> = {
+      name,
+      helper_module: newKeywordHelper.trim(),
+      helper_call: newKeywordCall.trim(),
+      summary: newKeywordSummary.trim(),
+    };
+    setDraft((prev) => ({
+      ...prev,
+      keywords: [...prev.keywords, entry],
+    }));
+    setDirty(true);
+    setNewKeywordName("");
+    setNewKeywordHelper("");
+    setNewKeywordCall("");
+    setNewKeywordSummary("");
+  };
+
+  const removeItem = (
+    field:
+      | "custom_types"
+      | "custom_races"
+      | "custom_counters"
+      | "custom_setcodes"
+      | "keywords",
+    idx: number
+  ) => {
+    setDraft((prev) => ({
+      ...prev,
+      [field]: prev[field].filter((_, i) => i !== idx),
+    }));
+    setDirty(true);
+  };
+
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+      {/* Top Action Bar */}
+      <div className="toolbar-strip" style={{ marginBottom: 0 }}>
+        <div className="toolbar-group">
+          <Cpu size={17} color="var(--accent-cyan)" />
+          <div>
+            <div style={{ fontWeight: 600, fontSize: 14 }}>
+              Custom Mechanics Workshop
+            </div>
+            <div style={{ fontSize: 12, color: "var(--text-secondary)" }}>
+              Define custom Types, Races (bit ≥ 30), Counters, Setcodes, and
+              Keywords. Saving immediately updates Card Editor fields.
+            </div>
+          </div>
+        </div>
+        <div className="toolbar-group">
+          {dirty ? (
+            <span className="badge badge-amber">Unsaved Changes</span>
+          ) : (
+            <span className="badge badge-emerald">Synced with Card Editor</span>
+          )}
+          <button
+            type="button"
+            className="btn btn-primary"
+            disabled={saving}
+            onClick={() => handleSave()}
+          >
+            {saving ? (
+              <RefreshCw size={14} className="spin" />
+            ) : (
+              <Save size={14} />
+            )}
+            <span>{saving ? "Saving..." : "Save Custom Mechanics"}</span>
+          </button>
+        </div>
+      </div>
+
+      {/* 1. Custom Types & Subtypes */}
+      <section className="panel">
+        <div className="panel-header">
+          <h3 className="panel-title">
+            <Sparkles size={16} color="var(--accent-amber)" />
+            <span>Custom Types &amp; Functional Classes</span>
+            <span className="badge">{draft.custom_types.length}</span>
+          </h3>
+        </div>
+
+        {draft.custom_types.length > 0 ? (
+          <div className="list-stack" style={{ marginBottom: 14 }}>
+            {draft.custom_types.map((item, idx) => (
+              <div key={`${String(item.name)}-${idx}`} className="list-row">
+                <div style={{ flex: "1 1 320px" }}>
+                  <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                    <strong>{String(item.name || "Unnamed")}</strong>
+                    {item.setcode ? (
+                      <span className="badge badge-cyan mono">
+                        {String(item.setcode)}
+                      </span>
+                    ) : null}
+                    {item.category ? (
+                      <span className="badge">{String(item.category)}</span>
+                    ) : null}
+                    {item.label ? (
+                      <span className="mono" style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>
+                        {String(item.label)}
+                      </span>
+                    ) : null}
+                  </div>
+                  {item.summary ? (
+                    <div style={{ fontSize: 12, color: "var(--text-secondary)", marginTop: 4 }}>
+                      {String(item.summary)}
+                    </div>
+                  ) : null}
+                </div>
+                <button
+                  type="button"
+                  className="btn btn-danger btn-sm"
+                  onClick={() => removeItem("custom_types", idx)}
+                  aria-label={`Remove ${String(item.name)}`}
+                >
+                  <Trash2 size={13} />
+                </button>
+              </div>
+            ))}
+          </div>
+        ) : (
+          <p style={{ fontSize: 12.5, color: "var(--text-muted)", marginTop: 0 }}>
+            No custom types yet (e.g. Undying, Transcendent, Mantle).
+          </p>
+        )}
+
+        <div
+          style={{
+            display: "grid",
+            gridTemplateColumns: "repeat(auto-fit, minmax(170px, 1fr))",
+            gap: 10,
+            padding: 12,
+            borderRadius: "var(--radius-md)",
+            background: "var(--bg-elevated)",
+            border: "1px solid var(--border-subtle)",
+          }}
+        >
+          <div className="field-group">
+            <label className="field-label">Type Name</label>
+            <input
+              type="text"
+              className="input"
+              value={newTypeName}
+              onChange={(e) => setNewTypeName(e.target.value)}
+              placeholder="e.g. Undying"
+            />
+          </div>
+          <div className="field-group">
+            <label className="field-label">Category</label>
+            <select
+              className="select"
+              value={newTypeCategory}
+              onChange={(e) => setNewTypeCategory(e.target.value)}
+            >
+              <option value="monster_subtype">Monster Subtype</option>
+              <option value="spell_sub_property">Spell Sub-Property</option>
+              <option value="trap_sub_property">Trap Sub-Property</option>
+              <option value="extra_deck_mechanic">Extra Deck Mechanic</option>
+            </select>
+          </div>
+          <div className="field-group">
+            <label className="field-label">
+              Setcode (Suggested: {suggestedSetcode})
+            </label>
+            <input
+              type="text"
+              className="input mono"
+              value={newTypeSetcode}
+              onChange={(e) => setNewTypeSetcode(e.target.value)}
+              placeholder={suggestedSetcode}
+            />
+          </div>
+          <div className="field-group">
+            <label className="field-label">Card Box Label</label>
+            <input
+              type="text"
+              className="input"
+              value={newTypeLabel}
+              onChange={(e) => setNewTypeLabel(e.target.value)}
+              placeholder="[Psychic / Undying / Effect]"
+            />
+          </div>
+          <div className="field-group">
+            <label className="field-label">Helper Lua Module</label>
+            <input
+              type="text"
+              className="input mono"
+              value={newTypeHelper}
+              onChange={(e) => setNewTypeHelper(e.target.value)}
+              placeholder="optional_lib.lua"
+            />
+          </div>
+          <div className="field-group">
+            <label className="field-label">Register Call</label>
+            <input
+              type="text"
+              className="input mono"
+              value={newTypeRegister}
+              onChange={(e) => setNewTypeRegister(e.target.value)}
+              placeholder="PACK.RegisterUndying(c)"
+            />
+          </div>
+          <div className="field-group" style={{ gridColumn: "1 / -1" }}>
+            <label className="field-label">Rules Summary</label>
+            <div className="inline-form">
+              <input
+                type="text"
+                className="input input-grow"
+                value={newTypeSummary}
+                onChange={(e) => setNewTypeSummary(e.target.value)}
+                placeholder="Describe how this custom card type works..."
+              />
+              <button
+                type="button"
+                className="btn btn-cyan"
+                onClick={addCustomType}
+              >
+                <Plus size={14} />
+                <span>Add Custom Type</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      {/* 2. Custom Monster Races (bit >= 30) */}
+      <section className="panel">
+        <div className="panel-header">
+          <h3 className="panel-title">
+            <Cpu size={16} color="var(--accent-cyan)" />
+            <span>Custom Monster Races (Bit ≥ 30)</span>
+            <span className="badge">{draft.custom_races.length}</span>
+          </h3>
+          <span className="badge badge-cyan mono">
+            Next Auto Bit: {suggestedRaceBit} · !system {2500 + (suggestedRaceBit - 30)}
+          </span>
+        </div>
+
+        {draft.custom_races.length > 0 ? (
+          <div className="list-stack" style={{ marginBottom: 14 }}>
+            {draft.custom_races.map((item, idx) => {
+              const bit = parseIntOrHex(item.bit ?? item.race_bit) ?? 30;
+              const sysId =
+                parseIntOrHex(item.system_id) ?? 2500 + (bit - 30);
+              return (
+                <div key={`${String(item.name)}-${idx}`} className="list-row">
+                  <div style={{ flex: "1 1 320px" }}>
+                    <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                      <strong>{String(item.name || "Custom Race")}</strong>
+                      <span className="badge badge-cyan mono">Bit {bit}</span>
+                      <span className="badge badge-emerald mono">
+                        !system {sysId}
+                      </span>
+                      {item.hex ? (
+                        <span className="badge mono">{String(item.hex)}</span>
+                      ) : null}
+                    </div>
+                    {item.summary ? (
+                      <div style={{ fontSize: 12, color: "var(--text-secondary)", marginTop: 4 }}>
+                        {String(item.summary)}
+                      </div>
+                    ) : null}
+                  </div>
+                  <button
+                    type="button"
+                    className="btn btn-danger btn-sm"
+                    onClick={() => removeItem("custom_races", idx)}
+                  >
+                    <Trash2 size={13} />
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+        ) : null}
+
+        <div
+          style={{
+            display: "grid",
+            gridTemplateColumns: "repeat(auto-fit, minmax(180px, 1fr))",
+            gap: 10,
+            padding: 12,
+            borderRadius: "var(--radius-md)",
+            background: "var(--bg-elevated)",
+            border: "1px solid var(--border-subtle)",
+          }}
+        >
+          <div className="field-group">
+            <label className="field-label">Race Name</label>
+            <input
+              type="text"
+              className="input"
+              value={newRaceName}
+              onChange={(e) => setNewRaceName(e.target.value)}
+              placeholder="e.g. Celestial"
+            />
+          </div>
+          <div className="field-group">
+            <label className="field-label">
+              Race Bit (30–52, auto {suggestedRaceBit})
+            </label>
+            <input
+              type="number"
+              min={30}
+              max={52}
+              className="input mono"
+              value={newRaceBit}
+              onChange={(e) => setNewRaceBit(e.target.value)}
+              placeholder={String(suggestedRaceBit)}
+            />
+          </div>
+          <div className="field-group">
+            <label className="field-label">Allocated !system ID &amp; Hex</label>
+            <div className="code-box" style={{ padding: "7px 10px" }}>
+              <span>
+                !system {racePreview.system_id} · {racePreview.hex}
+              </span>
+            </div>
+          </div>
+          <div className="field-group" style={{ gridColumn: "1 / -1" }}>
+            <label className="field-label">Description (optional)</label>
+            <div className="inline-form">
+              <input
+                type="text"
+                className="input input-grow"
+                value={newRaceSummary}
+                onChange={(e) => setNewRaceSummary(e.target.value)}
+                placeholder={`Custom monster race (bit ${racePreview.bit}, !system ${racePreview.system_id})`}
+              />
+              <button
+                type="button"
+                className="btn btn-cyan"
+                onClick={addCustomRace}
+              >
+                <Plus size={14} />
+                <span>Add Custom Race</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      {/* 3. Custom Setcodes & Counters side-by-side */}
+      <div className="grid-2">
+        {/* Custom Setcodes */}
+        <section className="panel">
+          <div className="panel-header">
+            <h3 className="panel-title">
+              <Tag size={16} color="var(--accent-amber)" />
+              <span>Custom Setcodes</span>
+              <span className="badge">{draft.custom_setcodes.length}</span>
+            </h3>
+            {setcodeBlock ? (
+              <span className="badge mono">
+                Block {toHex4(setcodeBlock.start)}..{toHex4(setcodeBlock.end)}
+              </span>
+            ) : null}
+          </div>
+
+          {draft.custom_setcodes.length > 0 ? (
+            <div className="list-stack" style={{ marginBottom: 12 }}>
+              {draft.custom_setcodes.map((item, idx) => (
+                <div key={`${String(item.name)}-${idx}`} className="list-row">
+                  <div>
+                    <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                      <strong>{String(item.name || "")}</strong>
+                      <span className="badge badge-amber mono">
+                        {String(item.setcode || toHex4(Number(item.value || 0)))}
+                      </span>
+                    </div>
+                    {item.summary ? (
+                      <div style={{ fontSize: 11.5, color: "var(--text-secondary)", marginTop: 3 }}>
+                        {String(item.summary)}
+                      </div>
+                    ) : null}
+                  </div>
+                  <button
+                    type="button"
+                    className="btn btn-danger btn-sm"
+                    onClick={() => removeItem("custom_setcodes", idx)}
+                  >
+                    <Trash2 size={13} />
+                  </button>
+                </div>
+              ))}
+            </div>
+          ) : null}
+
+          <div
+            style={{
+              display: "flex",
+              flexDirection: "column",
+              gap: 9,
+              padding: 12,
+              borderRadius: "var(--radius-md)",
+              background: "var(--bg-elevated)",
+              border: "1px solid var(--border-subtle)",
+            }}
+          >
+            <div style={{ display: "grid", gridTemplateColumns: "1fr 120px", gap: 8 }}>
+              <div className="field-group">
+                <label className="field-label">Archetype / Setcode Name</label>
+                <input
+                  type="text"
+                  className="input"
+                  value={newSetcodeName}
+                  onChange={(e) => setNewSetcodeName(e.target.value)}
+                  placeholder="e.g. Apocalyptic"
+                />
+              </div>
+              <div className="field-group">
+                <label className="field-label">Hex ({suggestedSetcode})</label>
+                <input
+                  type="text"
+                  className="input mono"
+                  value={newSetcodeHex}
+                  onChange={(e) => setNewSetcodeHex(e.target.value)}
+                  placeholder={suggestedSetcode}
+                />
+              </div>
+            </div>
+            <div className="inline-form">
+              <input
+                type="text"
+                className="input input-grow"
+                value={newSetcodeSummary}
+                onChange={(e) => setNewSetcodeSummary(e.target.value)}
+                placeholder="Optional archetype note..."
+              />
+              <button
+                type="button"
+                className="btn btn-cyan btn-sm"
+                onClick={addCustomSetcode}
+              >
+                <Plus size={13} />
+                <span>Add Setcode</span>
+              </button>
+            </div>
+          </div>
+        </section>
+
+        {/* Custom Counters */}
+        <section className="panel" style={{ marginTop: 0 }}>
+          <div className="panel-header">
+            <h3 className="panel-title">
+              <Sparkles size={16} color="var(--accent-emerald)" />
+              <span>Custom Counters</span>
+              <span className="badge">{draft.custom_counters.length}</span>
+            </h3>
+            {counterBlock ? (
+              <span className="badge mono">
+                Block {toHex4(counterBlock.start)}..{toHex4(counterBlock.end)}
+              </span>
+            ) : null}
+          </div>
+
+          {draft.custom_counters.length > 0 ? (
+            <div className="list-stack" style={{ marginBottom: 12 }}>
+              {draft.custom_counters.map((item, idx) => (
+                <div key={`${String(item.name)}-${idx}`} className="list-row">
+                  <div>
+                    <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                      <strong>{String(item.name || "")}</strong>
+                      <span className="badge badge-emerald mono">
+                        {String(item.counter || item.hex || toHex4(Number(item.value || 0)))}
+                      </span>
+                    </div>
+                    {item.summary ? (
+                      <div style={{ fontSize: 11.5, color: "var(--text-secondary)", marginTop: 3 }}>
+                        {String(item.summary)}
+                      </div>
+                    ) : null}
+                  </div>
+                  <button
+                    type="button"
+                    className="btn btn-danger btn-sm"
+                    onClick={() => removeItem("custom_counters", idx)}
+                  >
+                    <Trash2 size={13} />
+                  </button>
+                </div>
+              ))}
+            </div>
+          ) : null}
+
+          <div
+            style={{
+              display: "flex",
+              flexDirection: "column",
+              gap: 9,
+              padding: 12,
+              borderRadius: "var(--radius-md)",
+              background: "var(--bg-elevated)",
+              border: "1px solid var(--border-subtle)",
+            }}
+          >
+            <div style={{ display: "grid", gridTemplateColumns: "1fr 120px", gap: 8 }}>
+              <div className="field-group">
+                <label className="field-label">Counter Name</label>
+                <input
+                  type="text"
+                  className="input"
+                  value={newCounterName}
+                  onChange={(e) => setNewCounterName(e.target.value)}
+                  placeholder="e.g. Plague Counter"
+                />
+              </div>
+              <div className="field-group">
+                <label className="field-label">Hex ({suggestedCounter})</label>
+                <input
+                  type="text"
+                  className="input mono"
+                  value={newCounterHex}
+                  onChange={(e) => setNewCounterHex(e.target.value)}
+                  placeholder={suggestedCounter}
+                />
+              </div>
+            </div>
+            <div className="inline-form">
+              <input
+                type="text"
+                className="input input-grow"
+                value={newCounterSummary}
+                onChange={(e) => setNewCounterSummary(e.target.value)}
+                placeholder="Describe counter behavior..."
+              />
+              <button
+                type="button"
+                className="btn btn-cyan btn-sm"
+                onClick={addCustomCounter}
+              >
+                <Plus size={13} />
+                <span>Add Counter</span>
+              </button>
+            </div>
+          </div>
+        </section>
+      </div>
+
+      {/* 4. Keywords & Generated strings.conf Preview */}
+      <div className="grid-2">
+        <section className="panel">
+          <div className="panel-header">
+            <h3 className="panel-title">
+              <BookOpen size={16} color="var(--accent-cyan)" />
+              <span>Custom Keywords</span>
+              <span className="badge">{draft.keywords.length}</span>
+            </h3>
+          </div>
+
+          {draft.keywords.length > 0 ? (
+            <div className="list-stack" style={{ marginBottom: 12 }}>
+              {draft.keywords.map((item, idx) => (
+                <div key={`${String(item.name)}-${idx}`} className="list-row">
+                  <div style={{ flex: "1 1 200px" }}>
+                    <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                      <strong>{String(item.name || "")}</strong>
+                      {item.helper_call ? (
+                        <span className="badge mono">{String(item.helper_call)}</span>
+                      ) : null}
+                    </div>
+                    {item.summary ? (
+                      <div style={{ fontSize: 11.5, color: "var(--text-secondary)", marginTop: 3 }}>
+                        {String(item.summary)}
+                      </div>
+                    ) : null}
+                  </div>
+                  <button
+                    type="button"
+                    className="btn btn-danger btn-sm"
+                    onClick={() => removeItem("keywords", idx)}
+                  >
+                    <Trash2 size={13} />
+                  </button>
+                </div>
+              ))}
+            </div>
+          ) : null}
+
+          <div
+            style={{
+              display: "flex",
+              flexDirection: "column",
+              gap: 9,
+              padding: 12,
+              borderRadius: "var(--radius-md)",
+              background: "var(--bg-elevated)",
+              border: "1px solid var(--border-subtle)",
+            }}
+          >
+            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 8 }}>
+              <input
+                type="text"
+                className="input"
+                value={newKeywordName}
+                onChange={(e) => setNewKeywordName(e.target.value)}
+                placeholder="Keyword (e.g. Seal)"
+              />
+              <input
+                type="text"
+                className="input mono"
+                value={newKeywordHelper}
+                onChange={(e) => setNewKeywordHelper(e.target.value)}
+                placeholder="Helper .lua"
+              />
+              <input
+                type="text"
+                className="input mono"
+                value={newKeywordCall}
+                onChange={(e) => setNewKeywordCall(e.target.value)}
+                placeholder="Helper fn"
+              />
+            </div>
+            <div className="inline-form">
+              <input
+                type="text"
+                className="input input-grow"
+                value={newKeywordSummary}
+                onChange={(e) => setNewKeywordSummary(e.target.value)}
+                placeholder="Keyword rules text..."
+              />
+              <button
+                type="button"
+                className="btn btn-cyan btn-sm"
+                onClick={addKeyword}
+              >
+                <Plus size={13} />
+                <span>Add Keyword</span>
+              </button>
+            </div>
+          </div>
+        </section>
+
+        <section className="panel" style={{ marginTop: 0 }}>
+          <div className="panel-header">
+            <h3 className="panel-title">
+              <Cpu size={16} color="var(--accent-emerald)" />
+              <span>Generated strings.conf Preview</span>
+            </h3>
+          </div>
+          <p style={{ marginTop: 0, fontSize: 12, color: "var(--text-secondary)" }}>
+            Automatically compiled into your pack&apos;s <span className="mono">strings.conf</span> on
+            Build, Local Refresh, and GitHub Release.
+          </p>
+          <pre
+            className="mono"
+            style={{
+              margin: 0,
+              padding: 12,
+              borderRadius: "var(--radius-sm)",
+              background: "var(--bg-input)",
+              border: "1px solid var(--border-subtle)",
+              fontSize: 12,
+              color: "var(--accent-cyan)",
+              minHeight: 110,
+              overflowX: "auto",
+            }}
+          >
+            {stringsConfPreview.length > 0
+              ? `# EDOPro Custom Studio generated strings\n${stringsConfPreview.join("\n")}`
+              : "# No custom races, setcodes, or counters defined yet."}
+          </pre>
+        </section>
+      </div>
+    </div>
+  );
+}

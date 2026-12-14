@@ -1,0 +1,3010 @@
+"""Shared StudioService workspace/runtime layer and local HTTP/IPC server."""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import hashlib
+import hmac
+import http.server
+import json
+import mimetypes
+import os
+import re
+import secrets
+import shutil
+import socketserver
+import sqlite3
+import sys
+import tempfile
+import threading
+import urllib.parse
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from studio import STUDIO_VERSION
+from studio.compiler.blocks_builtin import BlockDefinition, BlockRegistry
+from studio.compiler.lua_codegen import compile_program_to_lua
+from studio.compiler.lua_parser import parse_lua_to_program, validate_lua_syntax
+from studio.compiler.verifier import verify_card_in_engine
+from studio.core.match_cache import (
+    TrustRequiredError,
+    prepare_match_temp_pack,
+    promote_match_pack_to_permanent,
+    purge_match_temp,
+)
+from studio.core.paths import (
+    DEFAULT_PROFILE,
+    LOCAL_WORKSPACE_REL,
+    PACKS_DIR_REL,
+    REPO_ROOT,
+    ROES_ROOT,
+    STUDIO_ROOT,
+    ensure_safe_profile,
+)
+from studio.core.registry import (
+    derive_creator_counter_block,
+    derive_creator_passcode_block,
+    derive_creator_setcode_block,
+    detect_conflicts,
+    inspect_pack_dir,
+    pack_dir_name,
+    pack_key,
+)
+from studio.core.remapper import ConflictError, ConflictPromptRequired
+from studio.core.replay_archive import (
+    archive_match_cards_for_replay,
+    cleanup_replay_cards,
+    extract_replay_cards,
+    list_replay_archives,
+)
+from studio.core.schemas import (
+    ART_FALLBACK_MODES,
+    ART_PRIVACY_MODES,
+    BLOCK_SCHEMA_VERSION,
+    MECHANICS_SCHEMA_VERSION,
+    normalize_id,
+    validate_block_descriptor,
+    validate_id,
+    validate_mechanics_descriptor,
+)
+from studio.core.sync_engine import (
+    DEFAULT_GITHUB_PACK_REPO,
+    SecurityError,
+    _atomic_write_bytes,
+    _atomic_write_json,
+    _atomic_write_text,
+    _copy_regular_tree,
+    _resolve_vendor_dir,
+    add_friend,
+    add_trusted_creator,
+    get_status,
+    import_friends,
+    import_vault_invite,
+    list_friends,
+    list_trusted_creators,
+    load_state,
+    remove_friend,
+    remove_trusted_creator,
+    rollback_all,
+    set_conflict_policy,
+    stage_pack_source,
+    sync_all,
+    sync_pack_from_source,
+    unsubscribe_pack,
+)
+from studio.net.room_host import RoomHostManager, decode_room_code, discover_best_endpoints
+from studio.publish.art_vault import (
+    ArtVaultError,
+    create_or_sync_private_vault,
+    encode_vault_invite,
+)
+from studio.publish.card_renderer import render_procedural_card_png
+from studio.publish.github_auth import (
+    GitHubAuthError,
+    clear_github_token,
+    get_authenticated_user,
+    poll_device_flow,
+    resolve_github_token,
+    save_github_token,
+    start_device_flow,
+)
+from studio.publish.github_release import (
+    GitHubReleaseError,
+    build_publishable_bundle,
+    publish_to_github_release,
+)
+
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from roes.tools import build_cdb
+
+_ART_SUFFIXES = (".png", ".jpg", ".jpeg")
+_DEFAULT_WEB_DIST = STUDIO_ROOT / "web" / "dist"
+_SAFE_FILENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_MIME_OVERRIDES = {
+    ".js": "application/javascript; charset=utf-8",
+    ".mjs": "application/javascript; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".html": "text/html; charset=utf-8",
+    ".json": "application/json; charset=utf-8",
+    ".svg": "image/svg+xml",
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".wasm": "application/wasm",
+}
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def _parse_int_or_hex(value: Any, default: int | None = None) -> int | None:
+    if isinstance(value, bool) or value is None:
+        return default
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return default
+        try:
+            if text.lower().startswith(("0x", "-0x")):
+                return int(text, 16)
+            return int(text, 10)
+        except ValueError:
+            return default
+    return default
+
+
+def _parse_pack_ref(pack_ref: str) -> tuple[str, str, str]:
+    raw = str(pack_ref or "").strip()
+    if not raw:
+        raise ValueError("Pack reference cannot be empty")
+    if "/" in raw:
+        c_raw, p_raw = raw.split("/", 1)
+    elif "__" in raw:
+        c_raw, p_raw = raw.split("__", 1)
+    else:
+        raise ValueError(
+            f"Pack reference must be '<creator_id>/<pack_id>' or '<creator_id>__<pack_id>', got {pack_ref!r}"
+        )
+    cid = normalize_id(c_raw)
+    pid = normalize_id(p_raw)
+    errs = validate_id(cid, "creator_id") + validate_id(pid, "pack_id")
+    if errs:
+        raise ValueError("; ".join(errs))
+    return cid, pid, pack_key(cid, pid)
+
+
+def _default_mechanics(creator_id: str, pack_id: str) -> dict[str, Any]:
+    return {
+        "schema_version": MECHANICS_SCHEMA_VERSION,
+        "creator_id": creator_id,
+        "pack_id": pack_id,
+        "custom_types": [],
+        "custom_races": [],
+        "custom_counters": [],
+        "custom_setcodes": [],
+        "keywords": [],
+    }
+
+
+def _normalize_card_payload(
+    raw_card: dict[str, Any],
+    *,
+    passcode: int,
+    creator_id: str,
+    pack_id: str,
+    source_url: str = "",
+) -> dict[str, Any]:
+    if not isinstance(raw_card, dict):
+        raise ValueError("Card payload must be a JSON object")
+
+    name = str(raw_card.get("name") or f"Custom Card {passcode}").strip()
+    if not name:
+        raise ValueError("Card name cannot be empty")
+
+    effect_text = str(
+        raw_card.get("effect_text")
+        if raw_card.get("effect_text") is not None
+        else (raw_card.get("desc") or "")
+    )
+    raw_strings = raw_card.get("strings")
+    if raw_strings is None:
+        strings: list[str] = []
+    elif isinstance(raw_strings, list):
+        strings = [str(s) for s in raw_strings[:16]]
+    else:
+        raise ValueError("Card strings must be a list of strings")
+
+    card: dict[str, Any] = {
+        "passcode": int(passcode),
+        "name": name,
+        "ot": _parse_int_or_hex(raw_card.get("ot"), 3) or 3,
+        "alias": _parse_int_or_hex(raw_card.get("alias"), 0) or 0,
+        "setcode": _parse_int_or_hex(raw_card.get("setcode"), 0) or 0,
+        "type": _parse_int_or_hex(raw_card.get("type"), 0x21) or 0x21,
+        "atk": _parse_int_or_hex(raw_card.get("atk"), 0) or 0,
+        "def": _parse_int_or_hex(raw_card.get("def"), 0) or 0,
+        "level": _parse_int_or_hex(raw_card.get("level"), 4) or 0,
+        "lscale": _parse_int_or_hex(raw_card.get("lscale"), None),
+        "rscale": _parse_int_or_hex(raw_card.get("rscale"), None),
+        "race": _parse_int_or_hex(raw_card.get("race"), 1) or 0,
+        "attribute": _parse_int_or_hex(raw_card.get("attribute"), 1) or 0,
+        "category": _parse_int_or_hex(raw_card.get("category"), 0) or 0,
+        "limit": _parse_int_or_hex(raw_card.get("limit"), 3)
+        if raw_card.get("limit") is not None
+        else 3,
+        "strings": strings,
+        "effect_text": effect_text,
+        "creator": {
+            "creator_id": creator_id,
+            "pack_id": pack_id,
+            "source_url": source_url,
+        },
+    }
+
+    for opt_key in (
+        "set_id",
+        "deck",
+        "custom_type_label",
+        "pendulum_effect",
+        "monster_effect",
+        "functional_classes",
+        "visual_program",
+    ):
+        if opt_key in raw_card and raw_card[opt_key] is not None:
+            card[opt_key] = raw_card[opt_key]
+
+    return card
+
+
+def _format_hex_const(value: Any) -> str:
+    parsed = _parse_int_or_hex(value, 0)
+    return f"0x{int(parsed or 0):04x}"
+
+
+def _build_workspace_strings_text(mechanics: dict[str, Any] | None) -> str:
+    if not isinstance(mechanics, dict):
+        return ""
+    lines: list[str] = ["# EDOPro Custom Studio generated strings"]
+    for item in mechanics.get("custom_races") or []:
+        if not isinstance(item, dict):
+            continue
+        sys_id = _parse_int_or_hex(item.get("system_id"))
+        if sys_id is None:
+            bit = _parse_int_or_hex(item.get("bit") or item.get("race_bit"))
+            if bit is not None and bit >= 30:
+                sys_id = 2500 + (bit - 30)
+        name = str(item.get("name") or "").strip()
+        if sys_id is not None and name:
+            lines.append(f"!system {sys_id} {name}")
+
+    for item in mechanics.get("custom_setcodes") or []:
+        if not isinstance(item, dict):
+            continue
+        raw_sc = item.get("setcode") or item.get("value") or item.get("id") or item.get("code")
+        parsed_sc = _parse_int_or_hex(raw_sc)
+        name = str(item.get("name") or "").strip()
+        if parsed_sc is not None and parsed_sc > 0 and name:
+            lines.append(f"!setname {_format_hex_const(parsed_sc)} {name}")
+
+    for item in mechanics.get("custom_counters") or []:
+        if not isinstance(item, dict):
+            continue
+        raw_ctr = item.get("counter") or item.get("value") or item.get("id") or item.get("code")
+        parsed_ctr = _parse_int_or_hex(raw_ctr)
+        name = str(item.get("name") or "").strip()
+        if parsed_ctr is not None and parsed_ctr >= 0 and name:
+            lines.append(f"!counter {_format_hex_const(parsed_ctr)} {name}")
+
+    if len(lines) == 1:
+        return ""
+    return "\n".join(lines) + "\n"
+
+
+def _build_workspace_lflist_text(manifest: dict[str, Any]) -> str:
+    title = str(manifest.get("display_name") or manifest.get("pack_id") or "Custom Pack")
+    lines = [
+        f"#[{title}]",
+        f"!{title}",
+    ]
+    for card in sorted(manifest.get("cards", []), key=lambda c: int(c["passcode"])):
+        limit = _parse_int_or_hex(card.get("limit"), 3)
+        if limit is None:
+            limit = 3
+        lines.append(f"{int(card['passcode'])} {limit} --{card.get('name', '')}")
+    lines.append("")
+    return "\n".join(lines)
+
+
+def _read_cdb_cards(pack_dir: Path, data_subpath: str = "") -> list[dict[str, Any]]:
+    data_dir = pack_dir / data_subpath if data_subpath else pack_dir
+    if not data_dir.is_dir():
+        return []
+    cdb_files = sorted(data_dir.glob("*.cdb")) or sorted(data_dir.rglob("*.cdb"))
+    cards: list[dict[str, Any]] = []
+    seen_codes: set[int] = set()
+    for cdb_path in cdb_files:
+        conn = sqlite3.connect(cdb_path)
+        try:
+            has_datas = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='datas'"
+            ).fetchone()
+            if not has_datas:
+                continue
+            has_texts = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='texts'"
+            ).fetchone()
+            if has_texts:
+                rows = conn.execute(
+                    "SELECT d.id, d.ot, d.alias, d.setcode, d.type, d.atk, d.def, d.level, "
+                    "d.race, d.attribute, d.category, COALESCE(t.name, ''), COALESCE(t.desc, '') "
+                    "FROM datas d LEFT JOIN texts t ON d.id = t.id ORDER BY d.id"
+                ).fetchall()
+            else:
+                rows = [
+                    (*row, "", "")
+                    for row in conn.execute(
+                        "SELECT id, ot, alias, setcode, type, atk, def, level, race, attribute, category "
+                        "FROM datas ORDER BY id"
+                    ).fetchall()
+                ]
+            for row in rows:
+                code = int(row[0])
+                if code in seen_codes:
+                    continue
+                seen_codes.add(code)
+                raw_level = int(row[7] or 0)
+                cards.append(
+                    {
+                        "passcode": code,
+                        "ot": int(row[1] or 0),
+                        "alias": int(row[2] or 0),
+                        "setcode": int(row[3] or 0),
+                        "type": int(row[4] or 0),
+                        "atk": int(row[5] or 0),
+                        "def": int(row[6] or 0),
+                        "level": raw_level & 0xFF,
+                        "lscale": ((raw_level >> 24) & 0xFF) if (int(row[4] or 0) & 0x1000000) else None,
+                        "rscale": ((raw_level >> 16) & 0xFF) if (int(row[4] or 0) & 0x1000000) else None,
+                        "race": int(row[8] or 0),
+                        "attribute": int(row[9] or 0),
+                        "category": int(row[10] or 0),
+                        "name": str(row[11] or f"Card {code}"),
+                        "effect_text": str(row[12] or ""),
+                    }
+                )
+        finally:
+            conn.close()
+    return cards
+
+
+def _block_to_api_dict(blk: BlockDefinition) -> dict[str, Any]:
+    out = blk.to_descriptor_dict()
+    out["full_id"] = blk.block_id
+    out["short_id"] = blk.short_id
+    out["defaults"] = dict(blk.defaults)
+    out["description"] = blk.description
+    return out
+
+
+class StudioService:
+    """Unified Studio service shared by the CLI and local HTTP/IPC server."""
+
+    def __init__(
+        self,
+        profile: Path | str | None = None,
+        vendor_dir: Path | str | None = None,
+    ) -> None:
+        self.profile: Path = ensure_safe_profile(profile if profile is not None else DEFAULT_PROFILE)
+        self.vendor_dir: Path | None = (
+            Path(vendor_dir).expanduser().resolve() if vendor_dir is not None else None
+        )
+        self.workspace_root: Path = (self.profile / LOCAL_WORKSPACE_REL / "packs").resolve()
+        self.room_manager = RoomHostManager()
+
+    # ------------------------------------------------------------------
+    # Sync / Profile / Packs / Friends / Trust / Match-Temp / Replay
+    # ------------------------------------------------------------------
+
+    def status(self) -> dict[str, Any]:
+        info = get_status(self.profile)
+        ws = self.workspace_list()
+        info["workspace_packs"] = ws["packs"]
+        info["workspace_pack_count"] = ws["count"]
+        return info
+
+    def sync(
+        self,
+        source: str | None = None,
+        *,
+        creator_id: str | None = None,
+        pack_id: str | None = None,
+        source_url: str | None = None,
+        pic_url: str | None = None,
+        vault_invite: str | None = None,
+        policy: str | None = None,
+        manual_overrides: dict[str, Any] | None = None,
+        allow_unsigned: bool = True,
+        native_git: bool = False,
+        no_vendor_check: bool = False,
+    ) -> dict[str, Any]:
+        if source:
+            return sync_pack_from_source(
+                self.profile,
+                source,
+                creator_id=creator_id,
+                pack_id=pack_id,
+                source_url=source_url,
+                pic_url=pic_url,
+                vault_invite=vault_invite,
+                policy=policy,
+                manual_overrides=manual_overrides,
+                allow_unsigned=allow_unsigned,
+                native_git=native_git,
+                vendor_dir=self.vendor_dir,
+                no_vendor_check=no_vendor_check,
+            )
+        return sync_all(
+            self.profile,
+            vendor_dir=self.vendor_dir,
+            no_vendor_check=no_vendor_check,
+            allow_unsigned=allow_unsigned,
+        )
+
+    def rollback(self) -> dict[str, Any]:
+        return rollback_all(self.profile)
+
+    def packs_list(self) -> dict[str, Any]:
+        st = get_status(self.profile)
+        packs = []
+        for key, sub in st["subscriptions"].items():
+            packs.append(
+                {
+                    "pack_key": key,
+                    **sub,
+                    "pack_dir": str(
+                        self.profile / str(sub.get("repo_path", "")).lstrip("./")
+                    ),
+                }
+            )
+        return {
+            "ok": True,
+            "profile": str(self.profile),
+            "profile_compat_sha256": st["profile_compat_sha256"],
+            "conflict_policy": st["conflict_policy"],
+            "count": len(packs),
+            "packs": packs,
+        }
+
+    def packs_subscribe(self, source: str, **kwargs: Any) -> dict[str, Any]:
+        return sync_pack_from_source(
+            self.profile,
+            source,
+            vendor_dir=self.vendor_dir,
+            **kwargs,
+        )
+
+    def packs_unsubscribe(self, pack_ref: str, *, remove_files: bool = True) -> dict[str, Any]:
+        return unsubscribe_pack(self.profile, pack_ref, remove_files=remove_files)
+
+    def packs_info(self, pack_ref: str) -> dict[str, Any]:
+        _, _, canonical_key = _parse_pack_ref(pack_ref)
+        state = load_state(self.profile)
+        subs = state.get("subscriptions") or {}
+
+        if canonical_key in subs:
+            sub = subs[canonical_key]
+            pack_dir = (self.profile / str(sub.get("repo_path", "")).lstrip("./")).resolve()
+            data_subpath = str(sub.get("data_path") or "")
+            inspected = inspect_pack_dir(pack_dir, data_subpath=data_subpath) if pack_dir.is_dir() else {}
+            cards = _read_cdb_cards(pack_dir, data_subpath=data_subpath) if pack_dir.is_dir() else []
+            remap_file = pack_dir / "remap_manifest.json"
+            remaps = (
+                json.loads(remap_file.read_text(encoding="utf-8")).get("remaps", [])
+                if remap_file.is_file()
+                else []
+            )
+            return {
+                "ok": True,
+                "origin": "subscribed",
+                "pack_key": canonical_key,
+                "subscription": sub,
+                "pack_dir": str(pack_dir),
+                "metadata": inspected,
+                "remaps": remaps,
+                "card_count": len(cards),
+                "cards": cards,
+            }
+
+        ws_dir = self._workspace_dir_for(pack_ref, must_exist=True)
+        ws_info = self.workspace_info(pack_ref)
+        return {
+            "ok": True,
+            "origin": "workspace",
+            "pack_key": canonical_key,
+            "pack_dir": str(ws_dir),
+            "metadata": ws_info["manifest"],
+            "mechanics": ws_info["mechanics"],
+            "blocks": ws_info["blocks"],
+            "remaps": [],
+            "card_count": len(ws_info["cards"]),
+            "cards": ws_info["cards"],
+        }
+
+    def packs_conflicts(
+        self,
+        *,
+        source: str | None = None,
+        pack_ref: str | None = None,
+        no_vendor_check: bool = False,
+    ) -> dict[str, Any]:
+        state = load_state(self.profile)
+        resolved_vendor = _resolve_vendor_dir(self.vendor_dir, no_vendor_check=no_vendor_check)
+        subs = state.get("subscriptions") or {}
+
+        if source:
+            with tempfile.TemporaryDirectory(prefix="studio-conflict-check-") as tmp_dir:
+                stage_dir = Path(tmp_dir)
+                stage_pack_source(source, stage_dir, state, allow_unsigned=True)
+                candidate = inspect_pack_dir(stage_dir)
+            report = detect_conflicts(
+                candidate,
+                [sub for k, sub in subs.items() if k != candidate.get("pack_key")],
+                vendor_dir=resolved_vendor,
+            )
+            return {
+                "ok": True,
+                "target": source,
+                "pack_key": candidate.get("pack_key"),
+                "conflict_policy": state.get("conflict_policy", "auto_remap"),
+                **report,
+            }
+
+        if pack_ref:
+            _, _, canonical_key = _parse_pack_ref(pack_ref)
+            if canonical_key in subs:
+                sub = subs[canonical_key]
+                pdir = self.profile / str(sub.get("repo_path", "")).lstrip("./")
+                candidate = inspect_pack_dir(pdir, data_subpath=str(sub.get("data_path") or "")) if pdir.is_dir() else sub
+            else:
+                ws_dir = self._workspace_dir_for(pack_ref, must_exist=True)
+                manifest = self._load_manifest(ws_dir)
+                candidate = self._manifest_to_candidate(ws_dir, manifest)
+            active = [sub for k, sub in subs.items() if k != canonical_key]
+            report = detect_conflicts(candidate, active, vendor_dir=resolved_vendor)
+            return {
+                "ok": True,
+                "target": canonical_key,
+                "pack_key": canonical_key,
+                "conflict_policy": state.get("conflict_policy", "auto_remap"),
+                **report,
+            }
+
+        reports: dict[str, Any] = {}
+        remaps_by_pack: dict[str, list[Any]] = {}
+        has_any = False
+        keys = sorted(subs.keys())
+        for key in keys:
+            sub = subs[key]
+            pdir = self.profile / str(sub.get("repo_path", "")).lstrip("./")
+            candidate = inspect_pack_dir(pdir, data_subpath=str(sub.get("data_path") or "")) if pdir.is_dir() else sub
+            rep = detect_conflicts(
+                candidate,
+                [subs[other] for other in keys if other != key],
+                vendor_dir=resolved_vendor,
+            )
+            reports[key] = rep
+            if rep["has_conflicts"]:
+                has_any = True
+            remap_file = pdir / "remap_manifest.json"
+            if remap_file.is_file():
+                try:
+                    remaps_by_pack[key] = json.loads(remap_file.read_text(encoding="utf-8")).get("remaps", [])
+                except (OSError, json.JSONDecodeError):
+                    remaps_by_pack[key] = []
+
+        return {
+            "ok": True,
+            "conflict_policy": state.get("conflict_policy", "auto_remap"),
+            "manual_conflict_overrides": state.get("manual_conflict_overrides", {}),
+            "has_conflicts": has_any,
+            "packs": reports,
+            "remaps_by_pack": remaps_by_pack,
+        }
+
+    def packs_set_policy(
+        self,
+        policy: str,
+        manual_overrides: dict[str, Any] | None = None,
+        pack_key_str: str | None = None,
+    ) -> dict[str, Any]:
+        return set_conflict_policy(
+            self.profile,
+            policy,
+            manual_overrides=manual_overrides,
+            pack_key_str=pack_key_str,
+        )
+
+    def friends_list(self) -> dict[str, Any]:
+        return list_friends(self.profile)
+
+    def friends_add(
+        self,
+        friend_id: str,
+        source: str,
+        pic_url: str | None = None,
+        note: str = "",
+    ) -> dict[str, Any]:
+        return add_friend(self.profile, friend_id, source, pic_url=pic_url, note=note)
+
+    def friends_remove(self, friend_id: str) -> dict[str, Any]:
+        return remove_friend(self.profile, friend_id)
+
+    def friends_import(self, path_or_url: str) -> dict[str, Any]:
+        return import_friends(self.profile, path_or_url)
+
+    def friends_import_vault(
+        self,
+        invite_code: str,
+        pack_key_override: str | None = None,
+    ) -> dict[str, Any]:
+        return import_vault_invite(
+            self.profile, invite_code, pack_key_override=pack_key_override
+        )
+
+    def trust_list(self) -> dict[str, Any]:
+        return list_trusted_creators(self.profile)
+
+    def trust_add(
+        self, creator_id: str, display_name: str = "", note: str = ""
+    ) -> dict[str, Any]:
+        return add_trusted_creator(
+            self.profile, creator_id, display_name=display_name, note=note
+        )
+
+    def trust_remove(self, creator_id: str) -> dict[str, Any]:
+        return remove_trusted_creator(self.profile, creator_id)
+
+    def match_temp_stage(
+        self,
+        source_or_dir: str | Path,
+        match_id: str,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        return prepare_match_temp_pack(
+            self.profile,
+            source_or_dir,
+            match_id,
+            vendor_dir=self.vendor_dir,
+            **kwargs,
+        )
+
+    def match_temp_promote(
+        self,
+        match_id: str,
+        pack_key_str: str,
+        *,
+        no_vendor_check: bool = False,
+    ) -> dict[str, Any]:
+        return promote_match_pack_to_permanent(
+            self.profile,
+            match_id,
+            pack_key_str,
+            vendor_dir=self.vendor_dir,
+            no_vendor_check=no_vendor_check,
+        )
+
+    def match_temp_purge(
+        self,
+        match_id: str | None = None,
+        *,
+        max_age_seconds: float | None = None,
+    ) -> dict[str, Any]:
+        return purge_match_temp(
+            self.profile, match_id=match_id, max_age_seconds=max_age_seconds
+        )
+
+    def replay_list(self) -> dict[str, Any]:
+        archives = list_replay_archives(self.profile)
+        return {"ok": True, "count": len(archives), "archives": archives}
+
+    def replay_archive(self, match_id: str, replay_path: str | Path) -> dict[str, Any]:
+        return archive_match_cards_for_replay(self.profile, match_id, replay_path)
+
+    def replay_extract(self, replay_path: str | Path) -> dict[str, Any]:
+        return extract_replay_cards(self.profile, replay_path)
+
+    def replay_cleanup(self, replay_path: str | Path | None = None) -> dict[str, Any]:
+        return cleanup_replay_cards(self.profile, replay_path=replay_path)
+
+    # ------------------------------------------------------------------
+    # Creator Workspace & Cards CRUD
+    # ------------------------------------------------------------------
+
+    def _workspace_dir_for(self, pack_ref: str, *, must_exist: bool = False) -> Path:
+        cid, pid, _ = _parse_pack_ref(pack_ref)
+        target = (self.workspace_root / pack_dir_name(cid, pid)).resolve()
+        if not target.is_relative_to(self.workspace_root.resolve()):
+            raise ValueError(f"Unsafe workspace pack path: {pack_ref!r}")
+        if must_exist and not (target / "manifest.json").is_file():
+            raise FileNotFoundError(f"Workspace pack not found: {pack_key(cid, pid)}")
+        return target
+
+    @staticmethod
+    def _load_manifest(ws_dir: Path) -> dict[str, Any]:
+        manifest_path = ws_dir / "manifest.json"
+        if not manifest_path.is_file():
+            raise FileNotFoundError(f"Workspace manifest.json not found in {ws_dir}")
+        loaded = json.loads(manifest_path.read_text(encoding="utf-8"))
+        if not isinstance(loaded, dict):
+            raise ValueError(f"Invalid manifest.json in {ws_dir}")
+        if not isinstance(loaded.get("cards"), list):
+            loaded["cards"] = []
+        return loaded
+
+    @staticmethod
+    def _save_manifest(ws_dir: Path, manifest: dict[str, Any]) -> Path:
+        manifest["updated_at"] = _utc_now_iso()
+        manifest_path = ws_dir / "manifest.json"
+        _atomic_write_json(manifest_path, manifest)
+        return manifest_path
+
+    @staticmethod
+    def _manifest_to_candidate(ws_dir: Path, manifest: dict[str, Any]) -> dict[str, Any]:
+        cid = str(manifest.get("creator_id") or "")
+        pid = str(manifest.get("pack_id") or "")
+        cards = manifest.get("cards") or []
+        passcodes = sorted({int(c["passcode"]) for c in cards if "passcode" in c})
+        setcodes: set[int] = set()
+        race_bits: set[int] = set()
+        for c in cards:
+            sc = _parse_int_or_hex(c.get("setcode"), 0) or 0
+            for shift in (0, 16, 32, 48):
+                chunk = (sc >> shift) & 0xFFFF
+                if chunk:
+                    setcodes.add(chunk)
+            race_val = _parse_int_or_hex(c.get("race"), 0) or 0
+            for bit in range(30, 64):
+                if (race_val >> bit) & 1:
+                    race_bits.add(bit)
+
+        mech_path = ws_dir / "mechanics.json"
+        system_ids: set[int] = set()
+        counters: set[int] = set()
+        if mech_path.is_file():
+            mech = json.loads(mech_path.read_text(encoding="utf-8"))
+            if isinstance(mech, dict):
+                for item in mech.get("custom_races") or []:
+                    if isinstance(item, dict):
+                        b = _parse_int_or_hex(item.get("bit") or item.get("race_bit"))
+                        if b is not None and 0 <= b <= 63:
+                            race_bits.add(b)
+                        sid = _parse_int_or_hex(item.get("system_id"))
+                        if sid is not None and sid >= 0:
+                            system_ids.add(sid)
+                for item in mech.get("custom_setcodes") or []:
+                    if isinstance(item, dict):
+                        v = _parse_int_or_hex(
+                            item.get("setcode") or item.get("value") or item.get("id")
+                        )
+                        if v is not None and v > 0:
+                            setcodes.add(v)
+                for item in mech.get("custom_counters") or []:
+                    if isinstance(item, dict):
+                        v = _parse_int_or_hex(
+                            item.get("counter") or item.get("value") or item.get("id")
+                        )
+                        if v is not None and v >= 0:
+                            counters.add(v)
+
+        return {
+            "creator_id": cid,
+            "pack_id": pid,
+            "pack_key": pack_key(cid, pid),
+            "passcodes": passcodes,
+            "setcodes": sorted(setcodes),
+            "race_bits": sorted(race_bits),
+            "system_ids": sorted(system_ids),
+            "counters": sorted(counters),
+        }
+
+    def _build_block_registry(self, extra_pack_dirs: list[Path] | None = None) -> BlockRegistry:
+        pack_dirs: list[Path] = []
+        subs_root = self.profile / PACKS_DIR_REL
+        if subs_root.is_dir():
+            for child in sorted(subs_root.iterdir()):
+                if child.is_dir() and not child.name.startswith("."):
+                    pack_dirs.append(child)
+        if self.workspace_root.is_dir():
+            for child in sorted(self.workspace_root.iterdir()):
+                if child.is_dir() and not child.name.startswith("."):
+                    pack_dirs.append(child)
+        if extra_pack_dirs:
+            for p in extra_pack_dirs:
+                if p not in pack_dirs:
+                    pack_dirs.append(p)
+        return BlockRegistry(pack_dirs=pack_dirs, include_defaults=True)
+
+    def _find_card_art_path(self, pics_dir: Path, passcode: int) -> Path | None:
+        for ext in _ART_SUFFIXES:
+            cand = pics_dir / f"{passcode}{ext}"
+            if cand.is_file():
+                return cand
+        return None
+
+    def _existing_workspace_creator_blocks(self, creator_id: str) -> set[int]:
+        used: set[int] = set()
+        if not self.workspace_root.is_dir():
+            return used
+        for child in self.workspace_root.iterdir():
+            mpath = child / "manifest.json"
+            if not mpath.is_file():
+                continue
+            try:
+                loaded = json.loads(mpath.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                continue
+            if not isinstance(loaded, dict):
+                continue
+            if loaded.get("creator_id") == creator_id:
+                continue
+            pb = loaded.get("passcode_block")
+            if isinstance(pb, dict) and isinstance(pb.get("block_index"), int):
+                used.add(int(pb["block_index"]))
+        return used
+
+    def workspace_init(
+        self,
+        creator_id: str,
+        pack_id: str,
+        *,
+        display_name: str | None = None,
+        pack_version: str = "1.0.0",
+        source_url: str = "",
+        art_privacy: str = "public",
+        art_fallback_mode: str = "procedural",
+    ) -> dict[str, Any]:
+        cid = normalize_id(creator_id)
+        pid = normalize_id(pack_id)
+        errs = validate_id(cid, "creator_id") + validate_id(pid, "pack_id")
+        if errs:
+            raise ValueError("; ".join(errs))
+        if art_privacy not in ART_PRIVACY_MODES:
+            raise ValueError(f"art_privacy must be one of {ART_PRIVACY_MODES}, got {art_privacy!r}")
+        if art_fallback_mode not in ART_FALLBACK_MODES:
+            raise ValueError(
+                f"art_fallback_mode must be one of {ART_FALLBACK_MODES}, got {art_fallback_mode!r}"
+            )
+
+        ws_dir = (self.workspace_root / pack_dir_name(cid, pid)).resolve()
+        if not ws_dir.is_relative_to(self.workspace_root.resolve()):
+            raise ValueError("Unsafe workspace path")
+
+        for sub in ("blocks", "scripts", "pics", "lflists"):
+            (ws_dir / sub).mkdir(parents=True, exist_ok=True)
+
+        existing_blocks = self._existing_workspace_creator_blocks(cid)
+        passcode_block = derive_creator_passcode_block(cid, existing_blocks=existing_blocks)
+        setcode_block = derive_creator_setcode_block(cid)
+        counter_block = derive_creator_counter_block(cid)
+
+        manifest_path = ws_dir / "manifest.json"
+        if manifest_path.is_file():
+            manifest = self._load_manifest(ws_dir)
+            if display_name:
+                manifest["display_name"] = display_name
+            if pack_version:
+                manifest["pack_version"] = pack_version
+            if source_url:
+                manifest["source_url"] = source_url
+            manifest["art_privacy"] = art_privacy
+            manifest["art_fallback_mode"] = art_fallback_mode
+            manifest.setdefault("passcode_block", passcode_block)
+            manifest.setdefault("setcode_block", setcode_block)
+            manifest.setdefault("counter_block", counter_block)
+        else:
+            now = _utc_now_iso()
+            manifest = {
+                "schema_version": 2,
+                "creator_id": cid,
+                "pack_id": pid,
+                "pack_key": pack_key(cid, pid),
+                "display_name": display_name or pid,
+                "pack_version": pack_version,
+                "source_url": source_url,
+                "art_privacy": art_privacy,
+                "art_fallback_mode": art_fallback_mode,
+                "creator": {
+                    "creator_id": cid,
+                    "display_name": display_name or cid,
+                    "pack_id": pid,
+                    "pack_version": pack_version,
+                    "source_url": source_url,
+                },
+                "passcode_block": passcode_block,
+                "setcode_block": setcode_block,
+                "counter_block": counter_block,
+                "cards": [],
+                "created_at": now,
+                "updated_at": now,
+            }
+        self._save_manifest(ws_dir, manifest)
+
+        mech_path = ws_dir / "mechanics.json"
+        if not mech_path.is_file():
+            _atomic_write_json(mech_path, _default_mechanics(cid, pid))
+
+        return {
+            "ok": True,
+            "pack_key": pack_key(cid, pid),
+            "creator_id": cid,
+            "pack_id": pid,
+            "workspace_dir": str(ws_dir),
+            "passcode_block": manifest["passcode_block"],
+            "setcode_block": manifest["setcode_block"],
+            "counter_block": manifest["counter_block"],
+            "manifest": manifest,
+        }
+
+    def workspace_list(self) -> dict[str, Any]:
+        packs: list[dict[str, Any]] = []
+        if self.workspace_root.is_dir():
+            for child in sorted(self.workspace_root.iterdir()):
+                if not child.is_dir() or child.name.startswith("."):
+                    continue
+                mpath = child / "manifest.json"
+                if not mpath.is_file():
+                    continue
+                try:
+                    manifest = self._load_manifest(child)
+                except (OSError, ValueError, json.JSONDecodeError):
+                    continue
+                cid = str(manifest.get("creator_id") or "")
+                pid = str(manifest.get("pack_id") or "")
+                packs.append(
+                    {
+                        "pack_key": pack_key(cid, pid),
+                        "creator_id": cid,
+                        "pack_id": pid,
+                        "display_name": str(manifest.get("display_name") or pid),
+                        "pack_version": str(manifest.get("pack_version") or "1.0.0"),
+                        "card_count": len(manifest.get("cards") or []),
+                        "passcode_block": manifest.get("passcode_block"),
+                        "workspace_dir": str(child),
+                        "updated_at": manifest.get("updated_at"),
+                    }
+                )
+        return {
+            "ok": True,
+            "workspace_root": str(self.workspace_root),
+            "count": len(packs),
+            "packs": packs,
+        }
+
+    def workspace_info(self, pack_ref: str) -> dict[str, Any]:
+        ws_dir = self._workspace_dir_for(pack_ref, must_exist=True)
+        manifest = self._load_manifest(ws_dir)
+        mech_path = ws_dir / "mechanics.json"
+        mechanics = (
+            json.loads(mech_path.read_text(encoding="utf-8"))
+            if mech_path.is_file()
+            else _default_mechanics(manifest["creator_id"], manifest["pack_id"])
+        )
+        reg = self._build_block_registry([ws_dir])
+        ws_blocks = [
+            _block_to_api_dict(b)
+            for b in reg.list_blocks(source_pack=manifest["pack_id"])
+        ]
+        cards_res = self.list_cards(pack_ref)
+        return {
+            "ok": True,
+            "pack_key": pack_key(manifest["creator_id"], manifest["pack_id"]),
+            "workspace_dir": str(ws_dir),
+            "manifest": manifest,
+            "mechanics": mechanics,
+            "blocks": ws_blocks,
+            "cards": cards_res["cards"],
+        }
+
+    def _next_free_passcode(self, manifest: dict[str, Any]) -> int:
+        pb = manifest.get("passcode_block")
+        if not isinstance(pb, dict) or "start" not in pb or "end" not in pb:
+            pb = derive_creator_passcode_block(str(manifest["creator_id"]))
+            manifest["passcode_block"] = pb
+        start = int(pb["start"])
+        end = int(pb["end"])
+        used = {int(c["passcode"]) for c in manifest.get("cards", []) if "passcode" in c}
+        for code in range(start, end + 1):
+            if code not in used:
+                return code
+        raise RuntimeError(
+            f"All 1,000 passcodes in block {start}..{end} are exhausted for {manifest.get('creator_id')}"
+        )
+
+    def _sync_card_script(
+        self,
+        ws_dir: Path,
+        card: dict[str, Any],
+        *,
+        lua_source: str | None = None,
+    ) -> dict[str, Any]:
+        passcode = int(card["passcode"])
+        script_path = ws_dir / "scripts" / f"c{passcode}.lua"
+        derived_blocks: list[dict[str, Any]] = []
+        reg = self._build_block_registry([ws_dir])
+
+        if lua_source is not None:
+            _atomic_write_text(script_path, lua_source)
+        elif isinstance(card.get("visual_program"), dict):
+            prog = dict(card["visual_program"])
+            prog.setdefault("version", 1)
+            prog["passcode"] = passcode
+            prog.setdefault("name", card["name"])
+            compiled_lua, derived_blocks = compile_program_to_lua(prog, block_registry=reg)
+            card["visual_program"] = prog
+            _atomic_write_text(script_path, compiled_lua)
+        elif not script_path.is_file():
+            stub = (
+                f"-- {card['name']} ({passcode})\n"
+                "local s,id=GetID()\n"
+                "function s.initial_effect(c)\nend\n"
+            )
+            _atomic_write_text(script_path, stub)
+
+        return {
+            "script_path": str(script_path),
+            "derived_blocks": derived_blocks,
+        }
+
+    def _enrich_card(self, ws_dir: Path, card: dict[str, Any]) -> dict[str, Any]:
+        code = int(card["passcode"])
+        script_path = ws_dir / "scripts" / f"c{code}.lua"
+        art_path = self._find_card_art_path(ws_dir / "pics", code)
+        out = dict(card)
+        out["has_script"] = script_path.is_file()
+        out["script_path"] = str(script_path) if script_path.is_file() else None
+        out["has_art"] = art_path is not None
+        out["art_path"] = str(art_path) if art_path is not None else None
+        return out
+
+    def list_cards(self, pack_ref: str) -> dict[str, Any]:
+        ws_dir = self._workspace_dir_for(pack_ref, must_exist=True)
+        manifest = self._load_manifest(ws_dir)
+        cards = [
+            self._enrich_card(ws_dir, c)
+            for c in sorted(manifest.get("cards", []), key=lambda item: int(item["passcode"]))
+        ]
+        return {
+            "ok": True,
+            "pack_key": pack_key(manifest["creator_id"], manifest["pack_id"]),
+            "count": len(cards),
+            "cards": cards,
+        }
+
+    def get_card(self, pack_ref: str, passcode: int | str) -> dict[str, Any]:
+        ws_dir = self._workspace_dir_for(pack_ref, must_exist=True)
+        manifest = self._load_manifest(ws_dir)
+        code = _parse_int_or_hex(passcode)
+        if code is None or code <= 0:
+            raise ValueError(f"Invalid passcode: {passcode!r}")
+        for card in manifest.get("cards", []):
+            if int(card["passcode"]) == code:
+                enriched = self._enrich_card(ws_dir, card)
+                script_path = ws_dir / "scripts" / f"c{code}.lua"
+                enriched["lua_source"] = (
+                    script_path.read_text(encoding="utf-8") if script_path.is_file() else ""
+                )
+                return {
+                    "ok": True,
+                    "pack_key": pack_key(manifest["creator_id"], manifest["pack_id"]),
+                    "card": enriched,
+                }
+        raise KeyError(f"Card {code} not found in workspace {pack_ref}")
+
+    def create_card(
+        self,
+        pack_ref: str,
+        card_data: dict[str, Any],
+        *,
+        lua_source: str | None = None,
+    ) -> dict[str, Any]:
+        ws_dir = self._workspace_dir_for(pack_ref, must_exist=True)
+        manifest = self._load_manifest(ws_dir)
+        cid = str(manifest["creator_id"])
+        pid = str(manifest["pack_id"])
+        source_url = str(manifest.get("source_url") or "")
+
+        raw_code = _parse_int_or_hex(
+            card_data.get("passcode") if card_data.get("passcode") is not None else card_data.get("id")
+        )
+        if raw_code is None or raw_code <= 0:
+            passcode = self._next_free_passcode(manifest)
+        else:
+            passcode = raw_code
+
+        existing_codes = {int(c["passcode"]) for c in manifest.get("cards", [])}
+        if passcode in existing_codes:
+            raise ValueError(f"Card with passcode {passcode} already exists in {pack_key(cid, pid)}")
+
+        card = _normalize_card_payload(
+            card_data,
+            passcode=passcode,
+            creator_id=cid,
+            pack_id=pid,
+            source_url=source_url,
+        )
+        script_info = self._sync_card_script(ws_dir, card, lua_source=lua_source)
+        manifest["cards"].append(card)
+        manifest["cards"].sort(key=lambda c: int(c["passcode"]))
+        self._save_manifest(ws_dir, manifest)
+
+        enriched = self._enrich_card(ws_dir, card)
+        enriched["lua_source"] = Path(script_info["script_path"]).read_text(encoding="utf-8")
+        return {
+            "ok": True,
+            "pack_key": pack_key(cid, pid),
+            "passcode": passcode,
+            "card": enriched,
+            "derived_blocks": script_info["derived_blocks"],
+        }
+
+    def update_card(
+        self,
+        pack_ref: str,
+        passcode: int | str,
+        updates: dict[str, Any],
+        *,
+        lua_source: str | None = None,
+    ) -> dict[str, Any]:
+        ws_dir = self._workspace_dir_for(pack_ref, must_exist=True)
+        manifest = self._load_manifest(ws_dir)
+        cid = str(manifest["creator_id"])
+        pid = str(manifest["pack_id"])
+        source_url = str(manifest.get("source_url") or "")
+        code = _parse_int_or_hex(passcode)
+        if code is None or code <= 0:
+            raise ValueError(f"Invalid passcode: {passcode!r}")
+
+        cards = manifest.get("cards", [])
+        target_idx = next(
+            (i for i, c in enumerate(cards) if int(c["passcode"]) == code),
+            None,
+        )
+        if target_idx is None:
+            raise KeyError(f"Card {code} not found in workspace {pack_key(cid, pid)}")
+
+        merged = dict(cards[target_idx])
+        merged.update({k: v for k, v in updates.items() if k != "passcode"})
+        card = _normalize_card_payload(
+            merged,
+            passcode=code,
+            creator_id=cid,
+            pack_id=pid,
+            source_url=source_url,
+        )
+
+        eff_lua = lua_source
+        if eff_lua is None and isinstance(updates.get("lua_source"), str):
+            eff_lua = updates["lua_source"]
+
+        script_info = self._sync_card_script(ws_dir, card, lua_source=eff_lua)
+        cards[target_idx] = card
+        self._save_manifest(ws_dir, manifest)
+
+        enriched = self._enrich_card(ws_dir, card)
+        enriched["lua_source"] = Path(script_info["script_path"]).read_text(encoding="utf-8")
+        return {
+            "ok": True,
+            "pack_key": pack_key(cid, pid),
+            "passcode": code,
+            "card": enriched,
+            "derived_blocks": script_info["derived_blocks"],
+        }
+
+    def delete_card(self, pack_ref: str, passcode: int | str) -> dict[str, Any]:
+        ws_dir = self._workspace_dir_for(pack_ref, must_exist=True)
+        manifest = self._load_manifest(ws_dir)
+        code = _parse_int_or_hex(passcode)
+        if code is None or code <= 0:
+            raise ValueError(f"Invalid passcode: {passcode!r}")
+
+        cards = manifest.get("cards", [])
+        remaining = [c for c in cards if int(c["passcode"]) != code]
+        if len(remaining) == len(cards):
+            raise KeyError(f"Card {code} not found in workspace {pack_ref}")
+
+        manifest["cards"] = remaining
+        self._save_manifest(ws_dir, manifest)
+
+        removed_files: list[str] = []
+        script_path = ws_dir / "scripts" / f"c{code}.lua"
+        if script_path.is_file():
+            script_path.unlink()
+            removed_files.append(str(script_path))
+        for ext in _ART_SUFFIXES:
+            art_path = ws_dir / "pics" / f"{code}{ext}"
+            if art_path.is_file():
+                art_path.unlink()
+                removed_files.append(str(art_path))
+
+        return {
+            "ok": True,
+            "pack_key": pack_key(manifest["creator_id"], manifest["pack_id"]),
+            "deleted_passcode": code,
+            "removed_files": removed_files,
+        }
+
+    def import_art(
+        self,
+        pack_ref: str,
+        passcode: int | str,
+        *,
+        src_path: str | Path | None = None,
+        image_bytes: bytes | None = None,
+        image_base64: str | None = None,
+        filename: str | None = None,
+    ) -> dict[str, Any]:
+        ws_dir = self._workspace_dir_for(pack_ref, must_exist=True)
+        code = _parse_int_or_hex(passcode)
+        if code is None or code <= 0:
+            raise ValueError(f"Invalid passcode: {passcode!r}")
+
+        payload: bytes
+        suffix = ".png"
+        if src_path is not None:
+            safe_src = ensure_safe_profile(src_path)
+            if not safe_src.is_file():
+                raise FileNotFoundError(f"Artwork source file not found: {safe_src}")
+            ext = safe_src.suffix.lower()
+            if ext not in _ART_SUFFIXES:
+                raise ValueError(f"Artwork must be PNG or JPG, got {ext!r}")
+            suffix = ".jpg" if ext == ".jpeg" else ext
+            payload = safe_src.read_bytes()
+        elif image_bytes is not None:
+            payload = bytes(image_bytes)
+            if filename:
+                ext = Path(filename).suffix.lower()
+                if ext in _ART_SUFFIXES:
+                    suffix = ".jpg" if ext == ".jpeg" else ext
+        elif image_base64 is not None:
+            b64_text = image_base64.strip()
+            if b64_text.startswith("data:") and "," in b64_text:
+                header, _, b64_text = b64_text.partition(",")
+                if "jpeg" in header or "jpg" in header:
+                    suffix = ".jpg"
+            payload = base64.b64decode(b64_text, validate=True)
+            if filename:
+                ext = Path(filename).suffix.lower()
+                if ext in _ART_SUFFIXES:
+                    suffix = ".jpg" if ext == ".jpeg" else ext
+        else:
+            raise ValueError("Provide src_path, image_bytes, or image_base64")
+
+        if not payload:
+            raise ValueError("Artwork payload is empty")
+        if payload[:8] == b"\x89PNG\r\n\x1a\n":
+            suffix = ".png"
+        elif payload[:3] == b"\xff\xd8\xff":
+            suffix = ".jpg"
+        else:
+            raise ValueError("Artwork payload is neither a valid PNG nor JPEG image")
+
+        pics_dir = ws_dir / "pics"
+        pics_dir.mkdir(parents=True, exist_ok=True)
+        for ext in _ART_SUFFIXES:
+            old = pics_dir / f"{code}{ext}"
+            if old.is_file():
+                old.unlink()
+
+        dest = pics_dir / f"{code}{suffix}"
+        _atomic_write_bytes(dest, payload)
+        return {
+            "ok": True,
+            "pack_key": pack_ref,
+            "passcode": code,
+            "art_path": str(dest),
+            "size_bytes": len(payload),
+            "sha256": hashlib.sha256(payload).hexdigest(),
+        }
+
+    def render_fallback(self, pack_ref: str, passcode: int | str) -> dict[str, Any]:
+        ws_dir = self._workspace_dir_for(pack_ref, must_exist=True)
+        card_info = self.get_card(pack_ref, passcode)
+        card = dict(card_info["card"])
+        code = int(card["passcode"])
+
+        pics_dir = ws_dir / "pics"
+        pics_dir.mkdir(parents=True, exist_ok=True)
+        for ext in (".jpg", ".jpeg"):
+            stale = pics_dir / f"{code}{ext}"
+            if stale.is_file():
+                stale.unlink()
+
+        out_path = pics_dir / f"{code}.png"
+        png_bytes = render_procedural_card_png(card, out_path=out_path)
+        return {
+            "ok": True,
+            "pack_key": card_info["pack_key"],
+            "passcode": code,
+            "art_path": str(out_path),
+            "size_bytes": len(png_bytes),
+            "sha256": hashlib.sha256(png_bytes).hexdigest(),
+        }
+
+    def verify_card(
+        self,
+        pack_ref: str | None = None,
+        passcode: int | str | None = None,
+        *,
+        card_data: dict[str, Any] | None = None,
+        lua_source: str | None = None,
+        visual_program: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        extra_scripts: dict[str, str] = {}
+        extra_strings = ""
+        ws_dir: Path | None = None
+
+        if pack_ref:
+            ws_dir = self._workspace_dir_for(pack_ref, must_exist=True)
+            scripts_dir = ws_dir / "scripts"
+            if scripts_dir.is_dir():
+                for sfile in sorted(scripts_dir.glob("*.lua")):
+                    if not re.fullmatch(r"c\d+\.lua", sfile.name):
+                        extra_scripts[sfile.name] = sfile.read_text(encoding="utf-8")
+            mech_path = ws_dir / "mechanics.json"
+            if mech_path.is_file():
+                extra_strings = _build_workspace_strings_text(
+                    json.loads(mech_path.read_text(encoding="utf-8"))
+                )
+
+        resolved_card: dict[str, Any]
+        if card_data is not None:
+            resolved_card = dict(card_data)
+            if passcode is not None and "passcode" not in resolved_card:
+                resolved_card["passcode"] = _parse_int_or_hex(passcode, 990999001)
+        elif pack_ref and passcode is not None:
+            resolved_card = dict(self.get_card(pack_ref, passcode)["card"])
+        else:
+            raise ValueError("Provide either (pack_ref, passcode) or card_data")
+
+        code = _parse_int_or_hex(
+            resolved_card.get("passcode") or resolved_card.get("id") or passcode,
+            990999001,
+        )
+        resolved_card["passcode"] = code
+
+        eff_lua = lua_source
+        prog_obj = visual_program if visual_program is not None else resolved_card.get("visual_program")
+        if eff_lua is None and isinstance(prog_obj, dict):
+            reg = self._build_block_registry([ws_dir] if ws_dir else None)
+            prog_copy = dict(prog_obj)
+            prog_copy.setdefault("version", 1)
+            prog_copy["passcode"] = code
+            prog_copy.setdefault("name", str(resolved_card.get("name") or f"Card {code}"))
+            eff_lua, _ = compile_program_to_lua(prog_copy, block_registry=reg)
+        if eff_lua is None and ws_dir is not None and code is not None:
+            spath = ws_dir / "scripts" / f"c{code}.lua"
+            if spath.is_file():
+                eff_lua = spath.read_text(encoding="utf-8")
+        if eff_lua is None:
+            eff_lua = str(resolved_card.get("lua_source") or "")
+        if not eff_lua.strip():
+            eff_lua = (
+                f"-- {resolved_card.get('name', 'Card')} ({code})\n"
+                "local s,id=GetID()\nfunction s.initial_effect(c)\nend\n"
+            )
+
+        res = verify_card_in_engine(
+            resolved_card,
+            eff_lua,
+            vendor_dir=self.vendor_dir,
+            extra_scripts=extra_scripts or None,
+            extra_strings=extra_strings,
+        )
+        return {
+            **res,
+            "passcode": code,
+            "pack_key": pack_ref,
+            "lua_source": eff_lua,
+        }
+
+    def build_workspace_pack(
+        self,
+        pack_ref: str,
+        *,
+        out_dir: Path | str | None = None,
+        stage_dir_out: Path | None = None,
+        pack_version: str | None = None,
+        art_privacy: str | None = None,
+    ) -> dict[str, Any]:
+        ws_dir = self._workspace_dir_for(pack_ref, must_exist=True)
+        manifest = self._load_manifest(ws_dir)
+        cid = str(manifest["creator_id"])
+        pid = str(manifest["pack_id"])
+        eff_version = pack_version or str(manifest.get("pack_version") or "1.0.0")
+        eff_privacy = art_privacy or str(manifest.get("art_privacy") or "public")
+        eff_fallback = str(manifest.get("art_fallback_mode") or "procedural")
+
+        # Ensure scripts & optional fallback artwork exist for all cards in workspace
+        for card in manifest.get("cards", []):
+            self._sync_card_script(ws_dir, card)
+            code = int(card["passcode"])
+            if eff_fallback == "procedural" and self._find_card_art_path(ws_dir / "pics", code) is None:
+                render_procedural_card_png(card, out_path=ws_dir / "pics" / f"{code}.png")
+        self._save_manifest(ws_dir, manifest)
+
+        build_stage = (
+            stage_dir_out
+            if stage_dir_out is not None
+            else (ws_dir / "build_pack")
+        )
+        if build_stage.exists():
+            shutil.rmtree(build_stage)
+        build_stage.mkdir(parents=True, exist_ok=True)
+
+        cdb_path = build_stage / f"{pid}.cdb"
+        cdb_sha = build_cdb.build_cdb(manifest, cdb_path)
+
+        mech_path = ws_dir / "mechanics.json"
+        mechanics = (
+            json.loads(mech_path.read_text(encoding="utf-8"))
+            if mech_path.is_file()
+            else _default_mechanics(cid, pid)
+        )
+        _atomic_write_json(build_stage / "mechanics.json", mechanics)
+
+        strings_text = _build_workspace_strings_text(mechanics)
+        if strings_text:
+            _atomic_write_text(build_stage / "strings.conf", strings_text)
+
+        lflist_dir = build_stage / "lflists"
+        lflist_dir.mkdir(parents=True, exist_ok=True)
+        _atomic_write_text(
+            lflist_dir / f"{pid}.lflist.conf",
+            _build_workspace_lflist_text(manifest),
+        )
+
+        # Copy Lua scripts into standard EDOPro `script/` layout
+        dst_script_dir = build_stage / "script"
+        dst_script_dir.mkdir(parents=True, exist_ok=True)
+        src_scripts_dir = ws_dir / "scripts"
+        if src_scripts_dir.is_dir():
+            for lua_file in sorted(src_scripts_dir.glob("*.lua")):
+                shutil.copy2(lua_file, dst_script_dir / lua_file.name)
+
+        # Copy any helper modules referenced by used blocks
+        reg = self._build_block_registry([ws_dir])
+        for card in manifest.get("cards", []):
+            prog = card.get("visual_program")
+            if isinstance(prog, dict):
+                for hmod in prog.get("helpers") or []:
+                    target_h = dst_script_dir / str(hmod)
+                    if not target_h.is_file():
+                        for search in (ROES_ROOT / "scripts", ws_dir / "scripts"):
+                            cand = search / str(hmod)
+                            if cand.is_file():
+                                shutil.copy2(cand, target_h)
+                                break
+
+        # Copy blocks/*.block.json
+        src_blocks_dir = ws_dir / "blocks"
+        if src_blocks_dir.is_dir():
+            blk_files = sorted(src_blocks_dir.glob("*.block.json"))
+            if blk_files:
+                dst_blocks = build_stage / "blocks"
+                dst_blocks.mkdir(parents=True, exist_ok=True)
+                for bf in blk_files:
+                    shutil.copy2(bf, dst_blocks / bf.name)
+
+        # Copy pics/*
+        dst_pics = build_stage / "pics"
+        dst_pics.mkdir(parents=True, exist_ok=True)
+        src_pics = ws_dir / "pics"
+        if src_pics.is_dir():
+            for pf in sorted(src_pics.iterdir()):
+                if pf.is_file() and pf.suffix.lower() in _ART_SUFFIXES:
+                    shutil.copy2(pf, dst_pics / pf.name)
+
+        dist_dir = Path(out_dir).resolve() if out_dir is not None else (ws_dir / "dist")
+        key_dir = self.profile / "config" / "keys"
+        bundle = build_publishable_bundle(
+            build_stage,
+            creator_id=cid,
+            pack_id=pid,
+            out_dir=dist_dir,
+            key_dir=key_dir,
+            pack_version=eff_version,
+            display_name=str(manifest.get("display_name") or pid),
+            source_url=str(manifest.get("source_url") or "") or None,
+            art_privacy=eff_privacy,
+            art_fallback_mode=eff_fallback,
+            mechanics=mechanics,
+        )
+        # Write signed pack.json into build_stage so local sync_pack_from_source sees TOFU signature
+        shutil.copy2(bundle["pack_json_path"], build_stage / "pack.json")
+
+        return {
+            "ok": True,
+            "pack_key": pack_key(cid, pid),
+            "workspace_dir": str(ws_dir),
+            "build_dir": str(build_stage),
+            "cdb_path": str(cdb_path),
+            "cdb_sha256": cdb_sha,
+            "card_count": len(manifest.get("cards", [])),
+            "bundle": bundle,
+        }
+
+    def refresh_local(
+        self, pack_ref: str, *, no_vendor_check: bool = False
+    ) -> dict[str, Any]:
+        build_res = self.build_workspace_pack(pack_ref)
+        ws_dir = Path(build_res["workspace_dir"])
+        manifest = self._load_manifest(ws_dir)
+        cid = str(manifest["creator_id"])
+        pid = str(manifest["pack_id"])
+
+        sync_res = sync_pack_from_source(
+            self.profile,
+            build_res["build_dir"],
+            creator_id=cid,
+            pack_id=pid,
+            source_url=str(manifest.get("source_url") or "") or None,
+            allow_unsigned=False,
+            vendor_dir=self.vendor_dir,
+            no_vendor_check=no_vendor_check,
+        )
+        return {
+            "ok": True,
+            "pack_key": pack_key(cid, pid),
+            "build": {
+                "build_dir": build_res["build_dir"],
+                "cdb_path": build_res["cdb_path"],
+                "cdb_sha256": build_res["cdb_sha256"],
+                "card_count": build_res["card_count"],
+                "public_key": build_res["bundle"]["public_key"],
+            },
+            "sync": sync_res,
+        }
+
+    # ------------------------------------------------------------------
+    # Blocks, Visual Compiler / Parser, Mechanics
+    # ------------------------------------------------------------------
+
+    def blocks_list(
+        self,
+        *,
+        category: str | None = None,
+        source_pack: str | None = None,
+        pack_ref: str | None = None,
+    ) -> dict[str, Any]:
+        extra_dirs: list[Path] = []
+        if pack_ref:
+            extra_dirs.append(self._workspace_dir_for(pack_ref, must_exist=True))
+        reg = self._build_block_registry(extra_dirs or None)
+        blocks = [_block_to_api_dict(b) for b in reg.list_blocks(category=category, source_pack=source_pack)]
+        return {
+            "ok": True,
+            "count": len(blocks),
+            "blocks": blocks,
+        }
+
+    def blocks_create(self, pack_ref: str, block_desc: dict[str, Any]) -> dict[str, Any]:
+        ws_dir = self._workspace_dir_for(pack_ref, must_exist=True)
+        manifest = self._load_manifest(ws_dir)
+        desc = dict(block_desc)
+        desc.setdefault("schema_version", BLOCK_SCHEMA_VERSION)
+        desc.setdefault("inputs", [])
+        desc.setdefault("branches", [])
+        desc["source_pack"] = str(manifest["pack_id"])
+
+        errors = validate_block_descriptor(desc)
+        if errors:
+            raise ValueError("; ".join(errors))
+
+        block_id = str(desc["block_id"]).strip()
+        blocks_dir = ws_dir / "blocks"
+        blocks_dir.mkdir(parents=True, exist_ok=True)
+        block_path = blocks_dir / f"{block_id}.block.json"
+        _atomic_write_json(block_path, desc)
+
+        helper_mod = desc.get("helper_module")
+        helper_lua = desc.get("helper_lua")
+        if isinstance(helper_mod, str) and helper_mod.strip() and isinstance(helper_lua, str):
+            safe_mod = Path(helper_mod.strip()).name
+            _atomic_write_text(ws_dir / "scripts" / safe_mod, helper_lua)
+
+        reg = self._build_block_registry([ws_dir])
+        blk = reg.register_descriptor(desc, source_pack=str(manifest["pack_id"]), helper_search_dirs=[ws_dir / "scripts"])
+        return {
+            "ok": True,
+            "pack_key": pack_key(manifest["creator_id"], manifest["pack_id"]),
+            "block_path": str(block_path),
+            "block": _block_to_api_dict(blk),
+        }
+
+    def blocks_export(self, block_id: str, pack_ref: str | None = None) -> dict[str, Any]:
+        extra = [self._workspace_dir_for(pack_ref, must_exist=True)] if pack_ref else None
+        reg = self._build_block_registry(extra)
+        blk = reg.get(block_id)
+        if blk is None:
+            raise KeyError(f"Block not found: {block_id!r}")
+        return {"ok": True, "block": _block_to_api_dict(blk)}
+
+    def blocks_import(self, pack_ref: str, block_desc: dict[str, Any]) -> dict[str, Any]:
+        return self.blocks_create(pack_ref, block_desc)
+
+    def visual_to_lua(
+        self,
+        program: dict[str, Any],
+        *,
+        pack_ref: str | None = None,
+    ) -> dict[str, Any]:
+        extra = [self._workspace_dir_for(pack_ref, must_exist=True)] if pack_ref else None
+        reg = self._build_block_registry(extra)
+        lua_source, derived_blocks = compile_program_to_lua(program, block_registry=reg)
+        return {
+            "ok": True,
+            "lua": lua_source,
+            "derived_blocks": derived_blocks,
+            "syntax_errors": validate_lua_syntax(lua_source),
+        }
+
+    def visual_from_lua(
+        self,
+        lua_source: str,
+        *,
+        passcode: int = 0,
+        name: str = "",
+        pack_ref: str | None = None,
+    ) -> dict[str, Any]:
+        extra = [self._workspace_dir_for(pack_ref, must_exist=True)] if pack_ref else None
+        reg = self._build_block_registry(extra)
+        program = parse_lua_to_program(
+            lua_source,
+            passcode=int(passcode or 0),
+            name=name,
+            block_registry=reg,
+        )
+        return {
+            "ok": True,
+            "program": program,
+            "syntax_errors": validate_lua_syntax(lua_source),
+        }
+
+    def visual_roundtrip(
+        self,
+        *,
+        program: dict[str, Any] | None = None,
+        lua_source: str | None = None,
+        passcode: int = 0,
+        name: str = "",
+        pack_ref: str | None = None,
+    ) -> dict[str, Any]:
+        extra = [self._workspace_dir_for(pack_ref, must_exist=True)] if pack_ref else None
+        reg = self._build_block_registry(extra)
+        if program is not None:
+            lua_out, derived_blocks = compile_program_to_lua(program, block_registry=reg)
+            parsed = parse_lua_to_program(
+                lua_out,
+                passcode=int(program.get("passcode") or passcode or 0),
+                name=str(program.get("name") or name),
+                block_registry=reg,
+            )
+            return {
+                "ok": True,
+                "lua": lua_out,
+                "program": parsed,
+                "derived_blocks": derived_blocks,
+                "syntax_errors": validate_lua_syntax(lua_out),
+            }
+        if lua_source is not None:
+            parsed = parse_lua_to_program(
+                lua_source, passcode=int(passcode or 0), name=name, block_registry=reg
+            )
+            lua_out, derived_blocks = compile_program_to_lua(parsed, block_registry=reg)
+            return {
+                "ok": True,
+                "lua": lua_out,
+                "program": parsed,
+                "derived_blocks": derived_blocks,
+                "syntax_errors": validate_lua_syntax(lua_out),
+            }
+        raise ValueError("Provide either program or lua_source")
+
+    def mechanics_list(self, pack_ref: str | None = None) -> dict[str, Any]:
+        if pack_ref:
+            ws_dir = self._workspace_dir_for(pack_ref, must_exist=True)
+            manifest = self._load_manifest(ws_dir)
+            mech_path = ws_dir / "mechanics.json"
+            mech = (
+                json.loads(mech_path.read_text(encoding="utf-8"))
+                if mech_path.is_file()
+                else _default_mechanics(manifest["creator_id"], manifest["pack_id"])
+            )
+            return {
+                "ok": True,
+                "pack_key": pack_key(manifest["creator_id"], manifest["pack_id"]),
+                "mechanics": mech,
+            }
+
+        items: dict[str, Any] = {}
+        roes_mech = ROES_ROOT / "mechanics.json"
+        if roes_mech.is_file():
+            items["lucas-buckley/roes"] = json.loads(roes_mech.read_text(encoding="utf-8"))
+
+        state = load_state(self.profile)
+        for key, sub in (state.get("subscriptions") or {}).items():
+            pdir = self.profile / str(sub.get("repo_path", "")).lstrip("./")
+            mpath = pdir / "mechanics.json"
+            if mpath.is_file():
+                items[key] = json.loads(mpath.read_text(encoding="utf-8"))
+
+        if self.workspace_root.is_dir():
+            for child in sorted(self.workspace_root.iterdir()):
+                mpath = child / "mechanics.json"
+                man_path = child / "manifest.json"
+                if mpath.is_file() and man_path.is_file():
+                    man = json.loads(man_path.read_text(encoding="utf-8"))
+                    key = pack_key(man["creator_id"], man["pack_id"])
+                    items[f"workspace:{key}"] = json.loads(mpath.read_text(encoding="utf-8"))
+
+        return {"ok": True, "count": len(items), "mechanics_by_pack": items}
+
+    def mechanics_save(self, pack_ref: str, mechanics_data: dict[str, Any]) -> dict[str, Any]:
+        ws_dir = self._workspace_dir_for(pack_ref, must_exist=True)
+        manifest = self._load_manifest(ws_dir)
+        cid = str(manifest["creator_id"])
+        pid = str(manifest["pack_id"])
+
+        if not isinstance(mechanics_data, dict):
+            raise ValueError("mechanics_data must be a JSON object")
+
+        payload = _default_mechanics(cid, pid)
+        payload.update(mechanics_data)
+        payload["schema_version"] = MECHANICS_SCHEMA_VERSION
+        payload["creator_id"] = cid
+        payload["pack_id"] = pid
+        for field in (
+            "custom_types",
+            "custom_races",
+            "custom_counters",
+            "custom_setcodes",
+            "keywords",
+        ):
+            if payload.get(field) is None:
+                payload[field] = []
+
+        errors = validate_mechanics_descriptor(payload)
+        if errors:
+            raise ValueError("; ".join(errors))
+
+        mech_path = ws_dir / "mechanics.json"
+        _atomic_write_json(mech_path, payload)
+        return {
+            "ok": True,
+            "pack_key": pack_key(cid, pid),
+            "mechanics_path": str(mech_path),
+            "mechanics": payload,
+        }
+
+    # ------------------------------------------------------------------
+    # Publishing & GitHub Device Flow Auth
+    # ------------------------------------------------------------------
+
+    def publish_auth_status(self, *, check_remote: bool = False) -> dict[str, Any]:
+        tok = resolve_github_token(profile_dir=self.profile, use_gh_cli=True)
+        user = None
+        remote_error = None
+        if tok and check_remote:
+            try:
+                user = get_authenticated_user(tok)
+            except GitHubAuthError as exc:
+                remote_error = str(exc)
+        return {
+            "ok": True,
+            "authenticated": bool(tok),
+            "user": user,
+            "remote_error": remote_error,
+        }
+
+    def publish_auth_start(
+        self, *, client_id: str | None = None, scopes: str = "repo"
+    ) -> dict[str, Any]:
+        flow = start_device_flow(client_id=client_id, scopes=scopes)
+        return {"ok": True, **flow}
+
+    def publish_auth_poll(
+        self, device_code: str, *, client_id: str | None = None
+    ) -> dict[str, Any]:
+        res = poll_device_flow(client_id, device_code)
+        out = dict(res)
+        if res.get("status") == "authorized" and res.get("token"):
+            location = save_github_token(res["token"], profile_dir=self.profile)
+            out.pop("token", None)
+            out["authenticated"] = True
+            out["token_store"] = location
+        return {"ok": True, **out}
+
+    def publish_logout(self) -> dict[str, Any]:
+        removed = clear_github_token(profile_dir=self.profile)
+        return {"ok": True, "removed": removed}
+
+    def publish_pack(
+        self,
+        pack_ref: str,
+        *,
+        owner: str | None = None,
+        repo_name: str | None = None,
+        tag: str | None = None,
+        pack_version: str | None = None,
+        art_privacy: str | None = None,
+        vault_repo: str | None = None,
+        token: str | None = None,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        ws_dir = self._workspace_dir_for(pack_ref, must_exist=True)
+        manifest = self._load_manifest(ws_dir)
+        cid = str(manifest["creator_id"])
+        pid = str(manifest["pack_id"])
+        eff_version = pack_version or str(manifest.get("pack_version") or "1.0.0")
+        eff_privacy = art_privacy or str(manifest.get("art_privacy") or "public")
+
+        build_res = self.build_workspace_pack(
+            pack_ref, pack_version=eff_version, art_privacy=eff_privacy
+        )
+        bundle = build_res["bundle"]
+
+        if dry_run:
+            return {
+                "ok": True,
+                "dry_run": True,
+                "pack_key": pack_key(cid, pid),
+                "public_key": bundle["public_key"],
+                "bundle": bundle,
+            }
+
+        tok = resolve_github_token(profile_dir=self.profile, explicit_token=token, use_gh_cli=True)
+        if not tok:
+            raise GitHubAuthError(
+                "No GitHub token available. Run publish auth-start / auth-poll or set GITHUB_TOKEN."
+            )
+
+        eff_owner = owner
+        if not eff_owner:
+            user = get_authenticated_user(tok)
+            eff_owner = str(user["login"])
+
+        eff_repo = repo_name or DEFAULT_GITHUB_PACK_REPO
+        eff_tag = tag or f"v{eff_version}"
+
+        vault_res = None
+        vault_invite = None
+        if eff_privacy == "private_vault":
+            eff_vrepo = vault_repo or f"{pid}-art-vault"
+            vault_res = create_or_sync_private_vault(
+                tok, eff_owner, eff_vrepo, Path(build_res["build_dir"]) / "pics"
+            )
+            vault_invite = encode_vault_invite(
+                eff_owner, eff_vrepo, pack_key=pack_key(cid, pid)
+            )
+
+        release_res = publish_to_github_release(
+            tok,
+            eff_owner,
+            eff_repo,
+            eff_tag,
+            bundle,
+            include_public_art=(eff_privacy == "public"),
+        )
+        return {
+            "ok": True,
+            "pack_key": pack_key(cid, pid),
+            "public_key": bundle["public_key"],
+            "release": release_res,
+            "vault": vault_res,
+            "vault_invite": vault_invite,
+            "bundle": bundle,
+        }
+
+    def publish_vault_invite(
+        self,
+        owner: str,
+        vault_repo: str,
+        *,
+        pack_key_str: str = "",
+        read_token: str | None = None,
+    ) -> dict[str, Any]:
+        invite = encode_vault_invite(
+            owner, vault_repo, read_token=read_token, pack_key=pack_key_str
+        )
+        return {"ok": True, "invite_code": invite}
+
+    # ------------------------------------------------------------------
+    # Room Hosting & Invite Codes
+    # ------------------------------------------------------------------
+
+    def _subscribed_required_packs(self) -> list[dict[str, str]]:
+        state = load_state(self.profile)
+        packs: list[dict[str, str]] = []
+        for key, sub in sorted((state.get("subscriptions") or {}).items()):
+            packs.append(
+                {
+                    "pack_key": key,
+                    "source_url": str(sub.get("source_url") or sub.get("source") or ""),
+                    "compat_sha256": str(sub.get("compat_sha256") or ""),
+                    "public_key": str(sub.get("public_key") or ""),
+                }
+            )
+        return packs
+
+    def room_host_start(
+        self,
+        *,
+        port: int = 7911,
+        room_name: str = "EDOPro Custom Room",
+        room_password: str = "",
+        host_creator_id: str = "",
+        host_display_name: str = "",
+        required_packs: list[dict[str, Any]] | None = None,
+        include_subscribed_packs: bool = False,
+        try_upnp: bool = True,
+        host_override: str | None = None,
+        transport_hint_override: str | None = None,
+        edopro_binary: str | Path | None = None,
+        edopro_args: list[str] | None = None,
+        use_quick_tunnel: bool = False,
+    ) -> dict[str, Any]:
+        req_packs = required_packs
+        if req_packs is None and include_subscribed_packs:
+            req_packs = self._subscribed_required_packs()
+
+        status = self.room_manager.start(
+            port=int(port),
+            room_name=room_name,
+            room_password=room_password,
+            host_creator_id=host_creator_id,
+            host_display_name=host_display_name,
+            required_packs=req_packs,
+            try_upnp=try_upnp,
+            host_override=host_override,
+            transport_hint_override=transport_hint_override,
+            edopro_binary=edopro_binary,
+            edopro_args=edopro_args,
+            use_quick_tunnel=use_quick_tunnel,
+        )
+        room_state_path = self.profile / "config" / "studio_room.json"
+        _atomic_write_json(room_state_path, status)
+        return {"ok": True, **status}
+
+    def room_host_stop(self) -> dict[str, Any]:
+        res = self.room_manager.stop()
+        room_state_path = self.profile / "config" / "studio_room.json"
+        if room_state_path.is_file():
+            room_state_path.unlink(missing_ok=True)
+        return res
+
+    def room_status(self, *, probe_port: int | None = None, try_upnp: bool = False) -> dict[str, Any]:
+        st = self.room_manager.status()
+        if not st["active"]:
+            room_state_path = self.profile / "config" / "studio_room.json"
+            if room_state_path.is_file():
+                try:
+                    saved = json.loads(room_state_path.read_text(encoding="utf-8"))
+                    if isinstance(saved, dict):
+                        st["last_persisted"] = saved
+                except (OSError, json.JSONDecodeError):
+                    pass
+        if probe_port is not None:
+            st["discovery"] = discover_best_endpoints(port=int(probe_port), try_upnp=try_upnp)
+        return {"ok": True, **st}
+
+    def room_decode(self, code: str) -> dict[str, Any]:
+        return {"ok": True, "room": decode_room_code(code)}
+
+    # ------------------------------------------------------------------
+    # Safe Art Preview Lookup
+    # ------------------------------------------------------------------
+
+    def resolve_art_preview_bytes(
+        self, pack_ref: str, filename: str, *, fallback: bool = False
+    ) -> tuple[bytes, str] | None:
+        raw_name = Path(filename).name
+        if not _SAFE_FILENAME_RE.match(raw_name):
+            raise ValueError(f"Unsafe art filename: {filename!r}")
+        stem = Path(raw_name).stem
+        cid, pid, canonical_key = _parse_pack_ref(pack_ref)
+        dir_name = pack_dir_name(cid, pid)
+
+        search_roots = [
+            self.workspace_root / dir_name / "pics",
+            self.profile / PACKS_DIR_REL / dir_name / "pics",
+        ]
+        candidates = [raw_name]
+        if stem.isdigit():
+            for ext in _ART_SUFFIXES:
+                alt = f"{stem}{ext}"
+                if alt not in candidates:
+                    candidates.append(alt)
+
+        for root in search_roots:
+            resolved_root = root.resolve()
+            if not resolved_root.is_dir():
+                continue
+            for cand_name in candidates:
+                cand_path = (resolved_root / cand_name).resolve()
+                if not cand_path.is_relative_to(resolved_root):
+                    continue
+                if cand_path.is_file() and cand_path.suffix.lower() in _ART_SUFFIXES:
+                    ctype = "image/jpeg" if cand_path.suffix.lower() in (".jpg", ".jpeg") else "image/png"
+                    return cand_path.read_bytes(), ctype
+
+        if fallback and stem.isdigit():
+            code = int(stem)
+            ws_dir = self.workspace_root / dir_name
+            if (ws_dir / "manifest.json").is_file():
+                for c in self._load_manifest(ws_dir).get("cards", []):
+                    if int(c["passcode"]) == code:
+                        return render_procedural_card_png(c), "image/png"
+            sub = (load_state(self.profile).get("subscriptions") or {}).get(canonical_key)
+            if sub:
+                pdir = self.profile / str(sub.get("repo_path", "")).lstrip("./")
+                for c in _read_cdb_cards(pdir, data_subpath=str(sub.get("data_path") or "")):
+                    if int(c["passcode"]) == code:
+                        return render_procedural_card_png(c), "image/png"
+
+        return None
+
+
+# ======================================================================
+# Local ThreadingHTTPServer (127.0.0.1 only, X-Studio-Token CSRF guard)
+# ======================================================================
+
+
+class StudioHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    """Loopback-only HTTP/IPC server for EDOPro Custom Studio WebView & tools."""
+
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def __init__(
+        self,
+        server_address: tuple[str, int],
+        RequestHandlerClass: type[http.server.BaseHTTPRequestHandler],
+        *,
+        service: StudioService,
+        session_token: str,
+        disable_auth: bool = False,
+        web_dist_dir: Path | None = None,
+    ) -> None:
+        host, port = server_address
+        if host != "127.0.0.1":
+            raise ValueError(f"StudioHTTPServer may bind ONLY to 127.0.0.1, got {host!r}")
+        self.service = service
+        self.session_token = session_token
+        self.disable_auth = disable_auth
+        self.web_dist_dir = (web_dist_dir or _DEFAULT_WEB_DIST).resolve()
+        super().__init__(("127.0.0.1", port), RequestHandlerClass)
+
+    @property
+    def port(self) -> int:
+        return int(self.server_address[1])
+
+    @property
+    def url(self) -> str:
+        return f"http://127.0.0.1:{self.port}"
+
+
+class StudioRequestHandler(http.server.BaseHTTPRequestHandler):
+    """REST + static asset request handler for StudioHTTPServer."""
+
+    protocol_version = "HTTP/1.1"
+    server: StudioHTTPServer  # type: ignore[assignment]
+
+    def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+        return
+
+    def _send_bytes(
+        self,
+        status: int,
+        payload: bytes,
+        content_type: str,
+        *,
+        extra_headers: dict[str, str] | None = None,
+    ) -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(payload)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        if extra_headers:
+            for k, v in extra_headers.items():
+                self.send_header(k, v)
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(payload)
+
+    def _send_json(self, status: int, data: Any) -> None:
+        encoded = (json.dumps(data, ensure_ascii=False) + "\n").encode("utf-8")
+        self._send_bytes(status, encoded, "application/json; charset=utf-8")
+
+    def _read_json_body(self) -> dict[str, Any]:
+        raw_len = self.headers.get("Content-Length")
+        if not raw_len:
+            return {}
+        try:
+            length = int(raw_len)
+        except ValueError as exc:
+            raise ValueError("Invalid Content-Length header") from exc
+        if length <= 0:
+            return {}
+        if length > 32 * 1024 * 1024:
+            raise ValueError("Request body exceeds 32 MiB limit")
+        raw = self.rfile.read(length)
+        if not raw.strip():
+            return {}
+        loaded = json.loads(raw.decode("utf-8"))
+        if not isinstance(loaded, dict):
+            raise ValueError("JSON request body must be an object")
+        return loaded
+
+    def _check_mutation_token(self, query: dict[str, list[str]]) -> bool:
+        if self.server.disable_auth:
+            return True
+        supplied = self.headers.get("X-Studio-Token") or ""
+        if not supplied and "token" in query and query["token"]:
+            supplied = query["token"][0]
+        if not supplied:
+            return False
+        return hmac.compare_digest(supplied, self.server.session_token)
+
+    def _handle_exception(self, exc: Exception) -> None:
+        if isinstance(exc, TrustRequiredError):
+            self._send_json(403, {"ok": False, **exc.to_dict()})
+            return
+        if isinstance(exc, SecurityError):
+            self._send_json(
+                403,
+                {
+                    "ok": False,
+                    "error": exc.reason,
+                    "pack_key": exc.pack_key,
+                    "message": str(exc),
+                },
+            )
+            return
+        if isinstance(exc, (ConflictError, ConflictPromptRequired)):
+            self._send_json(
+                409,
+                {
+                    "ok": False,
+                    "error": "conflict_prompt_required"
+                    if isinstance(exc, ConflictPromptRequired)
+                    else "conflict",
+                    "message": str(exc),
+                    "report": exc.report,
+                },
+            )
+            return
+        if isinstance(exc, (KeyError, FileNotFoundError)):
+            msg = exc.args[0] if isinstance(exc, KeyError) and exc.args else str(exc)
+            self._send_json(404, {"ok": False, "error": "not_found", "message": str(msg)})
+            return
+        if isinstance(exc, PermissionError):
+            self._send_json(403, {"ok": False, "error": "permission_denied", "message": str(exc)})
+            return
+        if isinstance(exc, (ValueError, TypeError, json.JSONDecodeError)):
+            self._send_json(400, {"ok": False, "error": "bad_request", "message": str(exc)})
+            return
+        if isinstance(exc, (GitHubAuthError, GitHubReleaseError, ArtVaultError)):
+            status = getattr(exc, "status", 0)
+            http_status = status if isinstance(status, int) and 400 <= status <= 599 else 502
+            self._send_json(
+                http_status,
+                {"ok": False, "error": type(exc).__name__, "message": str(exc)},
+            )
+            return
+        self._send_json(
+            500,
+            {"ok": False, "error": type(exc).__name__, "message": str(exc)},
+        )
+
+    def _inject_token_meta(self, html_bytes: bytes) -> bytes:
+        text = html_bytes.decode("utf-8", errors="replace")
+        meta_tag = f'<meta name="studio-token" content="{self.server.session_token}">'
+        if 'name="studio-token"' in text:
+            return html_bytes
+        if "<head>" in text:
+            text = text.replace("<head>", f"<head>\n    {meta_tag}", 1)
+        elif "</head>" in text:
+            text = text.replace("</head>", f"    {meta_tag}\n  </head>", 1)
+        else:
+            text = f"{meta_tag}\n{text}"
+        return text.encode("utf-8")
+
+    def _serve_static(self, raw_path: str) -> None:
+        dist_root = self.server.web_dist_dir
+        rel = urllib.parse.unquote(raw_path.lstrip("/"))
+
+        if dist_root.is_dir() and (dist_root / "index.html").is_file():
+            candidate = (dist_root / (rel or "index.html")).resolve()
+            if not candidate.is_relative_to(dist_root):
+                self._send_json(403, {"ok": False, "error": "forbidden", "message": "Invalid path"})
+                return
+            if candidate.is_dir():
+                candidate = (candidate / "index.html").resolve()
+            if not candidate.is_file():
+                # SPA fallback for routes without a file extension
+                if "." not in Path(rel).name:
+                    candidate = (dist_root / "index.html").resolve()
+                else:
+                    self._send_json(404, {"ok": False, "error": "not_found", "message": "Asset not found"})
+                    return
+            data = candidate.read_bytes()
+            ext = candidate.suffix.lower()
+            ctype = _MIME_OVERRIDES.get(ext) or mimetypes.guess_type(candidate.name)[0] or "application/octet-stream"
+            if candidate.name == "index.html":
+                data = self._inject_token_meta(data)
+            self._send_bytes(200, data, ctype)
+            return
+
+        html = (
+            "<!DOCTYPE html>\n"
+            "<html>\n<head>\n  <meta charset=\"utf-8\">\n"
+            f"  <meta name=\"studio-token\" content=\"{self.server.session_token}\">\n"
+            "  <title>EDOPro Custom Studio API</title>\n"
+            "</head>\n<body>\n"
+            "  <h1>EDOPro Custom Studio Local Backend</h1>\n"
+            f"  <p>Version {STUDIO_VERSION} running on {self.server.url}</p>\n"
+            "  <p>Static UI bundle not built at <code>studio/web/dist/</code>; "
+            "JSON API endpoints are active under <code>/api/*</code>.</p>\n"
+            "</body>\n</html>\n"
+        ).encode("utf-8")
+        self._send_bytes(200, html, "text/html; charset=utf-8")
+
+    def do_HEAD(self) -> None:  # noqa: N802
+        self.do_GET()
+
+    def do_GET(self) -> None:  # noqa: N802
+        parsed = urllib.parse.urlsplit(self.path)
+        path = parsed.path
+        query = urllib.parse.parse_qs(parsed.query)
+
+        if not path.startswith("/api/"):
+            self._serve_static(path)
+            return
+
+        try:
+            self._dispatch_get(path, query)
+        except Exception as exc:
+            self._handle_exception(exc)
+
+    def do_POST(self) -> None:  # noqa: N802
+        self._handle_mutation("POST")
+
+    def do_PUT(self) -> None:  # noqa: N802
+        self._handle_mutation("PUT")
+
+    def do_PATCH(self) -> None:  # noqa: N802
+        self._handle_mutation("PATCH")
+
+    def do_DELETE(self) -> None:  # noqa: N802
+        self._handle_mutation("DELETE")
+
+    def _handle_mutation(self, method: str) -> None:
+        parsed = urllib.parse.urlsplit(self.path)
+        path = parsed.path
+        query = urllib.parse.parse_qs(parsed.query)
+
+        if not path.startswith("/api/"):
+            self._send_json(405, {"ok": False, "error": "method_not_allowed"})
+            return
+        if not self._check_mutation_token(query):
+            self._send_json(
+                403,
+                {
+                    "ok": False,
+                    "error": "missing_or_invalid_studio_token",
+                    "message": "Valid X-Studio-Token header or token query parameter required",
+                },
+            )
+            return
+        try:
+            body = self._read_json_body() if method in ("POST", "PUT", "PATCH") else {}
+            self._dispatch_mutation(method, path, query, body)
+        except Exception as exc:
+            self._handle_exception(exc)
+
+    @staticmethod
+    def _q1(query: dict[str, list[str]], key: str, default: str | None = None) -> str | None:
+        vals = query.get(key)
+        return vals[0] if vals else default
+
+    def _dispatch_get(self, path: str, query: dict[str, list[str]]) -> None:
+        svc = self.server.service
+
+        if path == "/api/health":
+            self._send_json(200, {"ok": True, "version": STUDIO_VERSION})
+            return
+
+        if path == "/api/bootstrap":
+            self._send_json(
+                200,
+                {
+                    "ok": True,
+                    "token": self.server.session_token,
+                    "profile": str(svc.profile),
+                    "version": STUDIO_VERSION,
+                    "url": self.server.url,
+                },
+            )
+            return
+
+        if path == "/api/status":
+            self._send_json(200, svc.status())
+            return
+
+        if path == "/api/packs":
+            self._send_json(200, svc.packs_list())
+            return
+
+        if path == "/api/packs/conflicts":
+            self._send_json(
+                200,
+                svc.packs_conflicts(
+                    source=self._q1(query, "source"),
+                    pack_ref=self._q1(query, "pack"),
+                    no_vendor_check=self._q1(query, "no_vendor_check") in ("1", "true"),
+                ),
+            )
+            return
+
+        if path == "/api/packs/info":
+            pack_ref = self._q1(query, "pack") or ""
+            self._send_json(200, svc.packs_info(pack_ref))
+            return
+
+        if path.startswith("/api/packs/") and path.endswith("/info"):
+            pack_ref = urllib.parse.unquote(path[len("/api/packs/") : -len("/info")])
+            self._send_json(200, svc.packs_info(pack_ref))
+            return
+
+        if path == "/api/friends":
+            self._send_json(200, svc.friends_list())
+            return
+
+        if path == "/api/trust":
+            self._send_json(200, svc.trust_list())
+            return
+
+        if path == "/api/replay":
+            self._send_json(200, svc.replay_list())
+            return
+
+        if path == "/api/workspace":
+            self._send_json(200, svc.workspace_list())
+            return
+
+        # /api/workspace/<pack_ref>/cards or /api/workspace/<pack_ref>/mechanics or /api/workspace/<pack_ref>
+        if path.startswith("/api/workspace/"):
+            rest = urllib.parse.unquote(path[len("/api/workspace/") :])
+            if rest.endswith("/cards"):
+                pack_ref = rest[: -len("/cards")]
+                self._send_json(200, svc.list_cards(pack_ref))
+                return
+            m_card = re.fullmatch(r"(.+)/cards/(\d+)", rest)
+            if m_card:
+                self._send_json(200, svc.get_card(m_card.group(1), int(m_card.group(2))))
+                return
+            if rest.endswith("/mechanics"):
+                pack_ref = rest[: -len("/mechanics")]
+                self._send_json(200, svc.mechanics_list(pack_ref))
+                return
+            if rest and "/" not in rest or rest.count("/") == 1:
+                self._send_json(200, svc.workspace_info(rest))
+                return
+
+        if path == "/api/cards":
+            pack_ref = self._q1(query, "pack") or self._q1(query, "pack_key") or ""
+            self._send_json(200, svc.list_cards(pack_ref))
+            return
+
+        if path.startswith("/api/cards/"):
+            code_str = path[len("/api/cards/") :]
+            pack_ref = self._q1(query, "pack") or self._q1(query, "pack_key") or ""
+            self._send_json(200, svc.get_card(pack_ref, code_str))
+            return
+
+        if path == "/api/blocks":
+            self._send_json(
+                200,
+                svc.blocks_list(
+                    category=self._q1(query, "category"),
+                    source_pack=self._q1(query, "source_pack"),
+                    pack_ref=self._q1(query, "pack"),
+                ),
+            )
+            return
+
+        if path.startswith("/api/blocks/"):
+            bid = urllib.parse.unquote(path[len("/api/blocks/") :])
+            self._send_json(200, svc.blocks_export(bid, pack_ref=self._q1(query, "pack")))
+            return
+
+        if path == "/api/mechanics":
+            self._send_json(200, svc.mechanics_list(self._q1(query, "pack")))
+            return
+
+        if path == "/api/publish/auth":
+            check_remote = self._q1(query, "check_remote") in ("1", "true")
+            self._send_json(200, svc.publish_auth_status(check_remote=check_remote))
+            return
+
+        if path == "/api/room/status":
+            probe_port_raw = self._q1(query, "port")
+            probe_port = int(probe_port_raw) if probe_port_raw and probe_port_raw.isdigit() else None
+            self._send_json(200, svc.room_status(probe_port=probe_port))
+            return
+
+        if path == "/api/room/endpoints":
+            port = int(self._q1(query, "port") or "7911")
+            try_upnp = self._q1(query, "try_upnp") not in ("0", "false")
+            self._send_json(200, {"ok": True, **discover_best_endpoints(port=port, try_upnp=try_upnp)})
+            return
+
+        if path.startswith("/api/art/preview/"):
+            tail = urllib.parse.unquote(path[len("/api/art/preview/") :]).lstrip("/")
+            if tail.startswith("workspace/"):
+                tail = tail[len("workspace/") :]
+            parts = [p for p in tail.split("/") if p]
+            if len(parts) == 2:
+                pack_ref, fname = parts[0], parts[1]
+            elif len(parts) == 3:
+                pack_ref, fname = f"{parts[0]}/{parts[1]}", parts[2]
+            else:
+                raise ValueError("Expected /api/art/preview/<pack>/<passcode>.png")
+            fb = self._q1(query, "fallback") in ("1", "true")
+            art = svc.resolve_art_preview_bytes(pack_ref, fname, fallback=fb)
+            if art is None:
+                self._send_json(404, {"ok": False, "error": "not_found", "message": "Artwork not found"})
+                return
+            payload, ctype = art
+            self._send_bytes(200, payload, ctype)
+            return
+
+        self._send_json(404, {"ok": False, "error": "not_found", "message": f"Unknown GET endpoint: {path}"})
+
+    def _dispatch_mutation(
+        self,
+        method: str,
+        path: str,
+        query: dict[str, list[str]],
+        body: dict[str, Any],
+    ) -> None:
+        svc = self.server.service
+
+        if path == "/api/sync" and method == "POST":
+            self._send_json(
+                200,
+                svc.sync(
+                    source=body.get("source"),
+                    creator_id=body.get("creator_id"),
+                    pack_id=body.get("pack_id"),
+                    source_url=body.get("source_url"),
+                    pic_url=body.get("pic_url"),
+                    vault_invite=body.get("vault_invite"),
+                    policy=body.get("policy"),
+                    manual_overrides=body.get("manual_overrides"),
+                    allow_unsigned=bool(body.get("allow_unsigned", True)),
+                    native_git=bool(body.get("native_git", False)),
+                    no_vendor_check=bool(body.get("no_vendor_check", False)),
+                ),
+            )
+            return
+
+        if path == "/api/rollback" and method == "POST":
+            self._send_json(200, svc.rollback())
+            return
+
+        if path == "/api/packs/subscribe" and method == "POST":
+            source = body.get("source")
+            if not isinstance(source, str) or not source.strip():
+                raise ValueError("source is required")
+            self._send_json(
+                200,
+                svc.packs_subscribe(
+                    source,
+                    creator_id=body.get("creator_id"),
+                    pack_id=body.get("pack_id"),
+                    source_url=body.get("source_url"),
+                    pic_url=body.get("pic_url"),
+                    vault_invite=body.get("vault_invite"),
+                    policy=body.get("policy"),
+                    manual_overrides=body.get("manual_overrides"),
+                    allow_unsigned=bool(body.get("allow_unsigned", True)),
+                    native_git=bool(body.get("native_git", False)),
+                    no_vendor_check=bool(body.get("no_vendor_check", False)),
+                ),
+            )
+            return
+
+        if path == "/api/packs/unsubscribe" and method == "POST":
+            pack_ref = str(body.get("pack_key") or body.get("pack") or "")
+            self._send_json(
+                200,
+                svc.packs_unsubscribe(pack_ref, remove_files=bool(body.get("remove_files", True))),
+            )
+            return
+
+        if path.startswith("/api/packs/") and method == "DELETE":
+            pack_ref = urllib.parse.unquote(path[len("/api/packs/") :])
+            self._send_json(
+                200,
+                svc.packs_unsubscribe(pack_ref, remove_files=self._q1(query, "keep_files") not in ("1", "true")),
+            )
+            return
+
+        if path == "/api/packs/conflicts" and method == "POST":
+            self._send_json(
+                200,
+                svc.packs_conflicts(
+                    source=body.get("source"),
+                    pack_ref=body.get("pack_key") or body.get("pack"),
+                    no_vendor_check=bool(body.get("no_vendor_check", False)),
+                ),
+            )
+            return
+
+        if path == "/api/packs/policy" and method in ("POST", "PUT"):
+            self._send_json(
+                200,
+                svc.packs_set_policy(
+                    str(body.get("policy") or ""),
+                    manual_overrides=body.get("manual_overrides"),
+                    pack_key_str=body.get("pack_key"),
+                ),
+            )
+            return
+
+        if path == "/api/friends" and method == "POST":
+            self._send_json(
+                200,
+                svc.friends_add(
+                    str(body.get("friend_id") or ""),
+                    str(body.get("source") or ""),
+                    pic_url=body.get("pic_url"),
+                    note=str(body.get("note") or ""),
+                ),
+            )
+            return
+
+        if path.startswith("/api/friends/") and method == "DELETE":
+            fid = urllib.parse.unquote(path[len("/api/friends/") :])
+            self._send_json(200, svc.friends_remove(fid))
+            return
+
+        if path == "/api/friends/import" and method == "POST":
+            self._send_json(200, svc.friends_import(str(body.get("path_or_url") or "")))
+            return
+
+        if path == "/api/friends/vault" and method == "POST":
+            self._send_json(
+                200,
+                svc.friends_import_vault(
+                    str(body.get("invite_code") or ""),
+                    pack_key_override=body.get("pack_key"),
+                ),
+            )
+            return
+
+        if path == "/api/trust" and method == "POST":
+            self._send_json(
+                200,
+                svc.trust_add(
+                    str(body.get("creator_id") or ""),
+                    display_name=str(body.get("display_name") or ""),
+                    note=str(body.get("note") or ""),
+                ),
+            )
+            return
+
+        if path.startswith("/api/trust/") and method == "DELETE":
+            cid = urllib.parse.unquote(path[len("/api/trust/") :])
+            self._send_json(200, svc.trust_remove(cid))
+            return
+
+        if path == "/api/match-temp/stage" and method == "POST":
+            source = str(body.get("source") or "")
+            match_id = str(body.get("match_id") or "")
+            self._send_json(
+                200,
+                svc.match_temp_stage(
+                    source,
+                    match_id,
+                    allow_untrusted=bool(body.get("allow_untrusted", False)),
+                    allow_unsigned=bool(body.get("allow_unsigned", True)),
+                    creator_id=body.get("creator_id"),
+                    pack_id=body.get("pack_id"),
+                    vault_invite=body.get("vault_invite"),
+                    no_vendor_check=bool(body.get("no_vendor_check", False)),
+                ),
+            )
+            return
+
+        if path == "/api/match-temp/promote" and method == "POST":
+            self._send_json(
+                200,
+                svc.match_temp_promote(
+                    str(body.get("match_id") or ""),
+                    str(body.get("pack_key") or ""),
+                    no_vendor_check=bool(body.get("no_vendor_check", False)),
+                ),
+            )
+            return
+
+        if path == "/api/match-temp/purge" and method == "POST":
+            self._send_json(
+                200,
+                svc.match_temp_purge(
+                    match_id=body.get("match_id"),
+                    max_age_seconds=body.get("max_age_seconds"),
+                ),
+            )
+            return
+
+        if path == "/api/replay/archive" and method == "POST":
+            self._send_json(
+                200,
+                svc.replay_archive(
+                    str(body.get("match_id") or ""),
+                    str(body.get("replay_path") or ""),
+                ),
+            )
+            return
+
+        if path == "/api/replay/extract" and method == "POST":
+            self._send_json(200, svc.replay_extract(str(body.get("replay_path") or "")))
+            return
+
+        if path == "/api/replay/cleanup" and method == "POST":
+            self._send_json(200, svc.replay_cleanup(body.get("replay_path")))
+            return
+
+        if path == "/api/workspace/init" and method == "POST":
+            self._send_json(
+                200,
+                svc.workspace_init(
+                    str(body.get("creator_id") or ""),
+                    str(body.get("pack_id") or ""),
+                    display_name=body.get("display_name"),
+                    pack_version=str(body.get("pack_version") or "1.0.0"),
+                    source_url=str(body.get("source_url") or ""),
+                    art_privacy=str(body.get("art_privacy") or "public"),
+                    art_fallback_mode=str(body.get("art_fallback_mode") or "procedural"),
+                ),
+            )
+            return
+
+        if path.startswith("/api/workspace/"):
+            rest = urllib.parse.unquote(path[len("/api/workspace/") :])
+            if rest.endswith("/build") and method == "POST":
+                pack_ref = rest[: -len("/build")]
+                self._send_json(200, svc.build_workspace_pack(pack_ref))
+                return
+            if rest.endswith("/refresh") and method == "POST":
+                pack_ref = rest[: -len("/refresh")]
+                self._send_json(
+                    200,
+                    svc.refresh_local(
+                        pack_ref,
+                        no_vendor_check=bool(body.get("no_vendor_check", False)),
+                    ),
+                )
+                return
+            if rest.endswith("/cards") and method == "POST":
+                pack_ref = rest[: -len("/cards")]
+                card_payload = body.get("card") if isinstance(body.get("card"), dict) else body
+                self._send_json(
+                    200,
+                    svc.create_card(pack_ref, card_payload, lua_source=body.get("lua_source")),
+                )
+                return
+            m_card = re.fullmatch(r"(.+)/cards/(\d+)", rest)
+            if m_card:
+                pack_ref, code_str = m_card.group(1), m_card.group(2)
+                if method in ("PUT", "PATCH"):
+                    updates = body.get("card") if isinstance(body.get("card"), dict) else body
+                    self._send_json(
+                        200,
+                        svc.update_card(pack_ref, int(code_str), updates, lua_source=body.get("lua_source")),
+                    )
+                    return
+                if method == "DELETE":
+                    self._send_json(200, svc.delete_card(pack_ref, int(code_str)))
+                    return
+            if rest.endswith("/mechanics") and method in ("POST", "PUT"):
+                pack_ref = rest[: -len("/mechanics")]
+                mech = body.get("mechanics") if isinstance(body.get("mechanics"), dict) else body
+                self._send_json(200, svc.mechanics_save(pack_ref, mech))
+                return
+
+        if path == "/api/cards" and method == "POST":
+            pack_ref = str(body.get("pack") or body.get("pack_key") or self._q1(query, "pack") or "")
+            card_payload = body.get("card") if isinstance(body.get("card"), dict) else {
+                k: v for k, v in body.items() if k not in ("pack", "pack_key", "lua_source")
+            }
+            self._send_json(
+                200,
+                svc.create_card(pack_ref, card_payload, lua_source=body.get("lua_source")),
+            )
+            return
+
+        if path == "/api/cards/import-art" and method == "POST":
+            pack_ref = str(body.get("pack") or body.get("pack_key") or "")
+            passcode = body.get("passcode")
+            self._send_json(
+                200,
+                svc.import_art(
+                    pack_ref,
+                    passcode,
+                    src_path=body.get("src_path"),
+                    image_base64=body.get("image_base64"),
+                    filename=body.get("filename"),
+                ),
+            )
+            return
+
+        if path == "/api/cards/render-fallback" and method == "POST":
+            pack_ref = str(body.get("pack") or body.get("pack_key") or "")
+            passcode = body.get("passcode")
+            self._send_json(200, svc.render_fallback(pack_ref, passcode))
+            return
+
+        if path == "/api/cards/verify" and method == "POST":
+            self._send_json(
+                200,
+                svc.verify_card(
+                    pack_ref=body.get("pack") or body.get("pack_key"),
+                    passcode=body.get("passcode"),
+                    card_data=body.get("card"),
+                    lua_source=body.get("lua_source"),
+                    visual_program=body.get("visual_program"),
+                ),
+            )
+            return
+
+        if path.startswith("/api/cards/"):
+            code_str = path[len("/api/cards/") :]
+            pack_ref = str(body.get("pack") or body.get("pack_key") or self._q1(query, "pack") or "")
+            if method in ("PUT", "PATCH"):
+                updates = body.get("card") if isinstance(body.get("card"), dict) else {
+                    k: v for k, v in body.items() if k not in ("pack", "pack_key", "lua_source")
+                }
+                self._send_json(
+                    200,
+                    svc.update_card(pack_ref, code_str, updates, lua_source=body.get("lua_source")),
+                )
+                return
+            if method == "DELETE":
+                self._send_json(200, svc.delete_card(pack_ref, code_str))
+                return
+
+        if path == "/api/blocks" and method == "POST":
+            pack_ref = str(body.get("pack") or body.get("pack_key") or self._q1(query, "pack") or "")
+            blk = body.get("block") if isinstance(body.get("block"), dict) else {
+                k: v for k, v in body.items() if k not in ("pack", "pack_key")
+            }
+            self._send_json(200, svc.blocks_create(pack_ref, blk))
+            return
+
+        if path == "/api/visual/compile" and method == "POST":
+            prog = body.get("program") if isinstance(body.get("program"), dict) else body
+            self._send_json(
+                200,
+                svc.visual_to_lua(
+                    prog,
+                    pack_ref=body.get("pack") or body.get("pack_key") or self._q1(query, "pack"),
+                ),
+            )
+            return
+
+        if path == "/api/visual/parse" and method == "POST":
+            lua_src = str(body.get("lua") or body.get("lua_source") or "")
+            self._send_json(
+                200,
+                svc.visual_from_lua(
+                    lua_src,
+                    passcode=int(body.get("passcode") or 0),
+                    name=str(body.get("name") or ""),
+                    pack_ref=body.get("pack") or body.get("pack_key") or self._q1(query, "pack"),
+                ),
+            )
+            return
+
+        if path == "/api/visual/roundtrip" and method == "POST":
+            self._send_json(
+                200,
+                svc.visual_roundtrip(
+                    program=body.get("program"),
+                    lua_source=body.get("lua") or body.get("lua_source"),
+                    passcode=int(body.get("passcode") or 0),
+                    name=str(body.get("name") or ""),
+                    pack_ref=body.get("pack") or body.get("pack_key") or self._q1(query, "pack"),
+                ),
+            )
+            return
+
+        if path == "/api/mechanics" and method in ("POST", "PUT"):
+            pack_ref = str(body.get("pack") or body.get("pack_key") or self._q1(query, "pack") or "")
+            mech = body.get("mechanics") if isinstance(body.get("mechanics"), dict) else {
+                k: v for k, v in body.items() if k not in ("pack", "pack_key")
+            }
+            self._send_json(200, svc.mechanics_save(pack_ref, mech))
+            return
+
+        if path == "/api/publish/auth/start" and method == "POST":
+            self._send_json(
+                200,
+                svc.publish_auth_start(
+                    client_id=body.get("client_id"),
+                    scopes=str(body.get("scopes") or "repo"),
+                ),
+            )
+            return
+
+        if path == "/api/publish/auth/poll" and method == "POST":
+            self._send_json(
+                200,
+                svc.publish_auth_poll(
+                    str(body.get("device_code") or ""),
+                    client_id=body.get("client_id"),
+                ),
+            )
+            return
+
+        if path == "/api/publish/auth/logout" and method == "POST":
+            self._send_json(200, svc.publish_logout())
+            return
+
+        if path == "/api/publish/release" and method == "POST":
+            pack_ref = str(body.get("pack") or body.get("pack_key") or "")
+            self._send_json(
+                200,
+                svc.publish_pack(
+                    pack_ref,
+                    owner=body.get("owner"),
+                    repo_name=body.get("repo_name"),
+                    tag=body.get("tag"),
+                    pack_version=body.get("pack_version"),
+                    art_privacy=body.get("art_privacy"),
+                    vault_repo=body.get("vault_repo"),
+                    token=body.get("token"),
+                    dry_run=bool(body.get("dry_run", False)),
+                ),
+            )
+            return
+
+        if path == "/api/publish/vault-invite" and method == "POST":
+            self._send_json(
+                200,
+                svc.publish_vault_invite(
+                    str(body.get("owner") or ""),
+                    str(body.get("vault_repo") or ""),
+                    pack_key_str=str(body.get("pack_key") or ""),
+                    read_token=body.get("read_token"),
+                ),
+            )
+            return
+
+        if path == "/api/room/host" and method == "POST":
+            self._send_json(
+                200,
+                svc.room_host_start(
+                    port=int(body.get("port") or 7911),
+                    room_name=str(body.get("room_name") or "EDOPro Custom Room"),
+                    room_password=str(body.get("room_password") or ""),
+                    host_creator_id=str(body.get("host_creator_id") or ""),
+                    host_display_name=str(body.get("host_display_name") or ""),
+                    required_packs=body.get("required_packs"),
+                    include_subscribed_packs=bool(body.get("include_subscribed_packs", False)),
+                    try_upnp=bool(body.get("try_upnp", True)),
+                    host_override=body.get("host_override"),
+                    transport_hint_override=body.get("transport_hint_override"),
+                    use_quick_tunnel=bool(body.get("use_quick_tunnel", False)),
+                ),
+            )
+            return
+
+        if path == "/api/room/stop" and method == "POST":
+            self._send_json(200, svc.room_host_stop())
+            return
+
+        if path == "/api/room/decode" and method == "POST":
+            self._send_json(200, svc.room_decode(str(body.get("code") or "")))
+            return
+
+        self._send_json(404, {"ok": False, "error": "not_found", "message": f"Unknown {method} endpoint: {path}"})
+
+
+def create_studio_server(
+    profile: Path | str | None = None,
+    vendor_dir: Path | str | None = None,
+    *,
+    port: int = 0,
+    session_token: str | None = None,
+    disable_auth: bool = False,
+    web_dist_dir: Path | str | None = None,
+) -> StudioHTTPServer:
+    """Create a loopback-only StudioHTTPServer ready to serve requests."""
+    service = StudioService(profile=profile, vendor_dir=vendor_dir)
+    token = session_token or secrets.token_urlsafe(24)
+    dist_path = Path(web_dist_dir).expanduser() if web_dist_dir is not None else _DEFAULT_WEB_DIST
+    return StudioHTTPServer(
+        ("127.0.0.1", int(port)),
+        StudioRequestHandler,
+        service=service,
+        session_token=token,
+        disable_auth=disable_auth,
+        web_dist_dir=dist_path,
+    )
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="EDOPro Custom Studio Local HTTP/IPC Server")
+    parser.add_argument("--profile", default=str(DEFAULT_PROFILE), help="EDOPro profile directory")
+    parser.add_argument("--vendor-dir", default=None, help="Optional ROES vendor directory")
+    parser.add_argument("--port", type=int, default=0, help="Loopback TCP port (default: 0 ephemeral)")
+    parser.add_argument("--token", default=None, help="Explicit session token (default: random)")
+    parser.add_argument("--web-dist", default=None, help="Static web bundle directory")
+    parser.add_argument(
+        "--print-ready-json",
+        action="store_true",
+        help="Print ready JSON line with url/token/port to stdout when listening",
+    )
+    args = parser.parse_args(argv)
+
+    server = create_studio_server(
+        profile=args.profile,
+        vendor_dir=args.vendor_dir,
+        port=args.port,
+        session_token=args.token,
+        web_dist_dir=args.web_dist,
+    )
+    ready_payload = {
+        "ok": True,
+        "url": server.url,
+        "token": server.session_token,
+        "port": server.port,
+        "profile": str(server.service.profile),
+    }
+    if args.print_ready_json:
+        print(json.dumps(ready_payload), flush=True)
+    else:
+        print(f"EDOPro Custom Studio server listening on {server.url}", flush=True)
+
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.service.room_host_stop()
+        server.server_close()
+    return 0
+
+
+__all__ = [
+    "StudioHTTPServer",
+    "StudioRequestHandler",
+    "StudioService",
+    "create_studio_server",
+    "main",
+]
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
