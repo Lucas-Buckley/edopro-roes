@@ -1,5 +1,7 @@
 #include "game_config.h"
 #include "utils.h"
+#include <algorithm>
+#include <unordered_set>
 #include <IImage.h>
 #include <IGUIImage.h>
 #include <IVideoDriver.h>
@@ -460,6 +462,15 @@ void ImageManager::LoadPic() {
 		lck.unlock();
 		auto load_status = LoadCardTexture(loaded.code, loaded.type, loaded.reference_width, loaded.reference_height, loaded.timestamp, loaded.reference_timestamp);
 		lck.lock();
+		if(loaded.timestamp != loaded.reference_timestamp.load()) {
+			if(load_status.texture)
+				load_status.texture->drop();
+			if(!stop_threads) {
+				to_load.emplace_front(loaded.code, loaded.type, loaded.index, loaded.reference_width, loaded.reference_height, loaded.reference_timestamp.load(), loaded.reference_timestamp);
+				cv_load.notify_one();
+			}
+			continue;
+		}
 		loaded_pics[loaded.index].push_front(std::move(load_status));
 	}
 }
@@ -475,6 +486,61 @@ void ImageManager::ClearCachedTextures() {
 		to_load.clear();
 	}
 	cv_clear.notify_one();
+}
+void ImageManager::InvalidateCardTextures(const std::vector<uint32_t>& codes) {
+	if(codes.empty())
+		return;
+	std::unordered_set<uint32_t> target_codes(codes.begin(), codes.end());
+	++timestamp_id;
+	bool moved_to_clear = false;
+	{
+		std::lock_guard<epro::mutex> lck(obj_clear_lock);
+		{
+			std::lock_guard<epro::mutex> lck2(pic_load);
+			std::deque<load_parameter> kept;
+			for(const auto& param : to_load) {
+				if(target_codes.find(param.code) == target_codes.end())
+					kept.push_back(param);
+			}
+			to_load.swap(kept);
+			for(auto& queue : loaded_pics) {
+				for(auto it = queue.begin(); it != queue.end();) {
+					if(target_codes.find(it->code) != target_codes.end()) {
+						to_clear.push_back(std::move(*it));
+						it = queue.erase(it);
+						moved_to_clear = true;
+					} else {
+						++it;
+					}
+				}
+			}
+		}
+	}
+	if(moved_to_clear)
+		cv_clear.notify_one();
+
+	auto invalidate_map = [&](texture_map& map) {
+		for(const uint32_t code : target_codes) {
+			auto it = map.find(code);
+			if(it != map.end()) {
+				if(driver && it->second.texture)
+					driver->removeTexture(it->second.texture);
+				map.erase(it);
+			}
+		}
+	};
+	invalidate_map(tMap[0]);
+	invalidate_map(tMap[1]);
+	invalidate_map(tThumb);
+
+	for(const uint32_t code : target_codes) {
+		auto it = tFields.find(code);
+		if(it != tFields.end()) {
+			if(driver && it->second)
+				driver->removeTexture(it->second);
+			tFields.erase(it);
+		}
+	}
 }
 // function by Warr1024, from https://github.com/minetest/minetest/issues/2419 , modified
 bool ImageManager::imageScaleNNAA(irr::video::IImage* src, irr::video::IImage* dest, chrono_time timestamp_id, const std::atomic<chrono_time>& source_timestamp_id) {

@@ -8,6 +8,7 @@
 #include <map>
 #include <atomic>
 #include <queue>
+#include <vector>
 #include "epro_mutex.h"
 #include "epro_condition_variable.h"
 #include "epro_thread.h"
@@ -87,6 +88,7 @@ public:
 	void ClearTexture(bool resize = false);
 	void RefreshCachedTextures();
 	void ClearCachedTextures();
+	void InvalidateCardTextures(const std::vector<uint32_t>& codes);
 	static bool imageScaleNNAA(irr::video::IImage* src, irr::video::IImage* dest, chrono_time timestamp_id, const std::atomic<chrono_time>& source_timestamp_id);
 	irr::video::IImage* GetScaledImage(irr::video::IImage* srcimg, int width, int height, chrono_time timestamp_id, const std::atomic<chrono_time>& source_timestamp_id);
 	irr::video::IImage* GetScaledImageFromFile(const irr::io::path& file, int width, int height);

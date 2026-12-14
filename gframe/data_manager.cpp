@@ -764,4 +764,250 @@ bool DataManager::deck_sort_passcode_descending(const CardDataC* p1, const CardD
 	return p1->code < p2->code;
 }
 
+namespace {
+std::string TrimAsciiWhitespace(std::string_view sv) {
+	while(!sv.empty() && (sv.front() == ' ' || sv.front() == '\t' || sv.front() == '\r' || sv.front() == '\n'))
+		sv.remove_prefix(1);
+	while(!sv.empty() && (sv.back() == ' ' || sv.back() == '\t' || sv.back() == '\r' || sv.back() == '\n'))
+		sv.remove_suffix(1);
+	return std::string(sv);
+}
+
+bool ParseJsonPasscode(const nlohmann::json& val, uint32_t& out_code) {
+	if(val.is_number_unsigned()) {
+		const auto v = val.get<uint64_t>();
+		if(v > 0 && v <= UINT32_MAX) {
+			out_code = static_cast<uint32_t>(v);
+			return true;
+		}
+		return false;
+	}
+	if(val.is_number_integer()) {
+		const auto v = val.get<int64_t>();
+		if(v > 0 && v <= UINT32_MAX) {
+			out_code = static_cast<uint32_t>(v);
+			return true;
+		}
+		return false;
+	}
+	if(val.is_string()) {
+		try {
+			const auto s = TrimAsciiWhitespace(val.get<std::string>());
+			if(s.empty())
+				return false;
+			size_t idx = 0;
+			const unsigned long parsed = std::stoul(s, &idx, 0);
+			if(idx == s.size() && parsed > 0 && parsed <= UINT32_MAX) {
+				out_code = static_cast<uint32_t>(parsed);
+				return true;
+			}
+		} catch(...) {}
+	}
+	return false;
+}
+
+std::string ReadJsonStringField(const nlohmann::json& obj, const char* key) {
+	if(!obj.is_object())
+		return {};
+	auto it = obj.find(key);
+	if(it != obj.end() && it->is_string())
+		return TrimAsciiWhitespace(it->get<std::string>());
+	return {};
+}
+
+CardCreatorMeta NormalizeCreatorMeta(CardCreatorMeta meta) {
+	if(meta.pack_key.empty() && !meta.creator_id.empty() && !meta.pack_id.empty())
+		meta.pack_key = meta.creator_id + "/" + meta.pack_id;
+	return meta;
+}
+} // namespace
+
+void DataManager::RegisterPackCardMeta(uint32_t code, const CardCreatorMeta& meta) {
+	if(code == 0)
+		return;
+	auto normalized = NormalizeCreatorMeta(meta);
+	std::lock_guard<epro::mutex> lck(creator_meta_mutex);
+	creator_metadata[code] = std::move(normalized);
+}
+
+void DataManager::LoadCreatorMetadataFromPackJson(const epro::path_string& pack_json_path, bool is_temporary) {
+	FileStream pack_file{ pack_json_path, FileStream::in };
+	if(pack_file.fail())
+		return;
+	nlohmann::json root;
+	try {
+		pack_file >> root;
+	} catch(const std::exception& e) {
+		ErrorLog("Failed to load pack metadata json \"{}\": {}", Utils::ToUTF8IfNeeded(pack_json_path), e.what());
+		return;
+	}
+	if(!root.is_object())
+		return;
+
+	CardCreatorMeta base_meta;
+	base_meta.creator_id = ReadJsonStringField(root, "creator_id");
+	base_meta.pack_id = ReadJsonStringField(root, "pack_id");
+	base_meta.pack_key = ReadJsonStringField(root, "pack_key");
+	base_meta.source_url = ReadJsonStringField(root, "source_url");
+	base_meta.is_temporary = is_temporary;
+	base_meta = NormalizeCreatorMeta(std::move(base_meta));
+
+	std::vector<std::pair<uint32_t, CardCreatorMeta>> parsed_entries;
+
+	if(auto it = root.find("passcodes"); it != root.end() && it->is_array()) {
+		for(const auto& item : *it) {
+			uint32_t code = 0;
+			if(ParseJsonPasscode(item, code))
+				parsed_entries.emplace_back(code, base_meta);
+		}
+	}
+
+	auto extract_entry_meta = [&](const nlohmann::json& obj, const CardCreatorMeta& fallback) {
+		CardCreatorMeta m = fallback;
+		auto apply_from = [&](const nlohmann::json& src) {
+			if(!src.is_object())
+				return;
+			if(auto v = ReadJsonStringField(src, "creator_id"); !v.empty())
+				m.creator_id = std::move(v);
+			if(auto v = ReadJsonStringField(src, "pack_id"); !v.empty())
+				m.pack_id = std::move(v);
+			if(auto v = ReadJsonStringField(src, "pack_key"); !v.empty())
+				m.pack_key = std::move(v);
+			if(auto v = ReadJsonStringField(src, "source_url"); !v.empty())
+				m.source_url = std::move(v);
+		};
+		apply_from(obj);
+		if(auto cit = obj.find("creator"); cit != obj.end() && cit->is_object())
+			apply_from(*cit);
+		m.is_temporary = is_temporary;
+		return NormalizeCreatorMeta(std::move(m));
+	};
+
+	if(auto it = root.find("cards"); it != root.end()) {
+		if(it->is_array()) {
+			for(const auto& item : *it) {
+				if(!item.is_object())
+					continue;
+				uint32_t code = 0;
+				bool has_code = false;
+				for(const char* key : { "passcode", "id", "code" }) {
+					if(auto cit = item.find(key); cit != item.end() && ParseJsonPasscode(*cit, code)) {
+						has_code = true;
+						break;
+					}
+				}
+				if(has_code)
+					parsed_entries.emplace_back(code, extract_entry_meta(item, base_meta));
+			}
+		} else if(it->is_object()) {
+			for(auto cit = it->begin(); cit != it->end(); ++cit) {
+				uint32_t code = 0;
+				bool has_code = false;
+				if(cit.value().is_object()) {
+					for(const char* key : { "passcode", "id", "code" }) {
+						if(auto kid = cit.value().find(key); kid != cit.value().end() && ParseJsonPasscode(*kid, code)) {
+							has_code = true;
+							break;
+						}
+					}
+				}
+				if(!has_code)
+					has_code = ParseJsonPasscode(nlohmann::json(cit.key()), code);
+				if(has_code)
+					parsed_entries.emplace_back(code, extract_entry_meta(cit.value(), base_meta));
+			}
+		}
+	}
+
+	if(auto it = root.find("packs"); it != root.end() && it->is_array()) {
+		for(const auto& pack_obj : *it) {
+			if(!pack_obj.is_object())
+				continue;
+			CardCreatorMeta pmeta = extract_entry_meta(pack_obj, base_meta);
+			if(auto pit = pack_obj.find("passcodes"); pit != pack_obj.end() && pit->is_array()) {
+				for(const auto& item : *pit) {
+					uint32_t code = 0;
+					if(ParseJsonPasscode(item, code))
+						parsed_entries.emplace_back(code, pmeta);
+				}
+			}
+		}
+	}
+
+	if(parsed_entries.empty())
+		return;
+
+	std::lock_guard<epro::mutex> lck(creator_meta_mutex);
+	for(auto& [code, meta] : parsed_entries)
+		creator_metadata[code] = std::move(meta);
+}
+
+void DataManager::ClearTemporaryCreatorMetadata() {
+	std::lock_guard<epro::mutex> lck(creator_meta_mutex);
+	for(auto it = creator_metadata.begin(); it != creator_metadata.end();) {
+		if(it->second.is_temporary)
+			it = creator_metadata.erase(it);
+		else
+			++it;
+	}
+}
+
+bool DataManager::GetCardCreatorMeta(uint32_t code, CardCreatorMeta& out) const {
+	if(code == 0)
+		return false;
+	{
+		std::lock_guard<epro::mutex> lck(creator_meta_mutex);
+		auto it = creator_metadata.find(code);
+		if(it != creator_metadata.end()) {
+			out = it->second;
+			return true;
+		}
+	}
+
+	auto card_it = cards.find(code);
+	if(card_it == cards.end())
+		return false;
+	const auto& desc_w = card_it->second.GetStrings().text;
+	if(desc_w.empty())
+		return false;
+
+	const std::string desc = Utils::ToUTF8IfNeeded(desc_w);
+	CardCreatorMeta parsed;
+
+	auto extract_bracket_field = [&](std::string_view tag) -> std::string {
+		size_t pos = desc.find(tag);
+		if(pos == std::string::npos)
+			return {};
+		pos += tag.size();
+		const size_t end = desc.find(']', pos);
+		const size_t newline = desc.find_first_of("\r\n", pos);
+		if(end == std::string::npos || (newline != std::string::npos && newline < end))
+			return {};
+		return TrimAsciiWhitespace(std::string_view(desc).substr(pos, end - pos));
+	};
+
+	const std::string creator_field = extract_bracket_field("[Creator:");
+	if(!creator_field.empty()) {
+		const size_t pipe_pos = creator_field.find('|');
+		if(pipe_pos != std::string::npos) {
+			parsed.creator_id = TrimAsciiWhitespace(std::string_view(creator_field).substr(0, pipe_pos));
+			std::string right = TrimAsciiWhitespace(std::string_view(creator_field).substr(pipe_pos + 1));
+			constexpr std::string_view pack_prefix = "Pack:";
+			if(right.size() >= pack_prefix.size() && right.compare(0, pack_prefix.size(), pack_prefix) == 0)
+				right = TrimAsciiWhitespace(std::string_view(right).substr(pack_prefix.size()));
+			parsed.pack_id = std::move(right);
+		} else {
+			parsed.creator_id = creator_field;
+		}
+	}
+
+	parsed.source_url = extract_bracket_field("[Source:");
+	parsed = NormalizeCreatorMeta(std::move(parsed));
+	if(parsed.creator_id.empty() && parsed.source_url.empty())
+		return false;
+
+	out = std::move(parsed);
+	return true;
+}
+
 }

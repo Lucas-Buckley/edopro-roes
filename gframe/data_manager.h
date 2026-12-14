@@ -4,7 +4,9 @@
 #include <unordered_map>
 #include <cstdint>
 #include <memory>
+#include <string>
 #include "common.h"
+#include "epro_mutex.h"
 #include "text_types.h"
 #include "utils.h"
 
@@ -129,6 +131,14 @@ public:
 	CardString* _locale_strings = nullptr;
 };
 
+struct CardCreatorMeta {
+	std::string creator_id;
+	std::string pack_id;
+	std::string pack_key;
+	std::string source_url;
+	bool is_temporary{false};
+};
+
 class DataManager {
 public:
 	DataManager();
@@ -147,6 +157,10 @@ public:
 	bool LoadLocaleStrings(const epro::path_string& file);
 	bool LoadIdsMapping(const epro::path_string& file);
 	void ClearLocaleStrings();
+	void RegisterPackCardMeta(uint32_t code, const CardCreatorMeta& meta);
+	void LoadCreatorMetadataFromPackJson(const epro::path_string& pack_json_path, bool is_temporary = false);
+	void ClearTemporaryCreatorMetadata();
+	bool GetCardCreatorMeta(uint32_t code, CardCreatorMeta& out) const;
 	const CardDataC* GetCardData(uint32_t code) const;
 	const CardDataC* GetMappedCardData(uint32_t code) const;
 	epro::wstringview GetName(uint32_t code) const;
@@ -241,6 +255,8 @@ private:
 	LocaleStringHelper _sysStrings;
 	std::string cur_database;
 	std::map<uint32_t, uint32_t> mapped_ids;
+	mutable epro::mutex creator_meta_mutex;
+	std::unordered_map<uint32_t, CardCreatorMeta> creator_metadata;
 };
 
 extern DataManager* gDataManager;

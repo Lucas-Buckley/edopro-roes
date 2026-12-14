@@ -28,6 +28,8 @@
 #include "address.h"
 #include "fmt.h"
 #include "localtime.h"
+#include "studio_bridge.h"
+#include "studio_webview.h"
 
 namespace ygo {
 
@@ -545,6 +547,25 @@ bool MenuHandler::OnEvent(const irr::SEvent& event) {
 				}
 				mainGame->HideElement(mainGame->wMainMenu);
 				mainGame->deckBuilder.Initialize();
+				break;
+			}
+			case BUTTON_CUSTOM_STUDIO: {
+				if(!gStudioBridge)
+					gStudioBridge = new StudioBridge();
+				if(StudioBridge::FindStudioRoot().empty()) {
+					mainGame->PopupMessage(L"EDOPro Custom Studio runtime was not found. Make sure the studio folder is present.", L"Custom Card Studio");
+					break;
+				}
+				int studio_port = 0;
+				std::string studio_url;
+				std::string studio_token;
+				if(!gStudioBridge->EnsureStudioServerRunning(studio_port, studio_url, studio_token)) {
+					mainGame->PopupMessage(L"Failed to start the EDOPro Custom Studio server. Make sure Python 3 is available.", L"Custom Card Studio");
+					break;
+				}
+				if(!StudioWebView::Open(studio_url, "EDOPro Custom Studio")) {
+					mainGame->PopupMessage(L"Failed to open the EDOPro Custom Studio web view.", L"Custom Card Studio");
+				}
 				break;
 			}
 			case BUTTON_MSG_OK: {

@@ -6,6 +6,7 @@
 #include "game.h"
 #include "single_mode.h"
 #include "sound_manager.h"
+#include "match_trust_ui.h"
 
 namespace ygo {
 
@@ -45,8 +46,21 @@ bool ReplayMode::StartReplay(int skipturn, bool is_yrp) {
 			cur_yrp = cur_replay.yrp.get();
 		if(!cur_yrp)
 			return false;
+	}
+	{
+		epro::path_string replay_path = cur_replay.GetReplayName();
+		if(!replay_path.empty()) {
+			if(!Utils::FileExists(replay_path)) {
+				const epro::path_string candidate = Replay::GetReplayFilePath(replay_path);
+				if(Utils::FileExists(candidate))
+					replay_path = candidate;
+			}
+			MatchTrustUI::LoadReplayCustomCards(replay_path);
+		}
+	}
+	if(is_yrp)
 		replay_thread = epro::thread(OldReplayThread);
-	} else
+	else
 		replay_thread = epro::thread(ReplayThread);
 	return true;
 }
@@ -56,8 +70,10 @@ void ReplayMode::StopReplay(bool is_exiting) {
 	is_closing = is_exiting;
 	exit_pending = true;
 	mainGame->actionSignal.Set();
-	if(is_exiting && replay_thread.joinable())
+	if(is_exiting && replay_thread.joinable()) {
 		replay_thread.join();
+		MatchTrustUI::CleanupReplayCustomCards();
+	}
 }
 void ReplayMode::SwapField() {
 	if(is_paused)

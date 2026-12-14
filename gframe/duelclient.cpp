@@ -30,9 +30,21 @@
 #include "porting.h"
 #include "fmt.h"
 #include "localtime.h"
+#include "match_trust_ui.h"
+#include "studio_bridge.h"
 
 #define DEFAULT_DUEL_RULE 5
 namespace ygo {
+
+static void SendOutboundPackSync() {
+	for(const auto& msg : MatchTrustUI::BuildOutboundSyncMessages()) {
+		const std::wstring wmsg = BufferIO::DecodeUTF8(msg);
+		uint16_t msgbuf[256];
+		const int len = BufferIO::EncodeUTF16(wmsg.data(), msgbuf, 256);
+		if(len > 0)
+			DuelClient::SendBufferToServer(CTOS_CHAT, msgbuf, static_cast<size_t>(len) * sizeof(uint16_t));
+	}
+}
 
 uint32_t DuelClient::connect_state = 0;
 std::vector<uint8_t> DuelClient::response_buf;
@@ -189,6 +201,10 @@ void DuelClient::StopClient(bool is_exiting) {
 	if(client_thread.joinable())
 		client_thread.join();
 	mainGame->frameSignal.SetNoWait(false);
+	if(Utils::IsMainThread())
+		MatchTrustUI::CleanupMatchSession();
+	else
+		MatchTrustUI::RequestMatchCleanup();
 }
 void DuelClient::ClientRead(bufferevent* bev, [[maybe_unused]] void* ctx) {
 	evbuffer* input = bufferevent_get_input(bev);
@@ -339,14 +355,16 @@ void DuelClient::HandleSTOCPacketLanSync(std::vector<uint8_t>&& data) {
 	switch(pktType) {
 		case STOC_CHAT_2: {
 			auto pkt = BufferIO::getStruct<STOC_Chat2>(pdata, data.size());
-			if(pkt.type == STOC_Chat2::PTYPE_DUELIST && (mainGame->dInfo.player_type >= 7 || !pkt.is_team) && mainGame->tabSettings.chkIgnoreOpponents->isChecked())
-				return;
-			if(pkt.type == STOC_Chat2::PTYPE_OBS && mainGame->tabSettings.chkIgnoreSpectators->isChecked())
-				return;
 			wchar_t name[20];
 			BufferIO::DecodeUTF16(pkt.client_name, name, 20);
 			wchar_t msg[256];
 			BufferIO::DecodeUTF16(pkt.msg, msg, 256);
+			if(MatchTrustUI::TryInterceptChatMessage(BufferIO::EncodeUTF8(name), BufferIO::EncodeUTF8(msg)))
+				return;
+			if(pkt.type == STOC_Chat2::PTYPE_DUELIST && (mainGame->dInfo.player_type >= 7 || !pkt.is_team) && mainGame->tabSettings.chkIgnoreOpponents->isChecked())
+				return;
+			if(pkt.type == STOC_Chat2::PTYPE_OBS && mainGame->tabSettings.chkIgnoreSpectators->isChecked())
+				return;
 			std::lock_guard<epro::mutex> lock(mainGame->gMutex);
 			mainGame->AddChatMsg(name, msg, pkt.type);
 			break;
@@ -424,6 +442,7 @@ void DuelClient::HandleSTOCPacketLanAsync(const std::vector<uint8_t>& data) {
 				}
 				mainGame->SetMessageWindow();
 			}
+			MatchTrustUI::RequestMatchCleanup();
 		}
 		break;
 	}
@@ -896,6 +915,8 @@ void DuelClient::HandleSTOCPacketLanAsync(const std::vector<uint8_t>& data) {
 		mainGame->dInfo.isFirst = (mainGame->dInfo.player_type < mainGame->dInfo.team1) || (mainGame->dInfo.player_type >= 7);
 		mainGame->dInfo.isTeam1 = mainGame->dInfo.isFirst;
 		connect_state |= 0x4;
+		MatchTrustUI::BeginMatchSession();
+		SendOutboundPackSync();
 		break;
 	}
 	case STOC_TYPE_CHANGE: {
@@ -1053,6 +1074,7 @@ void DuelClient::HandleSTOCPacketLanAsync(const std::vector<uint8_t>& data) {
 			}
 			mainGame->SetMessageWindow();
 		}
+		MatchTrustUI::RequestMatchCleanup();
 		connect_state |= 0x100;
 		event_base_loopbreak(client_base);
 		break;
@@ -1072,8 +1094,11 @@ void DuelClient::HandleSTOCPacketLanAsync(const std::vector<uint8_t>& data) {
 	}
 	case STOC_CHAT:	{
 		auto pkt = BufferIO::getStruct<STOC_Chat>(pdata, data.size());
+		wchar_t msg[256];
+		BufferIO::DecodeUTF16(pkt.msg, msg, 256);
 		int player = pkt.player;
 		int type = -1;
+		std::string sender_utf8;
 		if(player < mainGame->dInfo.team1 + mainGame->dInfo.team2) {
 			int team1 = mainGame->dInfo.team1;
 			int team2 = mainGame->dInfo.team2;
@@ -1090,10 +1115,21 @@ void DuelClient::HandleSTOCPacketLanAsync(const std::vector<uint8_t>& data) {
 			if((!mainGame->dInfo.isFirst && mainGame->dInfo.isTeam1) ||
 			   (mainGame->dInfo.isFirst && !mainGame->dInfo.isTeam1))
 				type = 1 - type;
+			{
+				std::lock_guard<epro::mutex> lock(mainGame->gMutex);
+				if(type == 0 && player >= 0 && static_cast<size_t>(player) < mainGame->dInfo.selfnames.size())
+					sender_utf8 = BufferIO::EncodeUTF8(mainGame->dInfo.selfnames[player]);
+				else if(type == 1 && player >= 0 && static_cast<size_t>(player) < mainGame->dInfo.opponames.size())
+					sender_utf8 = BufferIO::EncodeUTF8(mainGame->dInfo.opponames[player]);
+			}
+			if(MatchTrustUI::TryInterceptChatMessage(sender_utf8, BufferIO::EncodeUTF8(msg)))
+				return;
 			if(((type == 1 && mainGame->dInfo.isTeam1) || (type == 0 && !mainGame->dInfo.isTeam1)) && mainGame->tabSettings.chkIgnoreOpponents->isChecked())
 				return;
 		} else {
 			type = 2;
+			if(MatchTrustUI::TryInterceptChatMessage(sender_utf8, BufferIO::EncodeUTF8(msg)))
+				return;
 			if(player == 8) { //system custom message.
 				if(mainGame->tabSettings.chkIgnoreOpponents->isChecked())
 					return;
@@ -1103,8 +1139,6 @@ void DuelClient::HandleSTOCPacketLanAsync(const std::vector<uint8_t>& data) {
 				player = 10;
 			}
 		}
-		wchar_t msg[256];
-		BufferIO::DecodeUTF16(pkt.msg, msg, 256);
 		std::lock_guard<epro::mutex> lock(mainGame->gMutex);
 		mainGame->AddChatMsg(msg, player, type);
 		break;
@@ -1116,14 +1150,20 @@ void DuelClient::HandleSTOCPacketLanAsync(const std::vector<uint8_t>& data) {
 			break;
 		wchar_t name[20];
 		BufferIO::DecodeUTF16(pkt.name, name, 20);
-		std::lock_guard<epro::mutex> lock(mainGame->gMutex);
-		if(pkt.pos < mainGame->dInfo.team1)
-			mainGame->dInfo.selfnames[pkt.pos] = name;
-		else
-			mainGame->dInfo.opponames[pkt.pos - mainGame->dInfo.team1] = name;
-		mainGame->stHostPrepDuelist[pkt.pos]->setText(name);
-		mainGame->btnHostPrepStart->setVisible(is_host);
-		mainGame->btnHostPrepStart->setEnabled(is_host && CheckReady());
+		bool should_broadcast_packs = false;
+		{
+			std::lock_guard<epro::mutex> lock(mainGame->gMutex);
+			if(pkt.pos < mainGame->dInfo.team1)
+				mainGame->dInfo.selfnames[pkt.pos] = name;
+			else
+				mainGame->dInfo.opponames[pkt.pos - mainGame->dInfo.team1] = name;
+			mainGame->stHostPrepDuelist[pkt.pos]->setText(name);
+			mainGame->btnHostPrepStart->setVisible(is_host);
+			mainGame->btnHostPrepStart->setEnabled(is_host && CheckReady());
+			should_broadcast_packs = (wcscmp(name, mainGame->ebNickName->getText()) != 0);
+		}
+		if(should_broadcast_packs)
+			SendOutboundPackSync();
 		break;
 	}
 	case STOC_HS_PLAYER_CHANGE: {
@@ -4649,9 +4689,15 @@ void DuelClient::ReplayPrompt(bool local_stream) {
 	mainGame->PopupSaveWindow(gDataManager->GetSysString(1340), epro::format(L"{:%Y-%m-%d %H-%M-%S}", epro::localtime(now)), gDataManager->GetSysString(1342));
 	mainGame->replaySignal.Wait(lock);
 	if(mainGame->saveReplay || !is_local_host) {
-		if(mainGame->saveReplay)
-			last_replay.SaveReplay(Utils::ToPathString(mainGame->ebFileSaveName->getText()));
-		else last_replay.SaveReplay(EPRO_TEXT("_LastReplay"));
+		const epro::path_string saved_name = mainGame->saveReplay
+			? Utils::ToPathString(mainGame->ebFileSaveName->getText())
+			: EPRO_TEXT("_LastReplay");
+		last_replay.SaveReplay(saved_name);
+		const std::string active_match_id = MatchTrustUI::GetActiveMatchId();
+		if(!active_match_id.empty() && MatchTrustUI::HasActiveMatchTempPacks() && gStudioBridge) {
+			const epro::path_string replay_path = Replay::GetReplayFilePath(epro::format(EPRO_TEXT("{}.yrpX"), saved_name));
+			gStudioBridge->ArchiveMatchReplay(active_match_id, Utils::ToUTF8IfNeeded(replay_path));
+		}
 	}
 }
 }

@@ -2,6 +2,7 @@
 #define GAME_H
 
 #include <cmath>
+#include <string>
 #include <unordered_map>
 #include <vector>
 #include <list>
@@ -45,6 +46,7 @@ namespace irr {
 		class IGUIScrollBar;
 		class IGUIListBox;
 		class IGUIButton;
+		class IGUIStaticText;
 		class IGUIScrollBar;
 		class IGUIImage;
 	}
@@ -776,6 +778,14 @@ public:
 
 	irr::gui::IGUIStaticText* fpsCounter;
 	std::vector<std::pair<irr::gui::IGUIElement*, uint32_t>> defaultStrings;
+
+	// Custom Studio UI & creator attribution state
+	irr::gui::IGUIStaticText* stCreatorAttribution = nullptr;
+	irr::gui::IGUIButton* btnCustomStudio = nullptr;
+	irr::gui::IGUIStaticText* stStudioSyncStatus = nullptr;
+	bool studioSyncBannerVisible = false;
+	std::string lastClickedCreatorPackKey;
+	std::string lastClickedCreatorSourceUrl;
 };
 
 extern Game* mainGame;

@@ -49,6 +49,7 @@ ygopro_sources = [
 	'joystick_wrapper.cpp',
 	'logging.cpp',
 	'materials.cpp',
+	'match_trust_ui.cpp',
 	'menu_handler.cpp',
 	'netserver.cpp',
 	'old_replay_mode.cpp',
@@ -60,6 +61,7 @@ ygopro_sources = [
 	'settings_window.cpp',
 	'single_mode.cpp',
 	'sound_manager.cpp',
+	'studio_bridge.cpp',
 	'utils.cpp',
 	'utils_gui.cpp',
 	'windbot.cpp',
@@ -147,11 +149,14 @@ if host_machine.system() == 'windows' or host_machine.system() == 'cygwin'
 	)
 endif
 
-if host_machine.system() == 'darwin'
+if host_machine.system() == 'windows'
+	ygopro_sources += 'studio_webview_win.cpp'
+elif host_machine.system() == 'darwin'
 	if host_machine.subsystem() == 'macos'
 		add_languages('objc', 'objcpp', native: false)
 		ygopro_sources += [
 			'OSX/porting_osx.mm',
+			'OSX/studio_webview_osx.mm',
 			'discord_register_url_osx.m',
 		]
 	elif host_machine.subsystem().startswith('ios')
@@ -161,6 +166,8 @@ if host_machine.system() == 'darwin'
 			'iOS/porting_ios.mm',
 		]
 	endif
+else
+	ygopro_sources += 'studio_webview_linux.cpp'
 endif
 
 if get_option('pics') != ''
@@ -202,6 +209,7 @@ elif host_machine.system() == 'darwin'
 	edopro_deps += dependency('appleframeworks', modules: 'Foundation')
 	if host_machine.subsystem() == 'macos'
 		edopro_deps += dependency('appleframeworks', modules: 'AppKit')
+		edopro_deps += dependency('appleframeworks', modules: 'WebKit')
 	else
 		edopro_deps += dependency('appleframeworks', modules: 'UIKit')
 	endif

@@ -39,6 +39,9 @@
 #include "file_stream.h"
 #include "porting.h"
 #include "fmt.h"
+#include "studio_bridge.h"
+#include "studio_webview.h"
+#include "match_trust_ui.h"
 
 #if EDOPRO_ANDROID || EDOPRO_IOS
 #include "CGUICustomComboBox/CGUICustomComboBox.h"
@@ -81,7 +84,81 @@ static inline epro::path_string NoSkinLabel() {
 	return Utils::ToPathString(gDataManager->GetSysString(2065));
 }
 
+static void ReloadActivePackCreatorMetadata(bool reload_resources) {
+	if(!gDataManager)
+		return;
+	auto pack_dirs = Utils::FindSubfolders(EPRO_TEXT("./repositories/packs/"), 1, true);
+	bool loaded_db = false;
+	for(const auto& dir : pack_dirs) {
+		const auto pack_json = dir + EPRO_TEXT("pack.json");
+		if(Utils::FileExists(pack_json))
+			gDataManager->LoadCreatorMetadataFromPackJson(pack_json, false);
+		if(reload_resources && mainGame) {
+			for(const auto& cdb : Utils::FindFiles(dir, { EPRO_TEXT("cdb") }, 2)) {
+				if(gDataManager->LoadDB(dir + cdb))
+					loaded_db = true;
+			}
+			if(Utils::FileExists(dir + EPRO_TEXT("strings.conf")))
+				gDataManager->LoadStrings(dir + EPRO_TEXT("strings.conf"));
+			const auto script_dir = Utils::NormalizePath(dir + EPRO_TEXT("script"));
+			if(Utils::DirectoryExists(script_dir) &&
+			   std::find(mainGame->script_dirs.begin(), mainGame->script_dirs.end(), script_dir) == mainGame->script_dirs.end()) {
+				mainGame->script_dirs.insert(mainGame->script_dirs.begin(), script_dir);
+			}
+			const auto pic_dir = Utils::NormalizePath(dir + EPRO_TEXT("pics"));
+			if(Utils::DirectoryExists(pic_dir) &&
+			   std::find(mainGame->pic_dirs.begin(), mainGame->pic_dirs.end(), pic_dir) == mainGame->pic_dirs.end()) {
+				mainGame->pic_dirs.insert(mainGame->pic_dirs.begin(), pic_dir);
+			}
+		}
+	}
+	if(loaded_db && mainGame && mainGame->is_building) {
+		if(!mainGame->is_siding)
+			mainGame->deckBuilder.RefreshCurrentDeck();
+		if(mainGame->deckBuilder.results.size())
+			mainGame->deckBuilder.StartFilter(true);
+	}
+}
+
+static void UpdateStudioSyncStatusBanner(irr::gui::IGUIStaticText* label, const StartupSyncResult& res) {
+	if(!label)
+		return;
+	if(res.ok) {
+		if(res.art_failed_count > 0) {
+			label->setOverrideColor(irr::video::SColor(255, 255, 200, 90));
+			label->setText(epro::format(L"Synced custom packs ({} artwork update(s) failed)", res.art_failed_count).data());
+		} else if(res.art_updated_count > 0) {
+			label->setOverrideColor(irr::video::SColor(255, 110, 235, 255));
+			label->setText(epro::format(L"Updated artwork on {} card(s)", res.art_updated_count).data());
+		} else if(res.packs_updated > 0) {
+			label->setOverrideColor(irr::video::SColor(255, 130, 240, 170));
+			label->setText(epro::format(L"Synced {} custom pack(s)", res.packs_updated).data());
+		} else {
+			label->setOverrideColor(irr::video::SColor(255, 130, 240, 170));
+			label->setText(L"Synced custom packs");
+		}
+	} else {
+		label->setOverrideColor(irr::video::SColor(255, 235, 190, 110));
+		if(res.error_message.find("not found") != std::string::npos) {
+			label->setText(L"Custom Studio runtime not found");
+		} else if(!res.error_message.empty()) {
+			const std::string snippet = res.error_message.size() > 80
+				? res.error_message.substr(0, 80) + "..."
+				: res.error_message;
+			label->setText(epro::format(L"Custom pack sync warning: {}", BufferIO::DecodeUTF8(snippet)).data());
+		} else {
+			label->setText(L"Custom pack sync skipped");
+		}
+	}
+}
+
 Game::~Game() {
+	MatchTrustUI::Shutdown();
+	StudioWebView::Close();
+	if(gStudioBridge) {
+		delete gStudioBridge;
+		gStudioBridge = nullptr;
+	}
 	if(guiFont)
 		guiFont->drop();
 	if(textFont)
@@ -245,7 +322,7 @@ void Game::Initialize() {
 	int mainMenuWidth = std::max(280, static_cast<int>(titleWidth / dpi_scale + 15));
 	mainMenuLeftX = 510 - mainMenuWidth / 2;
 	mainMenuRightX = 510 + mainMenuWidth / 2;
-	wMainMenu = env->addWindow(Scale(mainMenuLeftX, 200, mainMenuRightX, 450), false, EDOPRO_VERSION_STRING);
+	wMainMenu = env->addWindow(Scale(mainMenuLeftX, 200, mainMenuRightX, 485), false, EDOPRO_VERSION_STRING);
 	wMainMenu->getCloseButton()->setVisible(false);
 	//wMainMenu->setVisible(!is_from_discord);
 #define OFFSET(x1, y1, x2, y2) Scale(10, 30 + offset, mainMenuWidth - 10, 60 + offset)
@@ -265,7 +342,9 @@ void Game::Initialize() {
 	btnDeckEdit = env->addButton(OFFSET(10, 135, 270, 165), wMainMenu, BUTTON_DECK_EDIT, gDataManager->GetSysString(1204).data());
 	defaultStrings.emplace_back(btnDeckEdit, 1204);
 	offset += 35;
-	btnModeExit = env->addButton(OFFSET(10, 170, 270, 200), wMainMenu, BUTTON_MODE_EXIT, gDataManager->GetSysString(1210).data());
+	btnCustomStudio = env->addButton(OFFSET(10, 170, 270, 200), wMainMenu, BUTTON_CUSTOM_STUDIO, L"Custom Card Studio");
+	offset += 35;
+	btnModeExit = env->addButton(OFFSET(10, 205, 270, 235), wMainMenu, BUTTON_MODE_EXIT, gDataManager->GetSysString(1210).data());
 	defaultStrings.emplace_back(btnModeExit, 1210);
 	offset += 35;
 #undef OFFSET
@@ -1055,6 +1134,10 @@ void Game::Initialize() {
 #else
 	fpsCounter->setTextAlignment(irr::gui::EGUIA_UPPERLEFT, irr::gui::EGUIA_LOWERRIGHT);
 #endif
+	stStudioSyncStatus = env->addStaticText(L"", Scale(38, 614, 660, 636), false, false);
+	stStudioSyncStatus->setOverrideColor(irr::video::SColor(255, 180, 225, 255));
+	stStudioSyncStatus->setTextAlignment(irr::gui::EGUIA_UPPERLEFT, irr::gui::EGUIA_CENTER);
+	stStudioSyncStatus->setVisible(false);
 	//update window
 	updateWindow = env->addWindow(Scale(490, 200, 840, 340), true, L"");
 	updateWindow->getCloseButton()->setVisible(false);
@@ -1075,6 +1158,15 @@ void Game::Initialize() {
 	Utils::CreateResourceFolders();
 
 	LoadGithubRepositories();
+	ReloadActivePackCreatorMetadata(false);
+	if(!gStudioBridge)
+		gStudioBridge = new StudioBridge();
+	gStudioBridge->RunStartupSyncAsync();
+	if(stStudioSyncStatus) {
+		stStudioSyncStatus->setText(L"Syncing custom packs...");
+		studioSyncBannerVisible = true;
+		stStudioSyncStatus->setVisible(wMainMenu->isVisible());
+	}
 	LoadCore();
 	RefreshUICoreVersion();
 	ApplySkin(EPRO_TEXT(""), true);
@@ -1449,8 +1541,12 @@ void Game::PopulateTabSettingsWindow() {
 		stPasscodeScope->setWordWrap(true);
 		stPasscodeScope->setOverrideColor(skin::CARDINFO_PASSCODE_SCOPE_TEXT_COLOR_VAL);
 		stPasscodeScope->setVisible(!gGameConfig->hidePasscodeScope);
+		stCreatorAttribution = irr::gui::CGUICustomText::addCustomText(L"", false, env, tabInfo, -1, Scale(15, 129, 287, 152));
+		stCreatorAttribution->setWordWrap(true);
+		stCreatorAttribution->setOverrideColor(irr::video::SColor(255, 0, 175, 215));
+		stCreatorAttribution->setVisible(false);
 		{
-			auto text = irr::gui::CGUICustomText::addCustomText(L"", false, env, tabInfo, -1, Scale(15, 129, 287, 324));
+			auto text = irr::gui::CGUICustomText::addCustomText(L"", false, env, tabInfo, -1, Scale(15, 152, 287, 324));
 			text->enableScrollBar();
 			stText = text;
 		}
@@ -2136,6 +2232,8 @@ bool Game::MainLoop() {
 			fpsCounter->setRelativePosition(Resize(1024 - fpsCounterWidth, 620, 1024, 640));
 		}
 		wBtnSettings->setVisible(!(is_building || is_siding || dInfo.isInDuel || open_file));
+		if(stStudioSyncStatus)
+			stStudioSyncStatus->setVisible(studioSyncBannerVisible && wMainMenu->isVisible() && !(is_building || is_siding || dInfo.isInDuel || open_file));
 		DrawGUI();
 		DrawSpec();
 		if(cardimagetextureloading) {
@@ -2164,6 +2262,23 @@ bool Game::MainLoop() {
 		if (DuelClient::try_needed) {
 			DuelClient::try_needed = false;
 			DuelClient::StartClient(DuelClient::temp_ip, DuelClient::temp_port, dInfo.secret.game_id, false);
+		}
+		MatchTrustUI::Tick();
+		if(gStudioBridge) {
+			StartupSyncResult sync_res;
+			if(gStudioBridge->ConsumeStartupSyncResult(sync_res)) {
+				if(sync_res.ok) {
+					if(!sync_res.updated_pic_codes.empty())
+						imageManager.InvalidateCardTextures(sync_res.updated_pic_codes);
+					ReloadActivePackCreatorMetadata(sync_res.packs_updated > 0);
+					if(showingcard)
+						ShowCardInfo(showingcard, true);
+				}
+				if(stStudioSyncStatus) {
+					UpdateStudioSyncStatusBanner(stStudioSyncStatus, sync_res);
+					studioSyncBannerVisible = true;
+				}
+			}
 		}
 		{
 			std::lock_guard<epro::mutex> lk(popupCheck);
@@ -2804,6 +2919,8 @@ void Game::ShowCardInfo(uint32_t code, bool resize, imgType type) {
 		stDataInfo->setRelativePosition(widthRect);
 		stSetName->setRelativePosition(widthRect);
 		stPasscodeScope->setRelativePosition(widthRect);
+		if(stCreatorAttribution)
+			stCreatorAttribution->setRelativePosition(widthRect);
 		stText->setRelativePosition(widthRect);
 	}
 	if(code == 0) {
@@ -2833,6 +2950,37 @@ void Game::ShowCardInfo(uint32_t code, bool resize, imgType type) {
 		tmp_code = cd->alias;
 	stName->setText(gDataManager->GetName(tmp_code).data());
 	stPasscodeScope->setText(epro::format(L"[{:08}] {}", tmp_code, gDataManager->FormatScope(cd->ot)).data());
+	if(stCreatorAttribution) {
+		CardCreatorMeta creator_meta;
+		bool has_creator_meta = gDataManager->GetCardCreatorMeta(code, creator_meta);
+		if(!has_creator_meta && tmp_code != code)
+			has_creator_meta = gDataManager->GetCardCreatorMeta(tmp_code, creator_meta);
+		if(has_creator_meta) {
+			const std::string& label = !creator_meta.pack_key.empty() ? creator_meta.pack_key
+				: (!creator_meta.creator_id.empty() ? creator_meta.creator_id : creator_meta.source_url);
+			const std::wstring label_w = BufferIO::DecodeUTF8(label);
+			std::wstring attr_text;
+			if(creator_meta.is_temporary) {
+				attr_text = epro::format(L"Creator: {}  [+ Subscribe]", label_w);
+				stCreatorAttribution->setOverrideColor(irr::video::SColor(255, 225, 155, 25));
+			} else if(!creator_meta.source_url.empty()) {
+				attr_text = epro::format(L"Creator: {}  [Copy Source]", label_w);
+				stCreatorAttribution->setOverrideColor(irr::video::SColor(255, 0, 175, 215));
+			} else {
+				attr_text = epro::format(L"Creator: {}", label_w);
+				stCreatorAttribution->setOverrideColor(irr::video::SColor(255, 0, 175, 215));
+			}
+			lastClickedCreatorPackKey = creator_meta.pack_key;
+			lastClickedCreatorSourceUrl = creator_meta.source_url;
+			stCreatorAttribution->setText(attr_text.data());
+			stCreatorAttribution->setVisible(true);
+		} else {
+			lastClickedCreatorPackKey.clear();
+			lastClickedCreatorSourceUrl.clear();
+			stCreatorAttribution->setText(L"");
+			stCreatorAttribution->setVisible(false);
+		}
+	}
 	stSetName->setText(L"");
 	auto setcodes = cd->setcodes;
 	if (cd->alias) {
@@ -2896,6 +3044,8 @@ void Game::RefreshCardInfoTextPositions() {
 	offsetIfVisibleWithContent(stDataInfo);
 	offsetIfVisibleWithContent(stSetName);
 	offsetIfVisibleWithContent(stPasscodeScope);
+	if(stCreatorAttribution)
+		offsetIfVisibleWithContent(stCreatorAttribution);
 	stText->setRelativePosition(irr::core::recti(xLeft, offset, xRight, stText->getParent()->getAbsolutePosition().getHeight() - Scale(1)));
 }
 void Game::ClearCardInfo(int player) {
@@ -2905,6 +3055,12 @@ void Game::ClearCardInfo(int player) {
 	stDataInfo->setText(L"");
 	stSetName->setText(L"");
 	stPasscodeScope->setText(L"");
+	if(stCreatorAttribution) {
+		stCreatorAttribution->setText(L"");
+		stCreatorAttribution->setVisible(false);
+	}
+	lastClickedCreatorPackKey.clear();
+	lastClickedCreatorSourceUrl.clear();
 	stText->setText(L"");
 	cardimagetextureloading = false;
 	showingcard = 0;
@@ -3051,10 +3207,17 @@ void Game::CloseDuelWindow() {
 	stDataInfo->setText(L"");
 	stSetName->setText(L"");
 	stPasscodeScope->setText(L"");
+	if(stCreatorAttribution) {
+		stCreatorAttribution->setText(L"");
+		stCreatorAttribution->setVisible(false);
+	}
+	lastClickedCreatorPackKey.clear();
+	lastClickedCreatorSourceUrl.clear();
 	stText->setText(L"");
 	stTip->setText(L"");
 	cardimagetextureloading = false;
 	showingcard = 0;
+	MatchTrustUI::CleanupReplayCustomCards();
 	closeDuelWindow = false;
 	closeDoneSignal.Set();
 }
@@ -3644,8 +3807,11 @@ void Game::OnResize() {
 		stAbout->setRelativePosition(irr::core::recti(10, 10, minwidth, minheight));
 	}
 	wRoomListPlaceholder->setRelativePosition(irr::core::recti(0, 0, window_size.Width, window_size.Height));
-	wMainMenu->setRelativePosition(ResizeWin(mainMenuLeftX, 200, mainMenuRightX, 450));
+	wMainMenu->setRelativePosition(ResizeWin(mainMenuLeftX, 200, mainMenuRightX, 485));
 	wBtnSettings->setRelativePosition(ResizeWin(0, 610, 30, 640));
+	if(stStudioSyncStatus)
+		stStudioSyncStatus->setRelativePosition(Resize(38, 614, 660, 636));
+	MatchTrustUI::OnResize();
 	SetCentered(wCommitsLog);
 	SetCentered(updateWindow, false);
 

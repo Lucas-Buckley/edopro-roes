@@ -40,6 +40,9 @@
 #include "porting.h"
 #include "config.h"
 #include "fmt.h"
+#include "match_trust_ui.h"
+#include "studio_bridge.h"
+#include "studio_webview.h"
 
 namespace {
 
@@ -1783,6 +1786,10 @@ bool ClientField::OnCommonEvent(const irr::SEvent& event, bool& stopPropagation)
 	static uint8_t resizestate = gGameConfig->fullscreen ? 2 : 0;
 	if(TransformEvent(event, stopPropagation))
 		return true;
+	if(MatchTrustUI::HandleEvent(event)) {
+		stopPropagation = true;
+		return true;
+	}
 	switch(event.EventType) {
 	case irr::EET_GUI_EVENT: {
 		auto id = event.GUIEvent.Caller->getID();
@@ -2315,6 +2322,78 @@ bool ClientField::OnCommonEvent(const irr::SEvent& event, bool& stopPropagation)
 					Utils::SystemOpen(path, Utils::OPEN_FILE);
 			} else if(elem == mainGame->stPasscodeScope) {
 				Utils::OSOperator->copyToClipboard(epro::format(L"{}", mainGame->showingcard).data());
+			} else if(elem == mainGame->stCreatorAttribution) {
+				CardCreatorMeta meta;
+				bool has_meta = gDataManager->GetCardCreatorMeta(mainGame->showingcard, meta);
+				if(!has_meta) {
+					auto cd = gDataManager->GetCardData(mainGame->showingcard);
+					if(cd && cd->IsInArtworkOffsetRange())
+						has_meta = gDataManager->GetCardCreatorMeta(cd->alias, meta);
+				}
+				if(has_meta) {
+					if(meta.is_temporary && gStudioBridge) {
+						const std::string active_match_id = MatchTrustUI::GetActiveMatchId();
+						std::string msg;
+						bool subscribed = false;
+						if(!active_match_id.empty() && !meta.pack_key.empty())
+							subscribed = gStudioBridge->SubscribePack(meta.pack_key, active_match_id, &msg);
+						if(!subscribed && !meta.source_url.empty())
+							subscribed = gStudioBridge->SubscribePack(meta.source_url, "", &msg);
+						if(subscribed) {
+							meta.is_temporary = false;
+							gDataManager->RegisterPackCardMeta(mainGame->showingcard, meta);
+							for(const auto& pdir : Utils::FindSubfolders(EPRO_TEXT("./repositories/packs/"), 1, true)) {
+								const auto pj = pdir + EPRO_TEXT("pack.json");
+								if(Utils::FileExists(pj))
+									gDataManager->LoadCreatorMetadataFromPackJson(pj, false);
+							}
+							const std::string& label = !meta.pack_key.empty() ? meta.pack_key
+								: (!meta.creator_id.empty() ? meta.creator_id : meta.source_url);
+							mainGame->stCreatorAttribution->setOverrideColor(irr::video::SColor(255, 110, 235, 170));
+							mainGame->stCreatorAttribution->setText(
+								epro::format(L"Subscribed to {}!", BufferIO::DecodeUTF8(label)).data());
+							mainGame->RefreshCardInfoTextPositions();
+						} else if(!msg.empty()) {
+							mainGame->PopupMessage(BufferIO::DecodeUTF8(msg), L"Subscribe Pack");
+						}
+					} else {
+						const std::string& copy_source = !meta.source_url.empty()
+							? meta.source_url
+							: (!meta.pack_key.empty() ? meta.pack_key : mainGame->lastClickedCreatorSourceUrl);
+						if(!copy_source.empty() && Utils::OSOperator) {
+							Utils::OSOperator->copyToClipboard(BufferIO::DecodeUTF8(copy_source).data());
+							mainGame->stACMessage->setText(L"Copied pack source URL!");
+							mainGame->PopupElement(mainGame->wACMessage, 30);
+						}
+						if(StudioWebView::IsOpen() || copy_source.empty()) {
+							int port = 0;
+							std::string base_url;
+							std::string token;
+							if(gStudioBridge && gStudioBridge->EnsureStudioServerRunning(port, base_url, token)) {
+								auto url_encode = [](const std::string& s) {
+									static constexpr char hex[] = "0123456789ABCDEF";
+									std::string out;
+									out.reserve(s.size() * 3);
+									for(unsigned char c : s) {
+										if((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+										   (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~') {
+											out.push_back(static_cast<char>(c));
+										} else {
+											out.push_back('%');
+											out.push_back(hex[(c >> 4) & 0xf]);
+											out.push_back(hex[c & 0xf]);
+										}
+									}
+									return out;
+								};
+								std::string nav_url = base_url + "#/packs";
+								if(!copy_source.empty())
+									nav_url += "?source=" + url_encode(copy_source);
+								StudioWebView::Open(nav_url, "EDOPro Custom Studio");
+							}
+						}
+					}
+				}
 			}
 		}
 		break;
