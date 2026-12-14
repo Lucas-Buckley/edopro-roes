@@ -15,12 +15,23 @@ permissions:
   contents: write
 
 jobs:
-  build-release-assets:
+  build-pack-assets:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    outputs:
+      tag: ${{ steps.resolve_tag.outputs.tag }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Resolve release tag
+        id: resolve_tag
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "tag=${{ github.event.inputs.tag_name }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Set up Python 3.12
         uses: actions/setup-python@v5
@@ -32,28 +43,231 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends cmake ninja-build libsqlite3-dev
 
-      - name: Build ROES pack bundle and release descriptor
-        working-directory: roes
+      - name: Build pack bundles, creator catalog, and expansion archive
         run: |
+          cd roes
           python3.12 tools/setup_deps.py setup --skip-client
           python3.12 tools/setup_deps.py build
           python3.12 tools/build_cdb.py
           python3.12 tools/package_expansion.py
           python3.12 tools/pack_publish.py
+          cd ..
+          python3.12 - <<'PY'
+          import json
+          from pathlib import Path
+          from studio.publish.github_release import build_creator_catalog
+          pack_desc = json.loads(Path("roes/build/pack/pack.json").read_text(encoding="utf-8"))
+          repo_url = "https://github.com/${{ github.repository }}/releases/latest/download/pack.json"
+          catalog = build_creator_catalog(
+              creator_id=pack_desc["creator_id"],
+              display_name=pack_desc.get("display_name", pack_desc["creator_id"]),
+              packs=[{**pack_desc, "pack_json_url": repo_url}],
+          )
+          Path("roes/build/pack/creator-index.json").write_text(
+              json.dumps(catalog, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+          )
+          PY
+
+      - name: Upload pack artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-pack-assets
+          path: |
+            roes/build/pack/pack.json
+            roes/build/pack/creator-index.json
+            roes/build/pack/lucas-buckley__roes-pack.tar.gz
+            roes/build/pack/lucas-buckley__roes-pack.sha256
+            roes/build/dist/roes-expansion.tar.gz
+            roes/build/dist/roes-expansion.sha256
+
+  release-macos-bundle:
+    runs-on: macos-15
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository with submodules
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Set up Python 3.12 and Node.js 20
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: studio/web/package-lock.json
+
+      - name: Install Homebrew build dependencies
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
+        run: brew install meson pkgconf cmake ninja libgit2 libevent nlohmann-json freetype sqlite fmt curl libpng jpeg-turbo
+
+      - name: Build Studio frontend, headless ocgcore bridge, and macOS client
+        run: |
+          (cd studio/web && npm ci && npm run build)
+          (cd roes && python3.12 tools/setup_deps.py setup --skip-client && python3.12 tools/setup_deps.py build && python3.12 tools/build_cdb.py)
+          export PKG_CONFIG_PATH="/opt/homebrew/lib/pkgconfig:/opt/homebrew/opt/libgit2/lib/pkgconfig:/opt/homebrew/opt/libevent/lib/pkgconfig:/opt/homebrew/opt/freetype/lib/pkgconfig:/opt/homebrew/opt/sqlite/lib/pkgconfig:/opt/homebrew/opt/curl/lib/pkgconfig:${PKG_CONFIG_PATH:-}"
+          meson setup build-macos -Dbuildtype=release -Dsound=miniaudio
+          ninja -C build-macos
+
+      - name: Package zero-dependency macOS bundle
+        run: |
+          mkdir -p release-out
+          python3.12 -m studio.packaging.bundle_macos \
+            --binary build-macos/gframe/ygopro \
+            --out-app release-out/EDOProCustomStudio.app \
+            --out-zip release-out/EDOPro-Custom-Studio-macOS-arm64.zip \
+            --fetch-python
+
+      - name: Upload macOS release archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-macos-bundle
+          path: release-out/EDOPro-Custom-Studio-macOS-arm64.zip
+
+  release-linux-bundle:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository with submodules
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Set up Python 3.12 and Node.js 20
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: studio/web/package-lock.json
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            meson ninja-build pkg-config cmake patchelf \
+            libfreetype6-dev libgit2-dev libevent-dev nlohmann-json3-dev \
+            libcurl4-openssl-dev libsqlite3-dev libfmt-dev \
+            zlib1g-dev libbz2-dev libpng-dev libjpeg-dev \
+            libgl-dev libegl-dev libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev libxxf86vm-dev \
+            libwayland-dev libxkbcommon-dev
+
+      - name: Build Studio frontend, headless ocgcore bridge, and Linux client
+        run: |
+          (cd studio/web && npm ci && npm run build)
+          (cd roes && python3.12 tools/setup_deps.py setup --skip-client && python3.12 tools/setup_deps.py build && python3.12 tools/build_cdb.py)
+          meson setup build-linux -Dbuildtype=release
+          ninja -C build-linux
+
+      - name: Package zero-dependency Linux bundle
+        run: |
+          mkdir -p release-out
+          python3.12 -m studio.packaging.bundle_linux \
+            --binary build-linux/gframe/ygopro \
+            --out-dir release-out/EDOProCustomStudio \
+            --out-tar-gz release-out/EDOPro-Custom-Studio-Linux-x64.tar.gz \
+            --fetch-python
+
+      - name: Upload Linux release archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-linux-bundle
+          path: release-out/EDOPro-Custom-Studio-Linux-x64.tar.gz
+
+  release-windows-bundle:
+    runs-on: windows-2022
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - name: Checkout repository with submodules
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Set up Python 3.12 and Node.js 20
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: studio/web/package-lock.json
+
+      - name: Set up MSYS2 MinGW-w64 toolchain and dependencies
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: true
+          install: >-
+            mingw-w64-x86_64-gcc
+            mingw-w64-x86_64-meson
+            mingw-w64-x86_64-ninja
+            mingw-w64-x86_64-pkgconf
+            mingw-w64-x86_64-cmake
+            mingw-w64-x86_64-freetype
+            mingw-w64-x86_64-libgit2
+            mingw-w64-x86_64-libevent
+            mingw-w64-x86_64-nlohmann-json
+            mingw-w64-x86_64-fmt
+            mingw-w64-x86_64-curl
+            mingw-w64-x86_64-sqlite3
+            mingw-w64-x86_64-libpng
+            mingw-w64-x86_64-libjpeg-turbo
+            mingw-w64-x86_64-python
+
+      - name: Build Studio frontend, headless ocgcore bridge, and Windows client
+        run: |
+          (cd studio/web && npm ci && npm run build)
+          (cd roes && python3 tools/setup_deps.py setup --skip-client && python3 tools/setup_deps.py build && python3 tools/build_cdb.py)
+          meson setup build-win -Dbuildtype=release
+          ninja -C build-win
+
+      - name: Package zero-dependency Windows bundle
+        run: |
+          mkdir -p release-out
+          python3 -m studio.packaging.bundle_windows \
+            --binary build-win/gframe/ygopro.exe \
+            --dll-dir /mingw64/bin \
+            --out-dir release-out/EDOProCustomStudio \
+            --out-zip release-out/EDOPro-Custom-Studio-Windows-x64.zip \
+            --fetch-embed-python
+
+      - name: Upload Windows release archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-windows-bundle
+          path: release-out/EDOPro-Custom-Studio-Windows-x64.zip
+
+  publish-github-release:
+    needs:
+      - build-pack-assets
+      - release-macos-bundle
+      - release-linux-bundle
+      - release-windows-bundle
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download built release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: downloaded-artifacts
+          merge-multiple: true
 
       - name: Publish assets to GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          TAG="${GITHUB_REF_NAME}"
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            TAG="${{ github.event.inputs.tag_name }}"
-          fi
+          TAG="${{ needs.build-pack-assets.outputs.tag }}"
+          NOTES="Automated zero-dependency EDOPro Custom Studio client bundles (macOS, Windows, Linux) and ROES pack release. Unsigned macOS builds can be opened once via Right-click -> Open."
           gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1 || \
-            gh release create "$TAG" --repo "${{ github.repository }}" --title "EDOPro Custom Studio $TAG" --notes "Automated pack and expansion bundle release."
+            gh release create "$TAG" --repo "${{ github.repository }}" --title "EDOPro Custom Studio $TAG" --notes "$NOTES"
           gh release upload "$TAG" --clobber --repo "${{ github.repository }}" \
-            roes/build/pack/pack.json \
-            roes/build/pack/lucas-buckley__roes-pack.tar.gz \
-            roes/build/pack/lucas-buckley__roes-pack.sha256 \
-            roes/build/dist/roes-expansion.tar.gz \
-            roes/build/dist/roes-expansion.sha256
+            downloaded-artifacts/*
