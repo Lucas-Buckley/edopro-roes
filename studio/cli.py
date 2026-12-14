@@ -77,6 +77,15 @@ def _parse_int_or_hex(value: str | None) -> int | None:
     return int(text, 10)
 
 
+def _parse_bool_str(value: str) -> bool:
+    cleaned = str(value).strip().lower()
+    if cleaned in ("1", "true", "yes", "on"):
+        return True
+    if cleaned in ("0", "false", "no", "off"):
+        return False
+    raise ValueError(f"Expected boolean value (true|false), got {value!r}")
+
+
 def _read_json_arg(json_file: str | None, data_str: str | None) -> dict[str, Any]:
     if json_file:
         if json_file == "-":
@@ -206,6 +215,32 @@ def _build_parser() -> argparse.ArgumentParser:
     p_ppol.add_argument("--overrides", default=None, help="JSON object or file path for manual overrides")
     p_ppol.add_argument("--pack", default=None, help="Scope overrides to a specific pack_key")
 
+    p_pset = sp_packs.add_parser("settings", parents=[common], help="View or update Studio settings")
+    p_pset.add_argument(
+        "--allow-vanilla-lan-override",
+        default=None,
+        help="Enable/disable vanilla LAN override (true|false)",
+    )
+    p_pset.add_argument("--policy", choices=CONFLICT_POLICIES, default=None)
+    p_pset.add_argument("--oauth-client-id", default=None)
+    p_pset.add_argument("--github-app-client-id", default=None)
+
+    # catalog
+    p_cat = sub.add_parser("catalog", parents=[common], help="Fetch or subscribe to multi-pack creator catalogs")
+    sp_cat = p_cat.add_subparsers(dest="catalog_cmd", required=True)
+    p_cat_fetch = sp_cat.add_parser("fetch", parents=[common], help="Fetch creator-index.json catalog")
+    p_cat_fetch.add_argument("source", help="GitHub handle, owner/repo, URL, or local path")
+
+    p_cat_sub = sp_cat.add_parser("subscribe", parents=[common], help="Subscribe to packs from a creator catalog")
+    p_cat_sub.add_argument("source", help="GitHub handle, owner/repo, URL, or local path")
+    cat_grp = p_cat_sub.add_mutually_exclusive_group()
+    cat_grp.add_argument("--packs", default=None, help="Comma-separated pack IDs to subscribe")
+    cat_grp.add_argument("--all", action="store_true", help="Subscribe to all packs in the catalog")
+    p_cat_sub.add_argument("--follow-new", action="store_true", help="Auto-subscribe new packs on sync")
+    p_cat_sub.add_argument("--policy", choices=CONFLICT_POLICIES, default=None)
+    p_cat_sub.add_argument("--strict-sig", action="store_true")
+    p_cat_sub.add_argument("--no-vendor-check", action="store_true")
+
     # friends
     p_friends = sub.add_parser("friends", parents=[common], help="Manage friend aliases and vault invites")
     sp_friends = p_friends.add_subparsers(dest="friends_cmd", required=True)
@@ -286,6 +321,12 @@ def _build_parser() -> argparse.ArgumentParser:
     p_ws_ref = sp_ws.add_parser("refresh", parents=[common], help="Build and sync workspace pack into local profile")
     p_ws_ref.add_argument("pack_key")
     p_ws_ref.add_argument("--no-vendor-check", action="store_true")
+    p_ws_du = sp_ws.add_parser("dep-updates", parents=[common], help="Check pinned dependency updates without mutating pins")
+    p_ws_du.add_argument("pack_key")
+    p_ws_up = sp_ws.add_parser("upgrade-dep", parents=[common], help="Upgrade a pinned dependency and vendor fallback")
+    p_ws_up.add_argument("pack_key")
+    p_ws_up.add_argument("dep_pack_key")
+    p_ws_up.add_argument("block_id")
 
     # cards
     p_cards = sub.add_parser("cards", parents=[common], help="Create, edit, render, and verify workspace cards")
@@ -379,6 +420,19 @@ def _build_parser() -> argparse.ArgumentParser:
     p_vf.add_argument("--pack", default=None)
     p_vf.add_argument("--out", default=None)
 
+    p_v2p = sp_vis.add_parser("to-psct", parents=[common], help="Translate VisualCardProgram JSON to PSCT text")
+    p_v2p.add_argument("program_file", help="Path to program JSON or '-' for stdin")
+    p_v2p.add_argument("--pack", default=None)
+    p_v2p.add_argument("--out", default=None)
+
+    p_vfp = sp_vis.add_parser("from-psct", parents=[common], help="Translate PSCT text to VisualCardProgram JSON")
+    p_vfp.add_argument("psct_file", nargs="?", default=None, help="Path to PSCT text file or '-' for stdin")
+    p_vfp.add_argument("--text", default=None, help="Inline PSCT effect text")
+    p_vfp.add_argument("--passcode", type=int, default=0)
+    p_vfp.add_argument("--name", default="")
+    p_vfp.add_argument("--pack", default=None)
+    p_vfp.add_argument("--out", default=None)
+
     # mechanics
     p_mech = sub.add_parser("mechanics", parents=[common], help="Inspect or save pack mechanics.json")
     sp_mech = p_mech.add_subparsers(dest="mech_cmd", required=True)
@@ -394,12 +448,17 @@ def _build_parser() -> argparse.ArgumentParser:
     sp_pub = p_pub.add_subparsers(dest="pub_cmd", required=True)
     p_pas = sp_pub.add_parser("auth-status", parents=[common], help="Check GitHub auth status")
     p_pas.add_argument("--check-remote", action="store_true")
-    p_past = sp_pub.add_parser("auth-start", parents=[common], help="Start GitHub OAuth Device Flow")
+    p_past = sp_pub.add_parser("auth-start", parents=[common], help="Start GitHub Device Flow")
     p_past.add_argument("--client-id", default=None)
     p_past.add_argument("--scopes", default="repo")
-    p_pap = sp_pub.add_parser("auth-poll", parents=[common], help="Poll GitHub OAuth Device Flow")
+    p_past.add_argument("--auth-mode", choices=("oauth_app", "github_app"), default="oauth_app")
+    p_pap = sp_pub.add_parser("auth-poll", parents=[common], help="Poll GitHub Device Flow")
     p_pap.add_argument("device_code")
     p_pap.add_argument("--client-id", default=None)
+    p_pap.add_argument("--auth-mode", choices=("oauth_app", "github_app"), default="oauth_app")
+    p_papat = sp_pub.add_parser("auth-pat", parents=[common], help="Validate and store a GitHub Personal Access Token")
+    p_papat.add_argument("token")
+    p_papat.add_argument("--no-validate", action="store_true")
     p_prel = sp_pub.add_parser("release", parents=[common], help="Build, sign, and publish pack to GitHub Releases")
     p_prel.add_argument("pack_key")
     p_prel.add_argument("--owner", default=None)
@@ -491,6 +550,36 @@ def _dispatch(service: StudioService, args: argparse.Namespace) -> dict[str, Any
                 else:
                     overrides = json.loads(args.overrides)
             return service.packs_set_policy(args.policy, manual_overrides=overrides, pack_key_str=args.pack)
+        if pc == "settings":
+            patch: dict[str, Any] = {}
+            if args.allow_vanilla_lan_override is not None:
+                patch["allow_vanilla_lan_override"] = _parse_bool_str(args.allow_vanilla_lan_override)
+            if args.policy is not None:
+                patch["conflict_policy"] = args.policy
+            if args.oauth_client_id is not None:
+                patch["github_oauth_client_id"] = args.oauth_client_id
+            if args.github_app_client_id is not None:
+                patch["github_app_client_id"] = args.github_app_client_id
+            if not patch:
+                return service.settings_get()
+            return service.settings_update(patch)
+
+    if cmd == "catalog":
+        cc = args.catalog_cmd
+        if cc == "fetch":
+            return service.catalog_fetch(args.source)
+        if cc == "subscribe":
+            pack_ids = None
+            if args.packs is not None and not args.all:
+                pack_ids = [p.strip() for p in args.packs.split(",") if p.strip()]
+            return service.catalog_subscribe(
+                args.source,
+                pack_ids=pack_ids,
+                follow_new_packs=args.follow_new,
+                policy=args.policy,
+                allow_unsigned=not args.strict_sig,
+                no_vendor_check=args.no_vendor_check,
+            )
 
     if cmd == "friends":
         fc = args.friends_cmd
@@ -561,6 +650,10 @@ def _dispatch(service: StudioService, args: argparse.Namespace) -> dict[str, Any
             return service.build_workspace_pack(args.pack_key, out_dir=args.out_dir)
         if wc == "refresh":
             return service.refresh_local(args.pack_key, no_vendor_check=args.no_vendor_check)
+        if wc == "dep-updates":
+            return service.workspace_dep_updates(args.pack_key)
+        if wc == "upgrade-dep":
+            return service.workspace_upgrade_dep(args.pack_key, args.dep_pack_key, args.block_id)
 
     if cmd == "cards":
         cc = args.cards_cmd
@@ -643,6 +736,27 @@ def _dispatch(service: StudioService, args: argparse.Namespace) -> dict[str, Any
                     json.dumps(res["program"], indent=2) + "\n", encoding="utf-8"
                 )
             return res
+        if vc == "to-psct":
+            prog = json.loads(_read_text_input(args.program_file))
+            res = service.visual_to_psct(prog, pack_ref=args.pack)
+            if args.out:
+                Path(args.out).expanduser().write_text(str(res.get("psct", "")), encoding="utf-8")
+            return res
+        if vc == "from-psct":
+            if args.text is not None:
+                psct_src = args.text
+            elif args.psct_file is not None:
+                psct_src = _read_text_input(args.psct_file)
+            else:
+                raise ValueError("Provide either psct_file or --text")
+            res = service.visual_from_psct(
+                psct_src, passcode=args.passcode, name=args.name, pack_ref=args.pack
+            )
+            if args.out:
+                Path(args.out).expanduser().write_text(
+                    json.dumps(res["program"], indent=2) + "\n", encoding="utf-8"
+                )
+            return res
 
     if cmd == "mechanics":
         mc = args.mech_cmd
@@ -657,9 +771,22 @@ def _dispatch(service: StudioService, args: argparse.Namespace) -> dict[str, Any
         if pc == "auth-status":
             return service.publish_auth_status(check_remote=args.check_remote)
         if pc == "auth-start":
-            return service.publish_auth_start(client_id=args.client_id, scopes=args.scopes)
+            return service.publish_auth_start(
+                client_id=args.client_id,
+                scopes=args.scopes,
+                auth_mode=args.auth_mode,
+            )
         if pc == "auth-poll":
-            return service.publish_auth_poll(args.device_code, client_id=args.client_id)
+            return service.publish_auth_poll(
+                args.device_code,
+                client_id=args.client_id,
+                auth_mode=args.auth_mode,
+            )
+        if pc == "auth-pat":
+            return service.publish_auth_pat(
+                args.token,
+                validate=not args.no_validate,
+            )
         if pc == "release":
             return service.publish_pack(
                 args.pack_key,
@@ -752,6 +879,7 @@ def main(argv: list[str] | None = None) -> int:
         PermissionError,
         ValueError,
         TypeError,
+        NotImplementedError,
         json.JSONDecodeError,
         GitHubAuthError,
         GitHubReleaseError,

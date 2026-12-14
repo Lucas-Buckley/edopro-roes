@@ -7,6 +7,7 @@ import base64
 import hashlib
 import hmac
 import http.server
+import inspect
 import json
 import mimetypes
 import os
@@ -79,6 +80,9 @@ from studio.core.sync_engine import (
     _resolve_vendor_dir,
     add_friend,
     add_trusted_creator,
+    check_dependency_updates,
+    fetch_creator_catalog,
+    get_settings,
     get_status,
     import_friends,
     import_vault_invite,
@@ -90,9 +94,12 @@ from studio.core.sync_engine import (
     rollback_all,
     set_conflict_policy,
     stage_pack_source,
+    subscribe_creator_packs,
     sync_all,
     sync_pack_from_source,
     unsubscribe_pack,
+    update_settings,
+    upgrade_dependency_pin,
 )
 from studio.net.room_host import RoomHostManager, decode_room_code, discover_best_endpoints
 from studio.publish.art_vault import (
@@ -102,12 +109,15 @@ from studio.publish.art_vault import (
 )
 from studio.publish.card_renderer import render_procedural_card_png
 from studio.publish.github_auth import (
+    AUTH_MODE_OAUTH_APP,
     GitHubAuthError,
     clear_github_token,
+    get_auth_capabilities,
     get_authenticated_user,
     poll_device_flow,
     resolve_github_token,
     save_github_token,
+    save_pat_token,
     start_device_flow,
 )
 from studio.publish.github_release import (
@@ -630,6 +640,57 @@ class StudioService:
             manual_overrides=manual_overrides,
             pack_key_str=pack_key_str,
         )
+
+    def settings_get(self) -> dict[str, Any]:
+        return get_settings(self.profile)
+
+    def settings_update(self, patch: dict[str, Any]) -> dict[str, Any]:
+        return update_settings(self.profile, patch)
+
+    def catalog_fetch(self, source: str) -> dict[str, Any]:
+        cat = fetch_creator_catalog(source)
+        return {
+            "ok": True,
+            "source": source,
+            "creator_id": cat["creator_id"],
+            "display_name": cat["display_name"],
+            "catalog_url": cat.get("catalog_url", ""),
+            "fallback_single_pack": bool(cat.get("fallback_single_pack", False)),
+            "pack_count": len(cat["packs"]),
+            "packs": cat["packs"],
+            "catalog": cat,
+        }
+
+    def catalog_subscribe(
+        self,
+        source: str,
+        *,
+        pack_ids: list[str] | None = None,
+        follow_new_packs: bool = False,
+        policy: str | None = None,
+        allow_unsigned: bool = True,
+        no_vendor_check: bool = False,
+    ) -> dict[str, Any]:
+        return subscribe_creator_packs(
+            self.profile,
+            source,
+            pack_ids=pack_ids,
+            follow_new_packs=follow_new_packs,
+            policy=policy,
+            allow_unsigned=allow_unsigned,
+            vendor_dir=self.vendor_dir,
+            no_vendor_check=no_vendor_check,
+        )
+
+    def workspace_dep_updates(self, pack_ref: str) -> dict[str, Any]:
+        _, _, canonical_key = _parse_pack_ref(pack_ref)
+        return check_dependency_updates(self.profile, canonical_key)
+
+    def workspace_upgrade_dep(
+        self, pack_ref: str, dep_pack_key: str, block_id: str
+    ) -> dict[str, Any]:
+        _, _, canonical_key = _parse_pack_ref(pack_ref)
+        return upgrade_dependency_pin(self.profile, canonical_key, dep_pack_key, block_id)
 
     def friends_list(self) -> dict[str, Any]:
         return list_friends(self.profile)
@@ -1513,6 +1574,9 @@ class StudioService:
 
         dist_dir = Path(out_dir).resolve() if out_dir is not None else (ws_dir / "dist")
         key_dir = self.profile / "config" / "keys"
+        raw_pinned_deps = manifest.get("pinned_dependencies")
+        pinned_deps = raw_pinned_deps if isinstance(raw_pinned_deps, list) and raw_pinned_deps else None
+        raw_desc = manifest.get("description")
         bundle = build_publishable_bundle(
             build_stage,
             creator_id=cid,
@@ -1525,6 +1589,8 @@ class StudioService:
             art_privacy=eff_privacy,
             art_fallback_mode=eff_fallback,
             mechanics=mechanics,
+            pinned_dependencies=pinned_deps,
+            description=str(raw_desc) if isinstance(raw_desc, str) and raw_desc else None,
         )
         # Write signed pack.json into build_stage so local sync_pack_from_source sees TOFU signature
         shutil.copy2(bundle["pack_json_path"], build_stage / "pack.json")
@@ -1717,6 +1783,92 @@ class StudioService:
             }
         raise ValueError("Provide either program or lua_source")
 
+    @staticmethod
+    def _call_psct_fn(fn: Any, primary_arg: Any, candidate_kwargs: dict[str, Any]) -> Any:
+        sig = inspect.signature(fn)
+        accepts_var_kw = any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+        )
+        filtered = {
+            k: v
+            for k, v in candidate_kwargs.items()
+            if v is not None and (accepts_var_kw or k in sig.parameters)
+        }
+        return fn(primary_arg, **filtered)
+
+    def visual_to_psct(
+        self,
+        program: dict[str, Any],
+        *,
+        pack_ref: str | None = None,
+        card: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        try:
+            from studio.compiler import psct_translator
+        except ImportError as exc:
+            raise NotImplementedError(
+                "PSCT translator (studio.compiler.psct_translator) is not installed yet"
+            ) from exc
+        fn = getattr(psct_translator, "blocks_to_psct", None)
+        if not callable(fn):
+            raise NotImplementedError("psct_translator.blocks_to_psct is not available yet")
+        extra = [self._workspace_dir_for(pack_ref, must_exist=True)] if pack_ref else None
+        reg = self._build_block_registry(extra)
+        result = self._call_psct_fn(
+            fn,
+            program,
+            {"block_registry": reg, "registry": reg, "card": card, "card_data": card},
+        )
+        if isinstance(result, str):
+            return {"ok": True, "psct": result, "psct_text": result, "text": result}
+        if isinstance(result, dict):
+            out = {"ok": True, **result}
+            psct_val = out.get("psct") or out.get("psct_text") or out.get("text") or ""
+            out.setdefault("psct", psct_val)
+            out.setdefault("psct_text", psct_val)
+            return out
+        return {"ok": True, "psct": str(result), "psct_text": str(result)}
+
+    def visual_from_psct(
+        self,
+        psct_text: str,
+        *,
+        passcode: int = 0,
+        name: str = "",
+        card_type_hint: str = "Monster",
+        pack_ref: str | None = None,
+        card: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        try:
+            from studio.compiler import psct_translator
+        except ImportError as exc:
+            raise NotImplementedError(
+                "PSCT translator (studio.compiler.psct_translator) is not installed yet"
+            ) from exc
+        fn = getattr(psct_translator, "psct_to_blocks", None)
+        if not callable(fn):
+            raise NotImplementedError("psct_translator.psct_to_blocks is not available yet")
+        extra = [self._workspace_dir_for(pack_ref, must_exist=True)] if pack_ref else None
+        reg = self._build_block_registry(extra)
+        result = self._call_psct_fn(
+            fn,
+            psct_text,
+            {
+                "block_registry": reg,
+                "registry": reg,
+                "passcode": int(passcode or 0),
+                "name": name,
+                "card_type_hint": card_type_hint,
+                "card": card,
+                "card_data": card,
+            },
+        )
+        if isinstance(result, dict):
+            if "program" in result:
+                return {"ok": True, **result}
+            return {"ok": True, "program": result}
+        raise ValueError(f"Unexpected psct_to_blocks return type: {type(result).__name__}")
+
     def mechanics_list(self, pack_ref: str | None = None) -> dict[str, Any]:
         if pack_ref:
             ws_dir = self._workspace_dir_for(pack_ref, must_exist=True)
@@ -1798,8 +1950,10 @@ class StudioService:
     # ------------------------------------------------------------------
 
     def publish_auth_status(self, *, check_remote: bool = False) -> dict[str, Any]:
+        settings = get_settings(self.profile)["settings"]
+        caps = get_auth_capabilities(profile_dir=self.profile, settings=settings)
         tok = resolve_github_token(profile_dir=self.profile, use_gh_cli=True)
-        user = None
+        user = caps.get("active_auth", {}).get("user")
         remote_error = None
         if tok and check_remote:
             try:
@@ -1811,25 +1965,66 @@ class StudioService:
             "authenticated": bool(tok),
             "user": user,
             "remote_error": remote_error,
+            **caps,
         }
 
     def publish_auth_start(
-        self, *, client_id: str | None = None, scopes: str = "repo"
+        self,
+        *,
+        client_id: str | None = None,
+        scopes: str = "repo",
+        auth_mode: str = AUTH_MODE_OAUTH_APP,
     ) -> dict[str, Any]:
-        flow = start_device_flow(client_id=client_id, scopes=scopes)
+        settings = get_settings(self.profile)["settings"]
+        flow = start_device_flow(
+            client_id=client_id,
+            scopes=scopes,
+            auth_mode=auth_mode,
+            settings=settings,
+        )
         return {"ok": True, **flow}
 
     def publish_auth_poll(
-        self, device_code: str, *, client_id: str | None = None
+        self,
+        device_code: str,
+        *,
+        client_id: str | None = None,
+        auth_mode: str = AUTH_MODE_OAUTH_APP,
     ) -> dict[str, Any]:
-        res = poll_device_flow(client_id, device_code)
+        settings = get_settings(self.profile)["settings"]
+        res = poll_device_flow(
+            client_id,
+            device_code,
+            auth_mode=auth_mode,
+            settings=settings,
+        )
         out = dict(res)
         if res.get("status") == "authorized" and res.get("token"):
-            location = save_github_token(res["token"], profile_dir=self.profile)
+            location = save_github_token(
+                res["token"],
+                profile_dir=self.profile,
+                auth_mode=res.get("auth_mode") or auth_mode,
+                user=res.get("user"),
+            )
             out.pop("token", None)
             out["authenticated"] = True
             out["token_store"] = location
         return {"ok": True, **out}
+
+    def publish_auth_pat(
+        self,
+        token: str,
+        *,
+        validate: bool = True,
+        granted_repos: list[str] | None = None,
+    ) -> dict[str, Any]:
+        res = save_pat_token(
+            token,
+            profile_dir=self.profile,
+            validate=validate,
+            granted_repos=granted_repos,
+        )
+        return {"ok": True, **res}
 
     def publish_logout(self) -> dict[str, Any]:
         removed = clear_github_token(profile_dir=self.profile)
@@ -1881,7 +2076,7 @@ class StudioService:
             eff_owner = str(user["login"])
 
         eff_repo = repo_name or DEFAULT_GITHUB_PACK_REPO
-        eff_tag = tag or f"v{eff_version}"
+        eff_tag = tag or f"pack-{pid}-v{eff_version}"
 
         vault_res = None
         vault_invite = None
@@ -1901,6 +2096,8 @@ class StudioService:
             eff_tag,
             bundle,
             include_public_art=(eff_privacy == "public"),
+            update_catalog=True,
+            pack_description=str(manifest.get("description") or ""),
         )
         return {
             "ok": True,
@@ -1980,7 +2177,10 @@ class StudioService:
         )
         room_state_path = self.profile / "config" / "studio_room.json"
         _atomic_write_json(room_state_path, status)
-        return {"ok": True, **status}
+        allow_lan = bool(
+            get_settings(self.profile)["settings"].get("allow_vanilla_lan_override", False)
+        )
+        return {"ok": True, "allow_vanilla_lan_override": allow_lan, **status}
 
     def room_host_stop(self) -> dict[str, Any]:
         res = self.room_manager.stop()
@@ -2002,7 +2202,10 @@ class StudioService:
                     pass
         if probe_port is not None:
             st["discovery"] = discover_best_endpoints(port=int(probe_port), try_upnp=try_upnp)
-        return {"ok": True, **st}
+        allow_lan = bool(
+            get_settings(self.profile)["settings"].get("allow_vanilla_lan_override", False)
+        )
+        return {"ok": True, "allow_vanilla_lan_override": allow_lan, **st}
 
     def room_decode(self, code: str) -> dict[str, Any]:
         return {"ok": True, "room": decode_room_code(code)}
@@ -2191,6 +2394,9 @@ class StudioRequestHandler(http.server.BaseHTTPRequestHandler):
                 },
             )
             return
+        if isinstance(exc, NotImplementedError):
+            self._send_json(501, {"ok": False, "error": "not_implemented", "message": str(exc)})
+            return
         if isinstance(exc, (KeyError, FileNotFoundError)):
             msg = exc.args[0] if isinstance(exc, KeyError) and exc.args else str(exc)
             self._send_json(404, {"ok": False, "error": "not_found", "message": str(msg)})
@@ -2349,6 +2555,17 @@ class StudioRequestHandler(http.server.BaseHTTPRequestHandler):
             self._send_json(200, svc.status())
             return
 
+        if path == "/api/settings":
+            self._send_json(200, svc.settings_get())
+            return
+
+        if path == "/api/catalog":
+            source = self._q1(query, "source") or ""
+            if not source.strip():
+                raise ValueError("source query parameter is required")
+            self._send_json(200, svc.catalog_fetch(source))
+            return
+
         if path == "/api/packs":
             self._send_json(200, svc.packs_list())
             return
@@ -2404,6 +2621,10 @@ class StudioRequestHandler(http.server.BaseHTTPRequestHandler):
             if rest.endswith("/mechanics"):
                 pack_ref = rest[: -len("/mechanics")]
                 self._send_json(200, svc.mechanics_list(pack_ref))
+                return
+            if rest.endswith("/dep-updates"):
+                pack_ref = rest[: -len("/dep-updates")]
+                self._send_json(200, svc.workspace_dep_updates(pack_ref))
                 return
             if rest and "/" not in rest or rest.count("/") == 1:
                 self._send_json(200, svc.workspace_info(rest))
@@ -2571,6 +2792,39 @@ class StudioRequestHandler(http.server.BaseHTTPRequestHandler):
             )
             return
 
+        if path == "/api/settings" and method in ("POST", "PUT", "PATCH"):
+            patch = body.get("settings") if isinstance(body.get("settings"), dict) else body
+            self._send_json(200, svc.settings_update(patch))
+            return
+
+        if path == "/api/catalog/subscribe" and method == "POST":
+            source = str(body.get("source") or "").strip()
+            if not source:
+                raise ValueError("source is required")
+            raw_packs = body.get("pack_ids") if "pack_ids" in body else body.get("packs")
+            pack_ids: list[str] | None = None
+            if not body.get("all") and raw_packs is not None:
+                if isinstance(raw_packs, str):
+                    pack_ids = [p.strip() for p in raw_packs.split(",") if p.strip()]
+                elif isinstance(raw_packs, list):
+                    pack_ids = [str(p).strip() for p in raw_packs if str(p).strip()]
+                else:
+                    raise ValueError("pack_ids must be a list of pack IDs or comma-separated string")
+            self._send_json(
+                200,
+                svc.catalog_subscribe(
+                    source,
+                    pack_ids=pack_ids,
+                    follow_new_packs=bool(
+                        body.get("follow_new_packs", body.get("follow_new", False))
+                    ),
+                    policy=body.get("policy"),
+                    allow_unsigned=bool(body.get("allow_unsigned", True)),
+                    no_vendor_check=bool(body.get("no_vendor_check", False)),
+                ),
+            )
+            return
+
         if path == "/api/friends" and method == "POST":
             self._send_json(
                 200,
@@ -2732,6 +2986,17 @@ class StudioRequestHandler(http.server.BaseHTTPRequestHandler):
                 mech = body.get("mechanics") if isinstance(body.get("mechanics"), dict) else body
                 self._send_json(200, svc.mechanics_save(pack_ref, mech))
                 return
+            if rest.endswith("/upgrade-dep") and method == "POST":
+                pack_ref = rest[: -len("/upgrade-dep")]
+                dep_pack_key = str(body.get("pack_key") or body.get("dep_pack_key") or "").strip()
+                block_id = str(body.get("block_id") or "").strip()
+                if not dep_pack_key or not block_id:
+                    raise ValueError("pack_key and block_id are required")
+                self._send_json(
+                    200,
+                    svc.workspace_upgrade_dep(pack_ref, dep_pack_key, block_id),
+                )
+                return
 
         if path == "/api/cards" and method == "POST":
             pack_ref = str(body.get("pack") or body.get("pack_key") or self._q1(query, "pack") or "")
@@ -2839,6 +3104,39 @@ class StudioRequestHandler(http.server.BaseHTTPRequestHandler):
             )
             return
 
+        if path == "/api/visual/to-psct" and method == "POST":
+            prog = body.get("program") if isinstance(body.get("program"), dict) else body
+            self._send_json(
+                200,
+                svc.visual_to_psct(
+                    prog,
+                    pack_ref=body.get("pack") or body.get("pack_key") or self._q1(query, "pack"),
+                    card=body.get("card") if isinstance(body.get("card"), dict) else None,
+                ),
+            )
+            return
+
+        if path == "/api/visual/from-psct" and method == "POST":
+            psct_text = str(
+                body.get("psct")
+                or body.get("psct_text")
+                or body.get("effect_text")
+                or body.get("text")
+                or ""
+            )
+            self._send_json(
+                200,
+                svc.visual_from_psct(
+                    psct_text,
+                    passcode=int(body.get("passcode") or 0),
+                    name=str(body.get("name") or ""),
+                    card_type_hint=str(body.get("card_type_hint") or "Monster"),
+                    pack_ref=body.get("pack") or body.get("pack_key") or self._q1(query, "pack"),
+                    card=body.get("card") if isinstance(body.get("card"), dict) else None,
+                ),
+            )
+            return
+
         if path == "/api/mechanics" and method in ("POST", "PUT"):
             pack_ref = str(body.get("pack") or body.get("pack_key") or self._q1(query, "pack") or "")
             mech = body.get("mechanics") if isinstance(body.get("mechanics"), dict) else {
@@ -2853,6 +3151,7 @@ class StudioRequestHandler(http.server.BaseHTTPRequestHandler):
                 svc.publish_auth_start(
                     client_id=body.get("client_id"),
                     scopes=str(body.get("scopes") or "repo"),
+                    auth_mode=str(body.get("auth_mode") or AUTH_MODE_OAUTH_APP),
                 ),
             )
             return
@@ -2863,6 +3162,24 @@ class StudioRequestHandler(http.server.BaseHTTPRequestHandler):
                 svc.publish_auth_poll(
                     str(body.get("device_code") or ""),
                     client_id=body.get("client_id"),
+                    auth_mode=str(body.get("auth_mode") or AUTH_MODE_OAUTH_APP),
+                ),
+            )
+            return
+
+        if path == "/api/publish/auth/pat" and method == "POST":
+            raw_repos = body.get("granted_repos")
+            granted_repos = (
+                [str(r) for r in raw_repos]
+                if isinstance(raw_repos, list)
+                else None
+            )
+            self._send_json(
+                200,
+                svc.publish_auth_pat(
+                    str(body.get("token") or ""),
+                    validate=bool(body.get("validate", True)),
+                    granted_repos=granted_repos,
                 ),
             )
             return
