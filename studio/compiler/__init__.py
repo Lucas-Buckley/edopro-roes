@@ -24,6 +24,11 @@ from studio.compiler.lua_parser import (
     tokenize_lua,
     validate_lua_syntax,
 )
+from studio.compiler.psct_translator import (
+    blocks_to_psct,
+    psct_to_blocks,
+    sync_three_way,
+)
 from studio.compiler.verifier import verify_card_in_engine
 
 __all__ = [
@@ -40,10 +45,13 @@ __all__ = [
     "VALUE_NODE_KINDS",
     "ValueNode",
     "VisualCardProgram",
+    "blocks_to_psct",
     "compile_program_to_lua",
     "parse_lua_to_program",
     "program_from_dict",
     "program_to_dict",
+    "psct_to_blocks",
+    "sync_three_way",
     "tokenize_lua",
     "validate_lua_syntax",
     "validate_program",

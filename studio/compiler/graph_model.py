@@ -21,6 +21,20 @@ EFFECT_CATEGORIES = (
 
 OPT_MODES = ("none", "soft", "hard")
 
+PSCT_CONJUNCTIONS = ("", "and_if_you_do", "then", "also", "also_after_that")
+
+PSCT_FALLBACK_LANES = (
+    "conditions",
+    "costs",
+    "targets",
+    "operations",
+    "triggers",
+    "modifiers",
+    "general",
+)
+
+FILTER_COMBINATORS = ("and", "or", "not")
+
 VALUE_NODE_KINDS = (
     "atk_of_card",
     "count_matching",
@@ -28,11 +42,273 @@ VALUE_NODE_KINDS = (
     "constant",
     "expr_card_atk",
     "expr_higher_atk_than",
+    "expr_count_matching",
+    "expr_multiply",
+    "expr_card_level",
+    "expr_card_def",
+    "expr_lp_diff",
+    "filter_pipeline",
+    "filter_is_type",
+    "filter_is_setcode",
+    "filter_level_range",
+    "filter_atk_compare",
+    "filter_boolean_combine",
 )
 
 
 def _is_strict_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
+
+
+@dataclass
+class FilterPipelineSpec:
+    """Composable multi-clause card filter specification."""
+
+    location: str = ""
+    controller: str = ""
+    card_type: str = ""
+    subtype: str = ""
+    attribute: str = ""
+    race: str = ""
+    setcode: str | int = ""
+    exact_code: str | int = ""
+    mentions_name: str | int = ""
+    min_level: int | None = None
+    max_level: int | None = None
+    min_atk: int | None = None
+    max_atk: int | None = None
+    min_def: int | None = None
+    max_def: int | None = None
+    position: str = ""
+    has_counter: str | int = ""
+    summoned_this_turn: bool | None = None
+    combinator: str = "and"
+    clauses: list[FilterPipelineSpec] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {"combinator": self.combinator}
+        for key in (
+            "location",
+            "controller",
+            "card_type",
+            "subtype",
+            "attribute",
+            "race",
+            "setcode",
+            "exact_code",
+            "mentions_name",
+            "position",
+            "has_counter",
+        ):
+            val = getattr(self, key)
+            if val != "" and val is not None:
+                out[key] = val
+        for key in (
+            "min_level",
+            "max_level",
+            "min_atk",
+            "max_atk",
+            "min_def",
+            "max_def",
+            "summoned_this_turn",
+        ):
+            val = getattr(self, key)
+            if val is not None:
+                out[key] = val
+        if self.clauses:
+            out["clauses"] = [c.to_dict() for c in self.clauses]
+        return out
+
+    @classmethod
+    def from_dict(
+        cls,
+        raw: dict[str, Any],
+        ctx: str = "filter_pipeline",
+    ) -> FilterPipelineSpec:
+        if not isinstance(raw, dict):
+            raise ValueError(f"{ctx} must be a dict")
+
+        combinator = raw.get("combinator", "and")
+        if not isinstance(combinator, str) or combinator not in FILTER_COMBINATORS:
+            raise ValueError(
+                f"{ctx}.combinator must be one of {FILTER_COMBINATORS}, got {combinator!r}"
+            )
+
+        str_vals: dict[str, str] = {}
+        for key in (
+            "location",
+            "controller",
+            "card_type",
+            "subtype",
+            "attribute",
+            "race",
+            "position",
+        ):
+            val = raw.get(key, "")
+            if val is None:
+                val = ""
+            if not isinstance(val, str):
+                raise ValueError(f"{ctx}.{key} must be a string")
+            str_vals[key] = val.strip()
+
+        code_vals: dict[str, str | int] = {}
+        for key in ("setcode", "exact_code", "mentions_name", "has_counter"):
+            val = raw.get(key, "")
+            if val is None:
+                val = ""
+            if isinstance(val, str):
+                code_vals[key] = val.strip()
+            elif _is_strict_int(val):
+                code_vals[key] = val
+            else:
+                raise ValueError(f"{ctx}.{key} must be a string or int")
+
+        bound_vals: dict[str, int | None] = {}
+        for key in (
+            "min_level",
+            "max_level",
+            "min_atk",
+            "max_atk",
+            "min_def",
+            "max_def",
+        ):
+            val = raw.get(key)
+            if val is not None:
+                if not _is_strict_int(val) or val < 0:
+                    raise ValueError(f"{ctx}.{key} must be a non-negative int or None")
+            bound_vals[key] = val
+
+        for lo_key, hi_key in (
+            ("min_level", "max_level"),
+            ("min_atk", "max_atk"),
+            ("min_def", "max_def"),
+        ):
+            lo = bound_vals[lo_key]
+            hi = bound_vals[hi_key]
+            if lo is not None and hi is not None and lo > hi:
+                raise ValueError(f"{ctx}.{lo_key} ({lo}) cannot exceed {hi_key} ({hi})")
+
+        summoned_this_turn = raw.get("summoned_this_turn")
+        if summoned_this_turn is not None and not isinstance(summoned_this_turn, bool):
+            raise ValueError(f"{ctx}.summoned_this_turn must be a bool or None")
+
+        raw_clauses = raw.get("clauses", [])
+        if raw_clauses is None:
+            raw_clauses = []
+        if not isinstance(raw_clauses, list):
+            raise ValueError(f"{ctx}.clauses must be a list")
+        clauses: list[FilterPipelineSpec] = []
+        for idx, item in enumerate(raw_clauses):
+            if isinstance(item, FilterPipelineSpec):
+                clauses.append(item)
+            elif isinstance(item, dict):
+                clauses.append(cls.from_dict(item, ctx=f"{ctx}.clauses[{idx}]"))
+            else:
+                raise ValueError(f"{ctx}.clauses[{idx}] must be a dict")
+
+        return cls(
+            location=str_vals["location"],
+            controller=str_vals["controller"],
+            card_type=str_vals["card_type"],
+            subtype=str_vals["subtype"],
+            attribute=str_vals["attribute"],
+            race=str_vals["race"],
+            setcode=code_vals["setcode"],
+            exact_code=code_vals["exact_code"],
+            mentions_name=code_vals["mentions_name"],
+            min_level=bound_vals["min_level"],
+            max_level=bound_vals["max_level"],
+            min_atk=bound_vals["min_atk"],
+            max_atk=bound_vals["max_atk"],
+            min_def=bound_vals["min_def"],
+            max_def=bound_vals["max_def"],
+            position=str_vals["position"],
+            has_counter=code_vals["has_counter"],
+            summoned_this_turn=summoned_this_turn,
+            combinator=combinator,
+            clauses=clauses,
+        )
+
+
+def normalize_filter_pipeline(
+    raw: FilterPipelineSpec | dict[str, Any],
+    ctx: str = "filter_pipeline",
+) -> dict[str, Any]:
+    """Validate and normalize a composable filter pipeline into a JSON-ready dict."""
+    if isinstance(raw, FilterPipelineSpec):
+        return FilterPipelineSpec.from_dict(raw.to_dict(), ctx=ctx).to_dict()
+    return FilterPipelineSpec.from_dict(raw, ctx=ctx).to_dict()
+
+
+def _normalize_psct_highlights(raw: Any, ctx: str) -> list[dict[str, Any]]:
+    """Validate and normalize PSCT fallback highlight span metadata."""
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        raise ValueError(f"{ctx}.psct_fallback_highlights must be a list")
+    out: list[dict[str, Any]] = []
+    for idx, item in enumerate(raw):
+        if not isinstance(item, dict):
+            raise ValueError(f"{ctx}.psct_fallback_highlights[{idx}] must be a dict")
+        norm = dict(item)
+        for start_key, end_key in (
+            ("start", "end"),
+            ("byte_start", "byte_end"),
+            ("char_start", "char_end"),
+        ):
+            s_val = norm.get(start_key)
+            e_val = norm.get(end_key)
+            if s_val is not None and (not _is_strict_int(s_val) or s_val < 0):
+                raise ValueError(
+                    f"{ctx}.psct_fallback_highlights[{idx}].{start_key} must be a non-negative int"
+                )
+            if e_val is not None and (not _is_strict_int(e_val) or e_val < 0):
+                raise ValueError(
+                    f"{ctx}.psct_fallback_highlights[{idx}].{end_key} must be a non-negative int"
+                )
+            if s_val is not None and e_val is not None and e_val < s_val:
+                raise ValueError(
+                    f"{ctx}.psct_fallback_highlights[{idx}].{end_key} must be >= {start_key}"
+                )
+        if "lane" in norm and norm["lane"] is not None:
+            if not isinstance(norm["lane"], str):
+                raise ValueError(
+                    f"{ctx}.psct_fallback_highlights[{idx}].lane must be a string"
+                )
+            lane = norm["lane"].strip()
+            if lane and lane not in PSCT_FALLBACK_LANES:
+                raise ValueError(
+                    f"{ctx}.psct_fallback_highlights[{idx}].lane must be one of {PSCT_FALLBACK_LANES}, got {lane!r}"
+                )
+            norm["lane"] = lane
+        for text_key in ("note", "reason", "text"):
+            if text_key in norm and norm[text_key] is not None and not isinstance(norm[text_key], str):
+                raise ValueError(
+                    f"{ctx}.psct_fallback_highlights[{idx}].{text_key} must be a string"
+                )
+        out.append(norm)
+    return out
+
+
+def _validate_psct_fallback_params(params: dict[str, Any], ctx: str) -> None:
+    """Validate parameter fields for a `builtin:psct_fallback` step."""
+    if "text" in params and params["text"] is not None and not isinstance(params["text"], str):
+        raise ValueError(f"{ctx}.params.text must be a string")
+    if "reason" in params and params["reason"] is not None and not isinstance(params["reason"], str):
+        raise ValueError(f"{ctx}.params.reason must be a string")
+    if "lane" in params and params["lane"] is not None:
+        if not isinstance(params["lane"], str):
+            raise ValueError(f"{ctx}.params.lane must be a string")
+        lane = params["lane"].strip()
+        if lane and lane not in PSCT_FALLBACK_LANES:
+            raise ValueError(
+                f"{ctx}.params.lane must be one of {PSCT_FALLBACK_LANES}, got {lane!r}"
+            )
+    for sug_key in ("suggested_categories", "suggested"):
+        if sug_key in params and params[sug_key] is not None:
+            sval = params[sug_key]
+            if not isinstance(sval, list) or not all(isinstance(x, str) for x in sval):
+                raise ValueError(f"{ctx}.params.{sug_key} must be a list of strings")
 
 
 @dataclass
@@ -100,13 +376,22 @@ class ValueNode:
         params = raw.get("params", {})
         if not isinstance(params, dict):
             raise ValueError("ValueNode.params must be a dict")
+        norm_params = dict(params)
+        norm_kind = kind.strip()
+        if norm_kind in ("filter_pipeline", "builtin:filter_pipeline"):
+            norm_params = normalize_filter_pipeline(norm_params, ctx=f"ValueNode({node_id}).params")
+        elif "filter_pipeline" in norm_params and isinstance(norm_params["filter_pipeline"], dict):
+            norm_params["filter_pipeline"] = normalize_filter_pipeline(
+                norm_params["filter_pipeline"],
+                ctx=f"ValueNode({node_id}).params.filter_pipeline",
+            )
         block_id = raw.get("block_id", "")
         if not isinstance(block_id, str):
             raise ValueError("ValueNode.block_id must be a string")
         return cls(
             node_id=node_id.strip(),
-            kind=kind.strip(),
-            params=dict(params),
+            kind=norm_kind,
+            params=norm_params,
             block_id=block_id.strip(),
         )
 
@@ -187,16 +472,49 @@ def _normalize_step(raw: Any, ctx: str) -> dict[str, Any]:
     else:
         step["params"] = {}
 
+    if step["block_id"] in ("builtin:psct_fallback", "psct_fallback"):
+        _validate_psct_fallback_params(step["params"], ctx)
+
+    if step["block_id"] in ("builtin:filter_pipeline", "filter_pipeline"):
+        step["params"] = normalize_filter_pipeline(step["params"], ctx=f"{ctx}.params")
+    elif isinstance(step["params"].get("filter_pipeline"), dict):
+        step["params"]["filter_pipeline"] = normalize_filter_pipeline(
+            step["params"]["filter_pipeline"],
+            ctx=f"{ctx}.params.filter_pipeline",
+        )
+    elif isinstance(step["params"].get("filter"), dict):
+        step["params"]["filter"] = normalize_filter_pipeline(
+            step["params"]["filter"],
+            ctx=f"{ctx}.params.filter",
+        )
+
+    if "conjunction" in raw and raw["conjunction"] is not None:
+        conj = raw["conjunction"]
+        if not isinstance(conj, str) or conj not in PSCT_CONJUNCTIONS:
+            raise ValueError(
+                f"{ctx}: conjunction must be one of {PSCT_CONJUNCTIONS}, got {conj!r}"
+            )
+        step["conjunction"] = conj
+
     if "condition_socket" in raw and raw["condition_socket"] is not None:
         cs = raw["condition_socket"]
         if isinstance(cs, dict):
-            step["condition_socket"] = dict(cs)
+            cs_copy = dict(cs)
+            if isinstance(cs_copy.get("block_id"), str) and cs_copy["block_id"].strip() in (
+                "builtin:psct_fallback",
+                "psct_fallback",
+            ):
+                cs_params = cs_copy.get("params", {})
+                if not isinstance(cs_params, dict):
+                    raise ValueError(f"{ctx}.condition_socket.params must be a dict")
+                _validate_psct_fallback_params(cs_params, f"{ctx}.condition_socket")
+            step["condition_socket"] = cs_copy
         elif isinstance(cs, str):
             step["condition_socket"] = {"block_id": "builtin:cond_custom_lua", "params": {"code": cs}}
         else:
             raise ValueError(f"{ctx}: condition_socket must be a dict or string")
 
-    for seq_key in ("then_steps", "else_steps", "steps"):
+    for seq_key in ("then_steps", "else_steps", "steps", "first_steps", "next_steps"):
         if seq_key in raw and raw[seq_key] is not None:
             seq_val = raw[seq_key]
             if not isinstance(seq_val, list):
@@ -264,6 +582,8 @@ class EffectGraph:
     data_edges: list[DataEdge] = field(default_factory=list)
     raw_lua: str = ""
     helper_functions: dict[str, str] = field(default_factory=dict)
+    effect_text_psct: str = ""
+    psct_fallback_highlights: list[dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -292,6 +612,10 @@ class EffectGraph:
             out["raw_lua"] = self.raw_lua
         if self.helper_functions:
             out["helper_functions"] = dict(self.helper_functions)
+        if self.effect_text_psct:
+            out["effect_text_psct"] = self.effect_text_psct
+        if self.psct_fallback_highlights:
+            out["psct_fallback_highlights"] = [dict(h) for h in self.psct_fallback_highlights]
         return out
 
     @classmethod
@@ -370,6 +694,17 @@ class EffectGraph:
                 f"effects[{index}].helper_functions must map strings to strings"
             )
 
+        effect_text_psct = raw.get("effect_text_psct", "")
+        if effect_text_psct is None:
+            effect_text_psct = ""
+        if not isinstance(effect_text_psct, str):
+            raise ValueError(f"effects[{index}].effect_text_psct must be a string")
+
+        psct_fallback_highlights = _normalize_psct_highlights(
+            raw.get("psct_fallback_highlights", []),
+            ctx=f"effects[{index}]",
+        )
+
         return cls(
             effect_id=effect_id.strip(),
             description_index=desc_idx,
@@ -389,6 +724,8 @@ class EffectGraph:
             data_edges=data_edges,
             raw_lua=raw_lua,
             helper_functions=dict(helper_fns),
+            effect_text_psct=effect_text_psct,
+            psct_fallback_highlights=psct_fallback_highlights,
         )
 
 
@@ -402,7 +739,7 @@ def _collect_blocks_from_steps(steps: list[dict[str, Any]], seen: list[str]) -> 
             cbid = cs.get("block_id")
             if isinstance(cbid, str) and cbid and cbid not in seen:
                 seen.append(cbid)
-        for key in ("then_steps", "else_steps", "steps"):
+        for key in ("then_steps", "else_steps", "steps", "first_steps", "next_steps"):
             if isinstance(step.get(key), list):
                 _collect_blocks_from_steps(step[key], seen)
         if isinstance(step.get("branches"), dict):
@@ -424,10 +761,18 @@ def _collect_branch_nodes_from_steps(
     for step in steps:
         bid = step.get("block_id", "")
         is_branch = (
-            bid in ("builtin:branch_if", "builtin:player_choice", "builtin:for_each_matching")
+            bid
+            in (
+                "builtin:branch_if",
+                "builtin:player_choice",
+                "builtin:for_each_matching",
+                "builtin:psct_conjunction",
+            )
             or "branches" in step
             or "then_steps" in step
             or "options" in step
+            or "first_steps" in step
+            or "next_steps" in step
         )
         if is_branch:
             counter[0] += 1
@@ -442,6 +787,12 @@ def _collect_branch_nodes_from_steps(
             if "steps" in step:
                 branches["body"] = list(step["steps"])
                 _collect_branch_nodes_from_steps(step["steps"], effect_id, out, counter)
+            if "first_steps" in step:
+                branches["first"] = list(step["first_steps"])
+                _collect_branch_nodes_from_steps(step["first_steps"], effect_id, out, counter)
+            if "next_steps" in step:
+                branches["next"] = list(step["next_steps"])
+                _collect_branch_nodes_from_steps(step["next_steps"], effect_id, out, counter)
             if "branches" in step:
                 for bname, bsteps in step["branches"].items():
                     branches[bname] = list(bsteps)
@@ -477,6 +828,8 @@ class VisualCardProgram:
     nodes: list[BranchNode] = field(default_factory=list)
     edges: list[DataEdge] = field(default_factory=list)
     prelude_lua: str = ""
+    effect_text_psct: str = ""
+    psct_fallback_highlights: list[dict[str, Any]] = field(default_factory=list)
 
     def compute_blocks_used(self) -> list[str]:
         seen: list[str] = list(self.blocks_used)
@@ -503,6 +856,10 @@ class VisualCardProgram:
         }
         if self.prelude_lua:
             out["prelude_lua"] = self.prelude_lua
+        if self.effect_text_psct:
+            out["effect_text_psct"] = self.effect_text_psct
+        if self.psct_fallback_highlights:
+            out["psct_fallback_highlights"] = [dict(h) for h in self.psct_fallback_highlights]
         return out
 
 
@@ -556,6 +913,17 @@ def program_from_dict(data: dict[str, Any]) -> VisualCardProgram:
     if not isinstance(prelude_lua, str):
         raise ValueError("VisualCardProgram.prelude_lua must be a string")
 
+    effect_text_psct = data.get("effect_text_psct", "")
+    if effect_text_psct is None:
+        effect_text_psct = ""
+    if not isinstance(effect_text_psct, str):
+        raise ValueError("VisualCardProgram.effect_text_psct must be a string")
+
+    psct_fallback_highlights = _normalize_psct_highlights(
+        data.get("psct_fallback_highlights", []),
+        ctx="VisualCardProgram",
+    )
+
     if not nodes:
         counter = [0]
         for eff in effects:
@@ -576,6 +944,8 @@ def program_from_dict(data: dict[str, Any]) -> VisualCardProgram:
         nodes=nodes,
         edges=edges,
         prelude_lua=prelude_lua,
+        effect_text_psct=effect_text_psct,
+        psct_fallback_highlights=psct_fallback_highlights,
     )
     prog.blocks_used = prog.compute_blocks_used()
     return prog

@@ -12,6 +12,7 @@ from studio.compiler.graph_model import (
     EffectGraph,
     VisualCardProgram,
     _collect_branch_nodes_from_steps,
+    normalize_filter_pipeline,
 )
 
 LUA_KEYWORDS = frozenset(
@@ -230,11 +231,9 @@ def validate_lua_syntax(lua_source: str) -> list[str]:
             elif tok.value in ("for", "while"):
                 block_stack.append((tok.value, tok.line))
             elif tok.value == "do":
-                # 'do' following 'for' or 'while' completes that header; standalone 'do' opens a block
                 prev = tokens[idx - 1] if idx > 0 else None
                 is_loop_do = False
                 if block_stack and block_stack[-1][0] in ("for", "while"):
-                    # Check if we haven't opened another block since for/while
                     for k in range(idx - 1, -1, -1):
                         if tokens[k].kind == "kw" and tokens[k].value in ("for", "while"):
                             is_loop_do = True
@@ -290,7 +289,6 @@ def _find_matching_end(tokens: list[Token], start_idx: int) -> int:
             if tok.value in ("function", "if", "for", "while", "repeat"):
                 depth += 1
             elif tok.value == "do":
-                # Only push if standalone 'do' (not loop header 'do')
                 is_loop_do = False
                 for k in range(i - 1, start_idx - 1, -1):
                     if tokens[k].kind == "kw" and tokens[k].value in ("for", "while"):
@@ -352,11 +350,17 @@ def _split_statements(tokens: list[Token]) -> list[list[Token]]:
     i = 0
 
     def _is_expr_continuation(prev: Token, nxt: Token) -> bool:
-        if prev.kind == "op" and prev.value in ("=", ",", ".", ":", "+", "-", "*", "/", "%", "^", "&", "|", "~", "<", ">", "==", "~=", "<=", ">=", "<<", ">>", "//", ".."):
+        if prev.kind == "op" and prev.value in (
+            "=", ",", ".", ":", "+", "-", "*", "/", "%", "^", "&", "|", "~",
+            "<", ">", "==", "~=", "<=", ">=", "<<", ">>", "//", "..",
+        ):
             return True
         if prev.kind == "kw" and prev.value in ("and", "or", "not", "return", "local"):
             return True
-        if nxt.kind == "op" and nxt.value in ("(", "{", "[", ".", ":", "=", ",", "+", "-", "*", "/", "%", "^", "&", "|", "~", "<", ">", "==", "~=", "<=", ">=", "<<", ">>", "//", ".."):
+        if nxt.kind == "op" and nxt.value in (
+            "(", "{", "[", ".", ":", "=", ",", "+", "-", "*", "/", "%", "^",
+            "&", "|", "~", "<", ">", "==", "~=", "<=", ">=", "<<", ">>", "//", "..",
+        ):
             return True
         if nxt.kind == "kw" and nxt.value in ("and", "or"):
             return True
@@ -368,11 +372,9 @@ def _split_statements(tokens: list[Token]) -> list[list[Token]]:
             continue
         tok = tokens[i]
 
-        # Compound block statements starting with keyword
         if tok.kind == "kw" and tok.value in ("if", "for", "while", "do", "repeat", "function"):
             end_i = _find_matching_end(tokens, i)
             if tok.value == "repeat":
-                # Include until expression
                 j = end_i + 1
                 pdepth = 0
                 while j < n:
@@ -390,14 +392,12 @@ def _split_statements(tokens: list[Token]) -> list[list[Token]]:
                 i = end_i + 1
             continue
 
-        # Local function definition
         if tok.kind == "kw" and tok.value == "local" and i + 1 < n and tokens[i + 1].kind == "kw" and tokens[i + 1].value == "function":
             end_i = _find_matching_end(tokens, i + 1)
             stmts.append(tokens[i : end_i + 1])
             i = end_i + 1
             continue
 
-        # Simple / expression / assignment / return statement
         start = i
         paren_depth = 0
         block_depth = 0
@@ -415,7 +415,6 @@ def _split_statements(tokens: list[Token]) -> list[list[Token]]:
                 if cur.value in ("function", "if", "for", "while", "repeat"):
                     block_depth += 1
                 elif cur.value == "do" and block_depth == 0 and i > start:
-                    # e.g., standalone do? Shouldn't happen mid-expr unless inline
                     block_depth += 1
                 elif cur.value in ("end", "until"):
                     block_depth = max(0, block_depth - 1)
@@ -459,17 +458,14 @@ def _parse_top_level(
         if not st:
             continue
         src = _slice_src(source, st)
-        # Duel.LoadScript("...")
         m_load = re.fullmatch(r'Duel\.LoadScript\(\s*["\']([^"\']+)["\']\s*\)', src)
         if m_load:
             mod = m_load.group(1)
             if mod not in helpers:
                 helpers.append(mod)
             continue
-        # local s,id=GetID()
         if re.fullmatch(r"local\s+s\s*,\s*id\s*=\s*GetID\(\s*\)", src):
             continue
-        # function s.<name>(...) ... end
         if (
             len(st) >= 6
             and st[0].kind == "kw"
@@ -500,13 +496,6 @@ def _parse_top_level(
     return helpers, funcs, prelude
 
 
-def _unquote(s: str) -> str:
-    s = s.strip()
-    if len(s) >= 2 and ((s[0] == '"' and s[-1] == '"') or (s[0] == "'" and s[-1] == "'")):
-        return s[1:-1]
-    return s
-
-
 def _int_or_none(s: str) -> int | None:
     s = s.strip()
     if re.fullmatch(r"-?\d+", s):
@@ -514,14 +503,9 @@ def _int_or_none(s: str) -> int | None:
     return None
 
 
-def _parse_condition_expr(
-    expr_src: str,
-    registry: BlockRegistry,
-) -> list[dict[str, Any]]:
-    """Parse a Lua boolean condition expression into condition block steps."""
-    # Split on top-level 'and'
+def _split_top_level_kw(expr_src: str, kw: str) -> list[str]:
     toks, _ = tokenize_lua(expr_src)
-    clauses: list[list[Token]] = []
+    parts: list[str] = []
     cur: list[Token] = []
     pdepth = 0
     for tok in toks:
@@ -529,110 +513,270 @@ def _parse_condition_expr(
             pdepth += 1
         elif tok.kind == "op" and tok.value in (")", "}", "]"):
             pdepth = max(0, pdepth - 1)
-        if tok.kind == "kw" and tok.value == "and" and pdepth == 0:
-            clauses.append(cur)
+        if tok.kind == "kw" and tok.value == kw and pdepth == 0:
+            s = _slice_src(expr_src, cur)
+            if s:
+                parts.append(s)
             cur = []
         else:
             cur.append(tok)
-    if cur:
-        clauses.append(cur)
+    s = _slice_src(expr_src, cur)
+    if s:
+        parts.append(s)
+    return parts
 
-    steps: list[dict[str, Any]] = []
-    for cl in clauses:
-        csrc = _slice_src(expr_src, cl)
-        if not csrc:
+
+def _strip_outer_parens(expr: str) -> str:
+    s = expr.strip()
+    while s.startswith("(") and s.endswith(")"):
+        toks, _ = tokenize_lua(s)
+        if toks and toks[0].value == "(" and _find_matching_paren(toks, 0) == len(toks) - 1:
+            s = s[1:-1].strip()
+        else:
+            break
+    return s
+
+
+def _extract_filter_pipeline(
+    fn_body_src: str,
+    funcs: dict[str, _ParsedFunc] | None = None,
+    _depth: int = 0,
+) -> dict[str, Any] | None:
+    """Extract a composable FilterPipelineSpec dict from a filter body if all clauses are preset."""
+    if _depth > 4:
+        return None
+    m_body = re.fullmatch(r"return\s+(.+)", fn_body_src.strip(), re.DOTALL)
+    if not m_body:
+        return None
+    expr = _strip_outer_parens(m_body.group(1))
+    if not expr or expr == "true":
+        return None
+
+    # Handle top-level 'or' vs 'and'
+    or_parts = _split_top_level_kw(expr, "or")
+    if len(or_parts) > 1:
+        sub_clauses: list[dict[str, Any]] = []
+        for op_part in or_parts:
+            sub = _extract_filter_pipeline(f"return {op_part}", funcs, _depth + 1)
+            if sub is None:
+                return None
+            sub_clauses.append(sub)
+        return normalize_filter_pipeline({"combinator": "or", "clauses": sub_clauses})
+
+    and_parts = _split_top_level_kw(expr, "and")
+    spec: dict[str, Any] = {"combinator": "and"}
+    clauses: list[dict[str, Any]] = []
+    has_filter_clause = False
+
+    for raw_cl in and_parts:
+        cl = _strip_outer_parens(raw_cl)
+        if not cl:
             continue
-        matched = registry.match_reverse_pattern(csrc)
-        if matched:
-            blk, params = matched
-            steps.append({"block_id": blk.block_id, "params": params})
-            continue
-        if re.fullmatch(r"Duel\.IsMainPhase\(\s*\)", csrc):
-            steps.append({"block_id": "builtin:cond_phase_main", "params": {}})
-            continue
-        m_tp = re.fullmatch(r"Duel\.GetTurnPlayer\(\s*\)\s*==\s*(.+)", csrc)
-        if m_tp:
-            steps.append({"block_id": "builtin:cond_turn_player", "params": {"owner": m_tp.group(1).strip()}})
-            continue
-        m_lp = re.fullmatch(r"Duel\.GetLP\(\s*tp\s*\)\s*<\s*(\d+)", csrc)
-        if m_lp:
-            steps.append({"block_id": "builtin:cond_lp_below", "params": {"lp": int(m_lp.group(1))}})
-            continue
+
+        # Ignore standard movement/cost/summon ability checks
         if re.fullmatch(
-            r"Duel\.GetFieldGroupCount\(\s*tp\s*,\s*0\s*,\s*LOCATION_MZONE\s*\)\s*>\s*Duel\.GetFieldGroupCount\(\s*tp\s*,\s*LOCATION_MZONE\s*,\s*0\s*\)",
-            csrc,
+            r"c:(?:IsAbleToHand|IsAbleToGrave|IsAbleToGraveAsCost|IsAbleToRemove|"
+            r"IsAbleToRemoveAsCost|IsAbleToDeck|IsReleasable|IsDiscardable)\(\s*\)",
+            cl,
         ):
-            steps.append({"block_id": "builtin:cond_opponent_controls_more", "params": {}})
             continue
-        m_ctrl = re.fullmatch(
-            r"(not\s+)?Duel\.IsExistingMatchingCard\(\s*aux\.FaceupFilter\(\s*Card\.IsCode\s*,\s*([^)]+)\)\s*,\s*tp\s*,\s*LOCATION_ONFIELD\s*,\s*0\s*,\s*1\s*,\s*nil\s*\)",
-            csrc,
-        )
-        if m_ctrl:
-            steps.append(
-                {
-                    "block_id": "builtin:cond_control_name",
-                    "params": {
-                        "card_code": m_ctrl.group(2).strip(),
-                        "negate": bool(m_ctrl.group(1)),
-                    },
-                }
-            )
+        if re.fullmatch(r"c:IsCanBeSpecialSummoned\(\s*e\s*,\s*0\s*,\s*tp\s*,\s*(?:true|false)\s*,\s*(?:true|false)\s*\)", cl):
             continue
-        steps.append({"block_id": "builtin:cond_custom_lua", "params": {"code": csrc}})
-    return steps
 
+        # Referenced s.filter_N(c[,tp])
+        m_sref = re.fullmatch(r"s\.([a-zA-Z_]\w*)\(\s*c(?:\s*,\s*tp)?\s*\)", cl)
+        if m_sref and funcs and m_sref.group(1) in funcs:
+            sub = _extract_filter_pipeline(funcs[m_sref.group(1)].body_src, funcs, _depth + 1)
+            if sub is None:
+                return None
+            if len(and_parts) == 1 or (not sub.get("clauses") and sub.get("combinator", "and") == "and"):
+                for k, v in sub.items():
+                    if k != "combinator" and k not in spec:
+                        spec[k] = v
+                if sub.get("clauses"):
+                    clauses.extend(sub["clauses"])
+            else:
+                clauses.append(sub)
+            has_filter_clause = True
+            continue
 
-def _parse_condition_fn(
-    fn_src: str,
-    fn_tokens: list[Token],
-    registry: BlockRegistry,
-) -> list[dict[str, Any]]:
-    stmts = _split_statements(fn_tokens)
-    if len(stmts) == 1 and stmts[0] and stmts[0][0].kind == "kw" and stmts[0][0].value == "return":
-        expr_src = _slice_src(fn_src, stmts[0][1:])
-        return _parse_condition_expr(expr_src, registry)
-    return [{"block_id": "builtin:cond_custom_lua", "params": {"code": _slice_src(fn_src, fn_tokens)}}]
+        # Nested 'or' inside parentheses
+        if _split_top_level_kw(cl, "or") and len(_split_top_level_kw(cl, "or")) > 1:
+            sub = _extract_filter_pipeline(f"return {cl}", funcs, _depth + 1)
+            if sub is None:
+                return None
+            clauses.append(sub)
+            has_filter_clause = True
+            continue
 
+        # Negation `not (<expr>)`
+        if cl.startswith("not ") or cl.startswith("not("):
+            inner = _strip_outer_parens(cl[3:].strip())
+            if inner == "c:IsStatus(STATUS_SUMMON_TURN|STATUS_SPSUMMON_TURN|STATUS_FLIP_SUMMON_TURN)" and "summoned_this_turn" not in spec:
+                spec["summoned_this_turn"] = False
+                has_filter_clause = True
+                continue
+            sub = _extract_filter_pipeline(f"return {inner}", funcs, _depth + 1)
+            if sub is None:
+                return None
+            sub["combinator"] = "not"
+            clauses.append(sub)
+            has_filter_clause = True
+            continue
 
-def _parse_cost_fn(
-    fn_src: str,
-    fn_tokens: list[Token],
-    registry: BlockRegistry,
-) -> list[dict[str, Any]]:
-    stmts = _split_statements(fn_tokens)
-    steps: list[dict[str, Any]] = []
-    remaining_raw: list[str] = []
-    for st in stmts:
-        src = _slice_src(fn_src, st)
-        if re.match(r"if\s+chk\s*==\s*0\s+then\b", src):
+        m_lv_b = re.fullmatch(r"c:IsLevelBelow\(\s*(\d+)\s*\)", cl)
+        if m_lv_b and "max_level" not in spec:
+            spec["max_level"] = int(m_lv_b.group(1))
+            has_filter_clause = True
             continue
-        if re.match(r"local\s+c\s*=\s*e:GetHandler\(\s*\)", src):
+
+        m_lv_a = re.fullmatch(r"c:IsLevelAbove\(\s*(\d+)\s*\)", cl)
+        if m_lv_a and "min_level" not in spec:
+            spec["min_level"] = int(m_lv_a.group(1))
+            has_filter_clause = True
             continue
-        matched = registry.match_reverse_pattern(src)
-        if matched:
-            blk, params = matched
-            steps.append({"block_id": blk.block_id, "params": params})
+
+        m_lv_eq = re.fullmatch(r"c:IsLevel\(\s*(\d+)\s*\)", cl)
+        if m_lv_eq and "min_level" not in spec and "max_level" not in spec:
+            lv = int(m_lv_eq.group(1))
+            spec["min_level"] = lv
+            spec["max_level"] = lv
+            has_filter_clause = True
             continue
-        m_lp = re.fullmatch(r"Duel\.PayLPCost\(\s*tp\s*,\s*(\d+)\s*\)", src)
-        if m_lp:
-            steps.append({"block_id": "builtin:cost_pay_lp", "params": {"amount": int(m_lp.group(1))}})
+
+        m_atk_b = re.fullmatch(r"c:IsAttackBelow\(\s*(\d+)\s*\)", cl)
+        if m_atk_b and "max_atk" not in spec:
+            spec["max_atk"] = int(m_atk_b.group(1))
+            has_filter_clause = True
             continue
-        m_disc = re.fullmatch(r"Duel\.DiscardHand\(\s*tp\s*,\s*[^,]+\s*,\s*(\d+)\s*,\s*\d+\s*,\s*[^)]+\)", src)
-        if m_disc:
-            steps.append({"block_id": "builtin:cost_discard", "params": {"count": int(m_disc.group(1))}})
+
+        m_atk_a = re.fullmatch(r"c:IsAttackAbove\(\s*(\d+)\s*\)", cl)
+        if m_atk_a and "min_atk" not in spec:
+            spec["min_atk"] = int(m_atk_a.group(1))
+            has_filter_clause = True
             continue
-        if re.fullmatch(r"Duel\.Release\(\s*(?:e:GetHandler\(\)|c)\s*,\s*REASON_COST\s*\)", src):
-            steps.append({"block_id": "builtin:cost_tribute_self", "params": {}})
+
+        m_def_b = re.fullmatch(r"c:IsDefenseBelow\(\s*(\d+)\s*\)", cl)
+        if m_def_b and "max_def" not in spec:
+            spec["max_def"] = int(m_def_b.group(1))
+            has_filter_clause = True
             continue
-        if re.fullmatch(r"Duel\.Remove\(\s*(?:e:GetHandler\(\)|c)\s*,\s*POS_FACEUP\s*,\s*REASON_COST\s*\)", src):
-            steps.append({"block_id": "builtin:cost_banish_self", "params": {}})
+
+        m_def_a = re.fullmatch(r"c:IsDefenseAbove\(\s*(\d+)\s*\)", cl)
+        if m_def_a and "min_def" not in spec:
+            spec["min_def"] = int(m_def_a.group(1))
+            has_filter_clause = True
             continue
-        remaining_raw.append(src)
-    if remaining_raw:
-        # Preserve full cost logic if any custom cost statements exist
-        steps = [{"block_id": "builtin:raw_lua", "params": {"code": _slice_src(fn_src, fn_tokens)}}]
-    return steps
+
+        m_race = re.fullmatch(r"c:IsRace\(\s*([A-Z0-9_|]+)\s*\)", cl)
+        if m_race and "race" not in spec:
+            spec["race"] = m_race.group(1).strip()
+            has_filter_clause = True
+            continue
+
+        m_attr = re.fullmatch(r"c:IsAttribute\(\s*([A-Z0-9_|]+)\s*\)", cl)
+        if m_attr and "attribute" not in spec:
+            spec["attribute"] = m_attr.group(1).strip()
+            has_filter_clause = True
+            continue
+
+        m_sc = re.fullmatch(r"c:IsSetCard\(\s*([A-Za-z0-9_x]+)\s*\)", cl)
+        if m_sc and "setcode" not in spec:
+            spec["setcode"] = m_sc.group(1).strip()
+            has_filter_clause = True
+            continue
+
+        m_code = re.fullmatch(r"c:IsCode\(\s*(\d+)\s*\)", cl)
+        if m_code and "exact_code" not in spec:
+            spec["exact_code"] = int(m_code.group(1))
+            has_filter_clause = True
+            continue
+
+        m_lists = re.fullmatch(r"c:ListsCode\(\s*(\d+)\s*\)", cl)
+        if m_lists and "mentions_name" not in spec:
+            spec["mentions_name"] = int(m_lists.group(1))
+            has_filter_clause = True
+            continue
+
+        if cl == "c:IsMonster()" and "card_type" not in spec:
+            spec["card_type"] = "monster"
+            has_filter_clause = True
+            continue
+        if cl == "c:IsSpell()" and "card_type" not in spec:
+            spec["card_type"] = "spell"
+            has_filter_clause = True
+            continue
+        if cl == "c:IsTrap()" and "card_type" not in spec:
+            spec["card_type"] = "trap"
+            has_filter_clause = True
+            continue
+
+        m_type = re.fullmatch(r"c:IsType\(\s*([A-Z0-9_|]+)\s*\)", cl)
+        if m_type:
+            tval = m_type.group(1).strip()
+            if "card_type" not in spec and tval in ("TYPE_MONSTER", "TYPE_SPELL", "TYPE_TRAP"):
+                spec["card_type"] = tval
+                has_filter_clause = True
+                continue
+            if "subtype" not in spec:
+                spec["subtype"] = tval
+                has_filter_clause = True
+                continue
+
+        if cl == "c:IsFaceup()" and "position" not in spec:
+            spec["position"] = "POS_FACEUP"
+            has_filter_clause = True
+            continue
+        if cl == "c:IsFacedown()" and "position" not in spec:
+            spec["position"] = "POS_FACEDOWN"
+            has_filter_clause = True
+            continue
+        if cl == "c:IsAttackPos()" and "position" not in spec:
+            spec["position"] = "attack"
+            has_filter_clause = True
+            continue
+        if cl == "c:IsDefensePos()" and "position" not in spec:
+            spec["position"] = "defense"
+            has_filter_clause = True
+            continue
+
+        m_pos = re.fullmatch(r"c:IsPosition\(\s*([A-Z0-9_|]+)\s*\)", cl)
+        if m_pos and "position" not in spec:
+            spec["position"] = m_pos.group(1).strip()
+            has_filter_clause = True
+            continue
+
+        m_loc = re.fullmatch(r"c:IsLocation\(\s*([A-Z0-9_|]+)\s*\)", cl)
+        if m_loc and "location" not in spec:
+            spec["location"] = m_loc.group(1).strip()
+            has_filter_clause = True
+            continue
+
+        m_ctrl = re.fullmatch(r"c:IsControler\(\s*([^)]+)\s*\)", cl)
+        if m_ctrl and "controller" not in spec:
+            spec["controller"] = m_ctrl.group(1).strip()
+            has_filter_clause = True
+            continue
+
+        m_cnt = re.fullmatch(r"c:GetCounter\(\s*(0x[0-9a-fA-F]+|\d+)\s*\)\s*>\s*0", cl)
+        if m_cnt and "has_counter" not in spec:
+            spec["has_counter"] = m_cnt.group(1).strip()
+            has_filter_clause = True
+            continue
+
+        if cl == "c:IsStatus(STATUS_SUMMON_TURN|STATUS_SPSUMMON_TURN|STATUS_FLIP_SUMMON_TURN)" and "summoned_this_turn" not in spec:
+            spec["summoned_this_turn"] = True
+            has_filter_clause = True
+            continue
+
+        # Any unrecognized clause aborts clean extraction so helper function is preserved verbatim.
+        return None
+
+    if not has_filter_clause:
+        return None
+    if clauses:
+        spec["clauses"] = clauses
+    return normalize_filter_pipeline(spec)
 
 
 def _extract_filter_details(fn_body_src: str) -> dict[str, Any]:
@@ -657,6 +801,553 @@ def _extract_filter_details(fn_body_src: str) -> dict[str, Any]:
     return info
 
 
+def _bind_filter_param(
+    params: dict[str, Any],
+    flt_ref: str,
+    funcs: dict[str, _ParsedFunc],
+    referenced_helpers: set[str],
+    *,
+    as_filter_fn: bool = True,
+) -> None:
+    """Attach `filter_pipeline` if cleanly extractable, else `filter_fn` or `filter_expr`."""
+    if flt_ref.startswith("s."):
+        short_fn = flt_ref[2:]
+        if short_fn in funcs:
+            fp = _extract_filter_pipeline(funcs[short_fn].body_src, funcs)
+            if fp is not None:
+                params["filter_pipeline"] = fp
+                return
+            details = _extract_filter_details(funcs[short_fn].body_src)
+            if details and as_filter_fn:
+                params.update(details)
+                return
+            params["filter_fn" if as_filter_fn else "filter_expr"] = flt_ref
+            referenced_helpers.add(short_fn)
+        else:
+            params["filter_fn" if as_filter_fn else "filter_expr"] = flt_ref
+    else:
+        params["filter_expr"] = flt_ref
+
+
+def _parse_condition_expr(
+    expr_src: str,
+    registry: BlockRegistry,
+) -> list[dict[str, Any]]:
+    """Parse a Lua boolean condition expression into condition block steps."""
+    clauses = _split_top_level_kw(expr_src, "and")
+    steps: list[dict[str, Any]] = []
+    idx = 0
+    while idx < len(clauses):
+        csrc = clauses[idx].strip()
+        if not csrc:
+            idx += 1
+            continue
+
+        # Combined two-clause hand count check:
+        # (Duel.GetFieldGroupCount(p,LOCATION_HAND,0)>=mn and Duel.GetFieldGroupCount(p,LOCATION_HAND,0)<=mx)
+        m_hcnt = re.fullmatch(
+            r"\(\s*Duel\.GetFieldGroupCount\(\s*([^,]+)\s*,\s*LOCATION_HAND\s*,\s*0\s*\)\s*>=\s*(\d+)\s+and\s+"
+            r"Duel\.GetFieldGroupCount\(\s*[^,]+\s*,\s*LOCATION_HAND\s*,\s*0\s*\)\s*<=\s*(\d+)\s*\)",
+            csrc,
+        )
+        if m_hcnt:
+            steps.append(
+                {
+                    "block_id": "builtin:cond_exact_cards_in_hand",
+                    "params": {
+                        "player": m_hcnt.group(1).strip(),
+                        "min_count": int(m_hcnt.group(2)),
+                        "max_count": int(m_hcnt.group(3)),
+                    },
+                }
+            )
+            idx += 1
+            continue
+
+        # Combined attacker check: Duel.GetAttacker() and Duel.GetAttacker():IsControler(p)
+        if (
+            idx + 1 < len(clauses)
+            and re.fullmatch(r"Duel\.GetAttacker\(\s*\)", csrc)
+            and re.fullmatch(r"Duel\.GetAttacker\(\s*\):IsControler\(\s*([^)]+)\s*\)", clauses[idx + 1].strip())
+        ):
+            m_atk = re.fullmatch(
+                r"Duel\.GetAttacker\(\s*\):IsControler\(\s*([^)]+)\s*\)",
+                clauses[idx + 1].strip(),
+            )
+            assert m_atk is not None
+            steps.append(
+                {
+                    "block_id": "builtin:cond_attacker_check",
+                    "params": {"player": m_atk.group(1).strip()},
+                }
+            )
+            idx += 2
+            continue
+
+        # Combined chain negatable check:
+        # [rp==1-tp and] re:IsActiveType(T) and Duel.IsChainNegatable(ev)
+        if idx + 1 < len(clauses):
+            c_next = clauses[idx + 1].strip()
+            if (
+                re.fullmatch(r"rp\s*==\s*1\s*-\s*tp", csrc)
+                and idx + 2 < len(clauses)
+                and re.fullmatch(r"re:IsActiveType\(\s*([^)]+)\s*\)", c_next)
+                and re.fullmatch(r"Duel\.IsChainNegatable\(\s*ev\s*\)", clauses[idx + 2].strip())
+            ):
+                m_at = re.fullmatch(r"re:IsActiveType\(\s*([^)]+)\s*\)", c_next)
+                assert m_at is not None
+                steps.append(
+                    {
+                        "block_id": "builtin:cond_chain_is_monster_spell_trap",
+                        "params": {"active_type": m_at.group(1).strip(), "opponent_only": True},
+                    }
+                )
+                idx += 3
+                continue
+            m_at = re.fullmatch(r"re:IsActiveType\(\s*([^)]+)\s*\)", csrc)
+            if m_at and re.fullmatch(r"Duel\.IsChainNegatable\(\s*ev\s*\)", c_next):
+                steps.append(
+                    {
+                        "block_id": "builtin:cond_chain_is_monster_spell_trap",
+                        "params": {"active_type": m_at.group(1).strip(), "opponent_only": False},
+                    }
+                )
+                idx += 2
+                continue
+
+        matched = registry.match_reverse_pattern(csrc)
+        if matched:
+            blk, params = matched
+            steps.append({"block_id": blk.block_id, "params": params})
+            idx += 1
+            continue
+        if re.fullmatch(r"Duel\.IsMainPhase\(\s*\)", csrc):
+            steps.append({"block_id": "builtin:cond_phase_main", "params": {}})
+            idx += 1
+            continue
+        m_tp = re.fullmatch(r"Duel\.GetTurnPlayer\(\s*\)\s*==\s*(.+)", csrc)
+        if m_tp:
+            steps.append({"block_id": "builtin:cond_turn_player", "params": {"owner": m_tp.group(1).strip()}})
+            idx += 1
+            continue
+        m_istp = re.fullmatch(r"Duel\.IsTurnPlayer\(\s*([^)]+)\s*\)", csrc)
+        if m_istp:
+            steps.append({"block_id": "builtin:cond_turn_player", "params": {"owner": m_istp.group(1).strip()}})
+            idx += 1
+            continue
+        m_lp = re.fullmatch(r"Duel\.GetLP\(\s*tp\s*\)\s*<\s*(\d+)", csrc)
+        if m_lp:
+            steps.append({"block_id": "builtin:cond_lp_below", "params": {"lp": int(m_lp.group(1))}})
+            idx += 1
+            continue
+        m_lph = re.fullmatch(r"Duel\.GetLP\(\s*tp\s*\)\s*>\s*Duel\.GetLP\(\s*1\s*-\s*tp\s*\)(?:\s*\+\s*(\d+))?", csrc)
+        if m_lph:
+            steps.append(
+                {
+                    "block_id": "builtin:cond_lp_higher",
+                    "params": {"margin": int(m_lph.group(1)) if m_lph.group(1) else 0},
+                }
+            )
+            idx += 1
+            continue
+        if re.fullmatch(
+            r"Duel\.GetFieldGroupCount\(\s*tp\s*,\s*0\s*,\s*LOCATION_MZONE\s*\)\s*>\s*Duel\.GetFieldGroupCount\(\s*tp\s*,\s*LOCATION_MZONE\s*,\s*0\s*\)",
+            csrc,
+        ):
+            steps.append({"block_id": "builtin:cond_opponent_controls_more", "params": {}})
+            idx += 1
+            continue
+        if re.fullmatch(r"Duel\.GetFieldGroupCount\(\s*tp\s*,\s*LOCATION_MZONE\s*,\s*0\s*\)\s*==\s*0", csrc):
+            steps.append({"block_id": "builtin:cond_control_no_monsters", "params": {}})
+            idx += 1
+            continue
+        m_ctrl = re.fullmatch(
+            r"(not\s+)?Duel\.IsExistingMatchingCard\(\s*aux\.FaceupFilter\(\s*Card\.IsCode\s*,\s*([^)]+)\)\s*,\s*tp\s*,\s*LOCATION_ONFIELD\s*,\s*0\s*,\s*1\s*,\s*nil\s*\)",
+            csrc,
+        )
+        if m_ctrl:
+            steps.append(
+                {
+                    "block_id": "builtin:cond_control_name",
+                    "params": {
+                        "card_code": m_ctrl.group(2).strip(),
+                        "negate": bool(m_ctrl.group(1)),
+                    },
+                }
+            )
+            idx += 1
+            continue
+        m_arch = re.fullmatch(
+            r"Duel\.IsExistingMatchingCard\(\s*aux\.FaceupFilter\(\s*Card\.IsSetCard\s*,\s*([^)]+)\)\s*,\s*tp\s*,\s*([^,]+)\s*,\s*0\s*,\s*(\d+)\s*,\s*nil\s*\)",
+            csrc,
+        )
+        if m_arch:
+            steps.append(
+                {
+                    "block_id": "builtin:cond_control_archetype",
+                    "params": {
+                        "setcode": m_arch.group(1).strip(),
+                        "location": m_arch.group(2).strip(),
+                        "min_count": int(m_arch.group(3)),
+                    },
+                }
+            )
+            idx += 1
+            continue
+        m_gy = re.fullmatch(
+            r"Duel\.IsExistingMatchingCard\(\s*([^,]+)\s*,\s*tp\s*,\s*(LOCATION_GRAVE|0)\s*,\s*(0|LOCATION_GRAVE)\s*,\s*(\d+)\s*,\s*nil(?:\s*,\s*tp)?\s*\)",
+            csrc,
+        )
+        if m_gy and (m_gy.group(2) == "LOCATION_GRAVE") != (m_gy.group(3) == "LOCATION_GRAVE"):
+            steps.append(
+                {
+                    "block_id": "builtin:cond_gy_has_card",
+                    "params": {
+                        "filter_expr": m_gy.group(1).strip(),
+                        "self_gy": m_gy.group(2) == "LOCATION_GRAVE",
+                        "min_count": int(m_gy.group(4)),
+                    },
+                }
+            )
+            idx += 1
+            continue
+        m_eq = re.fullmatch(r"(.+):GetEquipCount\(\s*\)\s*>\s*0", csrc)
+        if m_eq:
+            steps.append(
+                {
+                    "block_id": "builtin:cond_card_is_equipped",
+                    "params": {"target": m_eq.group(1).strip()},
+                }
+            )
+            idx += 1
+            continue
+        m_fcnt = re.fullmatch(r"Duel\.GetCounter\(\s*tp\s*,\s*1\s*,\s*1\s*,\s*([^)]+)\)\s*>=\s*(\d+)", csrc)
+        if m_fcnt:
+            steps.append(
+                {
+                    "block_id": "builtin:cond_field_has_counter",
+                    "params": {"counter_id": m_fcnt.group(1).strip(), "min_count": int(m_fcnt.group(2))},
+                }
+            )
+            idx += 1
+            continue
+        m_tc = re.fullmatch(r"Duel\.GetTurnCount\(\s*\)\s*>=\s*(\d+)", csrc)
+        if m_tc:
+            steps.append({"block_id": "builtin:cond_turn_count_gte", "params": {"turn_count": int(m_tc.group(1))}})
+            idx += 1
+            continue
+        m_st = re.fullmatch(r"e:GetHandler\(\s*\):IsSummonType\(\s*([^)]+)\s*\)", csrc)
+        if m_st:
+            steps.append({"block_id": "builtin:cond_summoned_type", "params": {"summon_type": m_st.group(1).strip()}})
+            idx += 1
+            continue
+
+        steps.append({"block_id": "builtin:cond_custom_lua", "params": {"code": csrc}})
+        idx += 1
+    return steps
+
+
+def _parse_condition_fn(
+    fn_src: str,
+    fn_tokens: list[Token],
+    registry: BlockRegistry,
+) -> list[dict[str, Any]]:
+    stmts = _split_statements(fn_tokens)
+    if len(stmts) == 1 and stmts[0] and stmts[0][0].kind == "kw" and stmts[0][0].value == "return":
+        expr_src = _slice_src(fn_src, stmts[0][1:])
+        return _parse_condition_expr(expr_src, registry)
+    return [{"block_id": "builtin:cond_custom_lua", "params": {"code": _slice_src(fn_src, fn_tokens)}}]
+
+
+def _parse_cost_fn(
+    fn_src: str,
+    fn_tokens: list[Token],
+    registry: BlockRegistry,
+    funcs: dict[str, _ParsedFunc] | None = None,
+    referenced_helpers: set[str] | None = None,
+) -> list[dict[str, Any]]:
+    stmts = _split_statements(fn_tokens)
+    steps: list[dict[str, Any]] = []
+    remaining_raw: list[str] = []
+    idx = 0
+    while idx < len(stmts):
+        src = _slice_src(fn_src, stmts[idx])
+        if re.match(r"if\s+chk\s*==\s*0\s+then\b", src):
+            idx += 1
+            continue
+        if re.match(r"local\s+c\s*=\s*e:GetHandler\(\s*\)", src):
+            idx += 1
+            continue
+        matched = registry.match_reverse_pattern(src)
+        if matched:
+            blk, params = matched
+            steps.append({"block_id": blk.block_id, "params": params})
+            idx += 1
+            continue
+        if re.fullmatch(r"Duel\.PayLPCost\(\s*tp\s*,\s*math\.floor\(\s*Duel\.GetLP\(\s*tp\s*\)\s*/\s*2\s*\)\s*\)", src):
+            steps.append({"block_id": "builtin:cost_pay_half_lp", "params": {}})
+            idx += 1
+            continue
+        m_lp = re.fullmatch(r"Duel\.PayLPCost\(\s*tp\s*,\s*(\d+)\s*\)", src)
+        if m_lp:
+            steps.append({"block_id": "builtin:cost_pay_lp", "params": {"amount": int(m_lp.group(1))}})
+            idx += 1
+            continue
+        m_disc = re.fullmatch(r"Duel\.DiscardHand\(\s*tp\s*,\s*([^,]+)\s*,\s*(\d+)\s*,\s*\d+\s*,\s*[^)]+\)", src)
+        if m_disc:
+            flt = m_disc.group(1).strip()
+            cnt = int(m_disc.group(2))
+            if flt == "Card.IsDiscardable":
+                steps.append({"block_id": "builtin:cost_discard", "params": {"count": cnt}})
+            else:
+                p: dict[str, Any] = {"count": cnt}
+                _bind_filter_param(p, flt, funcs or {}, referenced_helpers if referenced_helpers is not None else set(), as_filter_fn=False)
+                steps.append({"block_id": "builtin:cost_discard_exact", "params": p})
+            idx += 1
+            continue
+        m_mill = re.fullmatch(r"Duel\.DiscardDeck\(\s*tp\s*,\s*(\d+)\s*,\s*REASON_COST\s*\)", src)
+        if m_mill:
+            steps.append({"block_id": "builtin:cost_mill_deck", "params": {"count": int(m_mill.group(1))}})
+            idx += 1
+            continue
+        if re.fullmatch(r"Duel\.Release\(\s*(?:e:GetHandler\(\)|c)\s*,\s*REASON_COST\s*\)", src):
+            steps.append({"block_id": "builtin:cost_tribute_self", "params": {}})
+            idx += 1
+            continue
+        if re.fullmatch(r"Duel\.Remove\(\s*(?:e:GetHandler\(\)|c)\s*,\s*POS_FACEUP\s*,\s*REASON_COST\s*\)", src):
+            steps.append({"block_id": "builtin:cost_banish_self", "params": {}})
+            idx += 1
+            continue
+        m_xyz = re.fullmatch(r"(?:e:GetHandler\(\)|c):RemoveOverlayCard\(\s*tp\s*,\s*(\d+)\s*,\s*\d+\s*,\s*REASON_COST\s*\)", src)
+        if m_xyz:
+            steps.append({"block_id": "builtin:cost_detach_xyz", "params": {"count": int(m_xyz.group(1))}})
+            idx += 1
+            continue
+        m_rcnt = re.fullmatch(r"(?:e:GetHandler\(\)|c):RemoveCounter\(\s*tp\s*,\s*([^,]+)\s*,\s*(\d+)\s*,\s*REASON_COST\s*\)", src)
+        if m_rcnt:
+            steps.append(
+                {
+                    "block_id": "builtin:cost_remove_counter",
+                    "params": {"counter_id": m_rcnt.group(1).strip(), "count": int(m_rcnt.group(2)), "from_field": False},
+                }
+            )
+            idx += 1
+            continue
+        m_fcnt = re.fullmatch(r"Duel\.RemoveCounter\(\s*tp\s*,\s*1\s*,\s*1\s*,\s*([^,]+)\s*,\s*(\d+)\s*,\s*REASON_COST\s*\)", src)
+        if m_fcnt:
+            steps.append(
+                {
+                    "block_id": "builtin:cost_remove_counter",
+                    "params": {"counter_id": m_fcnt.group(1).strip(), "count": int(m_fcnt.group(2)), "from_field": True},
+                }
+            )
+            idx += 1
+            continue
+
+        # Multi-statement cost patterns: Duel.Hint + local g=Duel.SelectMatchingCard + action
+        if re.fullmatch(r"Duel\.Hint\(\s*HINT_SELECTMSG\s*,\s*tp\s*,\s*HINTMSG_(?:RELEASE|REMOVE|TOGRAVE|CONFIRM)\s*\)", src) and idx + 2 < len(stmts):
+            s1 = _slice_src(fn_src, stmts[idx + 1])
+            s2 = _slice_src(fn_src, stmts[idx + 2])
+            m_sel = re.fullmatch(
+                r"local\s+g\s*=\s*Duel\.SelectMatchingCard\(\s*tp\s*,\s*([^,]+)\s*,\s*tp\s*,\s*([^,]+)\s*,\s*0\s*,\s*(\d+)\s*,\s*\d+\s*,\s*([^,)]+)(?:\s*,\s*tp)?\s*\)",
+                s1,
+            )
+            if m_sel:
+                flt, loc, cnt_s, ex_arg = m_sel.group(1).strip(), m_sel.group(2).strip(), int(m_sel.group(3)), m_sel.group(4).strip()
+                r_helpers = referenced_helpers if referenced_helpers is not None else set()
+                if re.fullmatch(r"Duel\.Release\(\s*g\s*,\s*REASON_COST\s*\)", s2) and loc == "LOCATION_MZONE":
+                    bid = "builtin:cost_tribute_other" if ex_arg != "nil" else "builtin:cost_tribute_monster"
+                    p = {"count": cnt_s}
+                    _bind_filter_param(p, flt, funcs or {}, r_helpers, as_filter_fn=False)
+                    steps.append({"block_id": bid, "params": p})
+                    idx += 3
+                    continue
+                if re.fullmatch(r"Duel\.Remove\(\s*g\s*,\s*POS_FACEUP\s*,\s*REASON_COST\s*\)", s2):
+                    if loc == "LOCATION_GRAVE":
+                        p = {"count": cnt_s}
+                        _bind_filter_param(p, flt, funcs or {}, r_helpers, as_filter_fn=False)
+                        steps.append({"block_id": "builtin:cost_banish_gy", "params": p})
+                    else:
+                        p = {"count": cnt_s, "location": loc}
+                        _bind_filter_param(p, flt, funcs or {}, r_helpers, as_filter_fn=False)
+                        steps.append({"block_id": "builtin:cost_banish_hand_or_gy", "params": p})
+                    idx += 3
+                    continue
+                if re.fullmatch(r"Duel\.SendtoGrave\(\s*g\s*,\s*REASON_COST\s*\)", s2):
+                    p = {"count": cnt_s}
+                    _bind_filter_param(p, flt, funcs or {}, r_helpers, as_filter_fn=False)
+                    steps.append({"block_id": "builtin:cost_send_field_to_gy", "params": p})
+                    idx += 3
+                    continue
+                if (
+                    idx + 3 < len(stmts)
+                    and re.fullmatch(r"Duel\.ConfirmCards\(\s*1\s*-\s*tp\s*,\s*g\s*\)", s2)
+                    and re.fullmatch(r"Duel\.ShuffleHand\(\s*tp\s*\)", _slice_src(fn_src, stmts[idx + 3]))
+                ):
+                    p = {"count": cnt_s}
+                    _bind_filter_param(p, flt, funcs or {}, r_helpers, as_filter_fn=False)
+                    steps.append({"block_id": "builtin:cost_reveal_hand", "params": p})
+                    idx += 4
+                    continue
+
+        remaining_raw.append(src)
+        idx += 1
+    if remaining_raw:
+        steps = [{"block_id": "builtin:raw_lua", "params": {"code": _slice_src(fn_src, fn_tokens)}}]
+    return steps
+
+
+def _parse_target_fn(
+    fn_src: str,
+    fn_tokens: list[Token],
+    funcs: dict[str, _ParsedFunc],
+    operations: list[dict[str, Any]],
+    referenced_helpers: set[str],
+) -> tuple[list[dict[str, Any]], bool]:
+    """Parse `s.target` into preset target blocks or detect simple inferred target.
+
+    Returns `(target_steps, parsed_cleanly)`.
+    """
+    stmts = _split_statements(fn_tokens)
+    has_raw_op = any(op.get("block_id") == "builtin:raw_lua" for op in operations)
+
+    # 1. Check simple inferred target (chk==0 + SetOperationInfo / SetPossibleOperationInfo / IsDestructable guard)
+    def _is_inferred_stmt(s_src: str) -> bool:
+        if re.match(r"if\s+chk\s*==\s*0\s+then\b", s_src):
+            return True
+        if re.match(r"Duel\.Set(?:Possible)?OperationInfo\(", s_src):
+            return True
+        if re.match(r"if\s+.+\bthen\s+Duel\.Set(?:Possible)?OperationInfo\(", s_src, re.DOTALL):
+            return True
+        return False
+
+    if not has_raw_op and operations and all(_is_inferred_stmt(_slice_src(fn_src, st)) for st in stmts):
+        fn_body = _slice_src(fn_src, fn_tokens)
+        for m in re.finditer(r"\bs\.([a-zA-Z_]\w*)", fn_body):
+            fn_ref = m.group(1)
+            if fn_ref in funcs and any(
+                op.get("params", {}).get("filter_fn") == f"s.{fn_ref}"
+                for op in operations
+            ):
+                referenced_helpers.add(fn_ref)
+        return [], True
+
+    # 2. Structured target extraction
+    steps: list[dict[str, Any]] = []
+    remaining_raw: list[str] = []
+    i = 0
+    while i < len(stmts):
+        src = _slice_src(fn_src, stmts[i])
+        if re.fullmatch(r"local\s+c\s*=\s*e:GetHandler\(\s*\)", src):
+            i += 1
+            continue
+        if re.match(r"if\s+chkc\s+then\b", src):
+            i += 1
+            continue
+        if re.match(r"if\s+chk\s*==\s*0\s+then\b", src):
+            i += 1
+            continue
+        if re.fullmatch(r"Duel\.Hint\(\s*HINT_SELECTMSG\s*,\s*tp\s*,\s*HINTMSG_[A-Z0-9_]+\s*\)", src):
+            i += 1
+            continue
+
+        m_cl = re.fullmatch(r"Duel\.SetChainLimit\(\s*([^)]+)\s*\)", src)
+        if m_cl:
+            steps.append({"block_id": "builtin:chain_limit_neither_respond", "params": {"limit_fn": m_cl.group(1).strip()}})
+            i += 1
+            continue
+
+        # SelectTarget pattern
+        m_st = re.fullmatch(
+            r"(?:local\s+([a-zA-Z_]\w*)\s*=\s*)?Duel\.SelectTarget\(\s*tp\s*,\s*([^,]+)\s*,\s*tp\s*,\s*([^,]+)\s*,\s*([^,]+)\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*([^,)]+)(?:\s*,\s*[^)]+)?\s*\)",
+            src,
+        )
+        if m_st:
+            gvar = m_st.group(1) or "g"
+            flt = m_st.group(2).strip()
+            ls = m_st.group(3).strip()
+            lo = m_st.group(4).strip()
+            mn = int(m_st.group(5))
+            mx = int(m_st.group(6))
+            ex_arg = m_st.group(7).strip()
+            cat = "CATEGORY_DESTROY"
+            if i + 1 < len(stmts):
+                nxt_src = _slice_src(fn_src, stmts[i + 1])
+                m_info = re.fullmatch(
+                    rf"Duel\.SetOperationInfo\(\s*0\s*,\s*([A-Z0-9_|]+)\s*,\s*{re.escape(gvar)}\s*,\s*[^,]+\s*,\s*[^,]+\s*,\s*[^)]+\s*\)",
+                    nxt_src,
+                )
+                if m_info:
+                    cat = m_info.group(1).strip()
+                    i += 1
+            locs_combined = f"{ls} {lo}"
+            if "LOCATION_GRAVE" in locs_combined and "LOCATION_ONFIELD" not in locs_combined and "LOCATION_MZONE" not in locs_combined:
+                tbid = "builtin:target_select_gy"
+            elif "LOCATION_REMOVED" in locs_combined and "LOCATION_ONFIELD" not in locs_combined and "LOCATION_MZONE" not in locs_combined:
+                tbid = "builtin:target_select_banished"
+            elif any(z in locs_combined for z in ("LOCATION_ONFIELD", "LOCATION_MZONE", "LOCATION_SZONE")):
+                tbid = "builtin:target_select_field"
+            else:
+                tbid = "builtin:target_card"
+            tparams: dict[str, Any] = {
+                "location_self": ls,
+                "location_opp": lo,
+                "min_count": mn,
+                "max_count": mx,
+                "category": cat,
+            }
+            if ex_arg in ("c", "e:GetHandler()"):
+                tparams["exclude_self"] = True
+            if tbid != "builtin:target_card":
+                _bind_filter_param(tparams, flt, funcs, referenced_helpers, as_filter_fn=False)
+            elif flt != "aux.TRUE":
+                _bind_filter_param(tparams, flt, funcs, referenced_helpers, as_filter_fn=False)
+            steps.append({"block_id": tbid, "params": tparams})
+            i += 1
+            continue
+
+        # Non-targeting GetMatchingGroup + SetOperationInfo
+        m_mg = re.fullmatch(
+            r"local\s+([a-zA-Z_]\w*)\s*=\s*Duel\.GetMatchingGroup\(\s*([^,]+)\s*,\s*tp\s*,\s*([^,]+)\s*,\s*([^,]+)\s*,\s*nil(?:\s*,\s*tp)?\s*\)",
+            src,
+        )
+        if m_mg and i + 1 < len(stmts):
+            gvar = m_mg.group(1)
+            flt = m_mg.group(2).strip()
+            ls = m_mg.group(3).strip()
+            lo = m_mg.group(4).strip()
+            nxt_src = _slice_src(fn_src, stmts[i + 1])
+            m_info = re.fullmatch(
+                rf"Duel\.SetOperationInfo\(\s*0\s*,\s*([A-Z0-9_|]+)\s*,\s*{re.escape(gvar)}\s*,\s*#{re.escape(gvar)}\s*,\s*0\s*,\s*0\s*\)",
+                nxt_src,
+            )
+            if m_info:
+                tparams = {
+                    "location_self": ls,
+                    "location_opp": lo,
+                    "category": m_info.group(1).strip(),
+                }
+                _bind_filter_param(tparams, flt, funcs, referenced_helpers, as_filter_fn=False)
+                steps.append({"block_id": "builtin:target_all_matching", "params": tparams})
+                i += 2
+                continue
+
+        # Skip standalone SetOperationInfo / SetPossibleOperationInfo / guarded SetOperationInfo
+        if re.match(r"Duel\.Set(?:Possible)?OperationInfo\(", src):
+            i += 1
+            continue
+        if re.match(r"if\s+.+\bthen\s+Duel\.Set(?:Possible)?OperationInfo\(", src, re.DOTALL):
+            i += 1
+            continue
+
+        remaining_raw.append(src)
+        i += 1
+
+    if remaining_raw or not steps:
+        return [], False
+    return steps, True
+
+
 def _parse_if_branches(
     full_src: str,
     if_tokens: list[Token],
@@ -678,7 +1369,6 @@ def _parse_if_branches(
             if tok.value in ("function", "if", "for", "while", "repeat") and i > 0:
                 depth += 1
             elif tok.value == "do" and depth > 0:
-                # loop do check
                 is_loop_do = False
                 for k in range(i - 1, 0, -1):
                     if if_tokens[k].kind == "kw" and if_tokens[k].value in ("for", "while"):
@@ -713,6 +1403,37 @@ def _parse_if_branches(
     return branches, else_toks
 
 
+def _unwrap_conjunction_tracked_stmt(
+    stmt_tokens: list[Token],
+    full_src: str,
+    ok_var: str,
+) -> str | None:
+    """Unwrap tracked `_ok_N` statements back into standard Lua statements."""
+    s = _slice_src(full_src, stmt_tokens)
+    m_if_int = re.fullmatch(
+        rf"if\s+\((.+?)\)\s+and\s+\(\s*(Duel\.\w+\(.*\))\s*\)\s*>\s*0\s+then\s+{re.escape(ok_var)}\s*=\s*true\s+end",
+        s,
+        re.DOTALL,
+    )
+    if m_if_int:
+        return f"if {m_if_int.group(1)} then {m_if_int.group(2)} end"
+    m_int = re.fullmatch(
+        rf"if\s+\(\s*(Duel\.\w+\(.*\))\s*\)\s*>\s*0\s+then\s+{re.escape(ok_var)}\s*=\s*true\s+end",
+        s,
+        re.DOTALL,
+    )
+    if m_int:
+        return m_int.group(1)
+    m_bool = re.fullmatch(
+        rf"if\s+(Duel\.\w+\(.*\))\s+then\s+{re.escape(ok_var)}\s*=\s*true\s+end",
+        s,
+        re.DOTALL,
+    )
+    if m_bool:
+        return m_bool.group(1)
+    return None
+
+
 def _parse_operation_tokens(
     full_src: str,
     op_tokens: list[Token],
@@ -732,6 +1453,50 @@ def _parse_operation_tokens(
             continue
         src = _slice_src(full_src, st)
 
+        # 0. PSCT conjunction pattern: `local _ok_N=false ... if _ok_N then ... end`
+        m_ok_init = re.fullmatch(r"local\s+(_ok_\d+)\s*=\s*false", src)
+        if m_ok_init:
+            ok_var = m_ok_init.group(1)
+            end_if_idx = -1
+            for k in range(idx + 1, len(stmts)):
+                ksrc = _slice_src(full_src, stmts[k])
+                if re.match(rf"if\s+{re.escape(ok_var)}\s+then\b", ksrc):
+                    end_if_idx = k
+                    break
+            if end_if_idx != -1:
+                rebuilt_parts: list[str] = []
+                for j in range(idx + 1, end_if_idx):
+                    unwrapped = _unwrap_conjunction_tracked_stmt(stmts[j], full_src, ok_var)
+                    if unwrapped is not None:
+                        rebuilt_parts.append(unwrapped)
+                    else:
+                        rebuilt_parts.append(_slice_src(full_src, stmts[j]))
+                first_src_rebuilt = "\n".join(rebuilt_parts)
+                first_rebuilt_toks, _ = tokenize_lua(first_src_rebuilt)
+                first_steps = _parse_operation_tokens(
+                    first_src_rebuilt, first_rebuilt_toks, registry, funcs, referenced_helpers
+                )
+                if_branches, _ = _parse_if_branches(full_src, stmts[end_if_idx])
+                next_toks = if_branches[0][1] if if_branches else []
+                kind = "and_if_you_do"
+                next_stmts = _split_statements(next_toks)
+                if next_stmts and _slice_src(full_src, next_stmts[0]) == "Duel.BreakEffect()":
+                    kind = "then"
+                    next_toks = [t for s_ in next_stmts[1:] for t in s_]
+                next_steps = _parse_operation_tokens(
+                    full_src, next_toks, registry, funcs, referenced_helpers
+                )
+                steps.append(
+                    {
+                        "block_id": "builtin:psct_conjunction",
+                        "params": {"kind": kind},
+                        "first_steps": first_steps,
+                        "next_steps": next_steps,
+                    }
+                )
+                idx = end_if_idx + 1
+                continue
+
         # 1. Custom block reverse patterns
         matched = registry.match_reverse_pattern(src)
         if matched:
@@ -749,7 +1514,6 @@ def _parse_operation_tokens(
             nxt = stmts[idx + 1]
             if nxt and nxt[0].kind == "kw" and nxt[0].value == "if":
                 if_branches, else_toks = _parse_if_branches(full_src, nxt)
-                # Confirm conditions check op_var == k
                 if if_branches and all(
                     re.fullmatch(rf"{re.escape(op_var)}\s*==\s*\d+", c.strip())
                     for c, _ in if_branches
@@ -793,15 +1557,12 @@ def _parse_operation_tokens(
                     continue
 
         # 3. Search Deck/GY to hand pattern:
-        # [Duel.Hint(HINT_SELECTMSG,tp,HINTMSG_ATOHAND)]
-        # local g=Duel.SelectMatchingCard(tp, <filter>, tp, <loc>, 0, <min>, <max>, nil)
-        # if #g>0 then Duel.SendtoHand(g,nil,REASON_EFFECT); Duel.ConfirmCards(1-tp,g) end
         if re.fullmatch(r"Duel\.Hint\(\s*HINT_SELECTMSG\s*,\s*tp\s*,\s*HINTMSG_ATOHAND\s*\)", src):
             if idx + 2 < len(stmts):
                 s1 = _slice_src(full_src, stmts[idx + 1])
                 s2 = _slice_src(full_src, stmts[idx + 2])
                 m_sel = re.fullmatch(
-                    r"local\s+g\s*=\s*Duel\.SelectMatchingCard\(\s*tp\s*,\s*([^,]+)\s*,\s*tp\s*,\s*([^,]+)\s*,\s*0\s*,\s*(\d+)\s*,\s*\d+\s*,\s*nil\s*\)",
+                    r"local\s+g\s*=\s*Duel\.SelectMatchingCard\(\s*tp\s*,\s*([^,]+)\s*,\s*tp\s*,\s*([^,]+)\s*,\s*0\s*,\s*(\d+)\s*,\s*\d+\s*,\s*nil(?:\s*,\s*tp)?\s*\)",
                     s1,
                 )
                 if m_sel and "Duel.SendtoHand" in s2 and "Duel.ConfirmCards" in s2:
@@ -809,24 +1570,53 @@ def _parse_operation_tokens(
                     loc = m_sel.group(2).strip()
                     cnt = int(m_sel.group(3))
                     params: dict[str, Any] = {"location": loc, "count": cnt}
-                    if flt_ref.startswith("s."):
-                        short_fn = flt_ref[2:]
-                        if short_fn in funcs:
-                            details = _extract_filter_details(funcs[short_fn].body_src)
-                            if details:
-                                params.update(details)
-                            else:
-                                params["filter_fn"] = flt_ref
-                                referenced_helpers.add(short_fn)
-                        else:
-                            params["filter_fn"] = flt_ref
-                    else:
-                        params["filter_expr"] = flt_ref
+                    _bind_filter_param(params, flt_ref, funcs, referenced_helpers, as_filter_fn=True)
                     steps.append({"block_id": "builtin:act_search_deck_to_hand", "params": params})
                     idx += 3
                     continue
 
-        # 4. Special Summon pattern
+        # 3b. Generic Hint + SelectMatchingCard + Destroy/Remove/SendtoGrave/SendtoHand
+        m_hint_act = re.fullmatch(r"Duel\.Hint\(\s*HINT_SELECTMSG\s*,\s*tp\s*,\s*(HINTMSG_(?:DESTROY|REMOVE|TOGRAVE|RTOHAND|POSCHANGE))\s*\)", src)
+        if m_hint_act and idx + 2 < len(stmts):
+            s1 = _slice_src(full_src, stmts[idx + 1])
+            s2 = _slice_src(full_src, stmts[idx + 2])
+            m_sel = re.fullmatch(
+                r"local\s+g\s*=\s*Duel\.SelectMatchingCard\(\s*tp\s*,\s*([^,]+)\s*,\s*tp\s*,\s*([^,]+)\s*,\s*([^,]+)\s*,\s*(\d+)\s*,\s*\d+\s*,\s*nil(?:\s*,\s*tp)?\s*\)",
+                s1,
+            )
+            if m_sel:
+                flt_ref, ls, lo, cnt = m_sel.group(1).strip(), m_sel.group(2).strip(), m_sel.group(3).strip(), int(m_sel.group(4))
+                if "Duel.Destroy(" in s2:
+                    p = {"location_self": ls, "location_opp": lo, "count": cnt}
+                    if flt_ref != "aux.TRUE":
+                        _bind_filter_param(p, flt_ref, funcs, referenced_helpers, as_filter_fn=False)
+                    steps.append({"block_id": "builtin:act_destroy_targets", "params": p})
+                    idx += 3
+                    continue
+                m_rem = re.search(r"Duel\.Remove\(\s*g\s*,\s*([A-Z0-9_|]+)\s*,\s*REASON_EFFECT\s*\)", s2)
+                if m_rem:
+                    p = {"location_self": ls, "location_opp": lo, "count": cnt, "position": m_rem.group(1).strip()}
+                    if flt_ref != "Card.IsAbleToRemove":
+                        _bind_filter_param(p, flt_ref, funcs, referenced_helpers, as_filter_fn=False)
+                    steps.append({"block_id": "builtin:act_banish_targets", "params": p})
+                    idx += 3
+                    continue
+                if "Duel.SendtoGrave(" in s2:
+                    p = {"location_self": ls, "location_opp": lo, "count": cnt}
+                    if flt_ref != "Card.IsAbleToGrave":
+                        _bind_filter_param(p, flt_ref, funcs, referenced_helpers, as_filter_fn=False)
+                    steps.append({"block_id": "builtin:act_send_to_gy", "params": p})
+                    idx += 3
+                    continue
+                if "Duel.SendtoHand(" in s2 and "Duel.ConfirmCards" not in s2:
+                    p = {"location_self": ls, "location_opp": lo, "count": cnt}
+                    if flt_ref != "Card.IsAbleToHand":
+                        _bind_filter_param(p, flt_ref, funcs, referenced_helpers, as_filter_fn=False)
+                    steps.append({"block_id": "builtin:act_return_to_hand", "params": p})
+                    idx += 3
+                    continue
+
+        # 4. Special Summon pattern (matching card)
         if (
             idx + 3 < len(stmts)
             and re.match(r"if\s+Duel\.GetLocationCount\(\s*tp\s*,\s*LOCATION_MZONE\s*\)\s*<=\s*0\s+then\s+return\s+end", src)
@@ -843,16 +1633,125 @@ def _parse_operation_tokens(
                 loc = m_sel.group(2).strip()
                 cnt = int(m_sel.group(3))
                 params = {"location": loc, "count": cnt}
-                if flt_ref.startswith("s.") and flt_ref[2:] in funcs:
-                    details = _extract_filter_details(funcs[flt_ref[2:]].body_src)
-                    if details:
-                        params.update(details)
-                    else:
-                        params["filter_fn"] = flt_ref
-                        referenced_helpers.add(flt_ref[2:])
+                _bind_filter_param(params, flt_ref, funcs, referenced_helpers, as_filter_fn=True)
                 steps.append({"block_id": "builtin:act_special_summon", "params": params})
                 idx += 4
                 continue
+
+        # 4b. Targeted Special Summon pattern (`if Duel.GetLocationCount...` + `Duel.GetTargetCards(e)` + `Duel.SpecialSummon`)
+        if (
+            idx + 2 < len(stmts)
+            and re.match(r"if\s+Duel\.GetLocationCount\(\s*tp\s*,\s*LOCATION_MZONE\s*\)\s*<=\s*0\s+then\s+return\s+end", src)
+            and re.fullmatch(r"local\s+tg\s*=\s*Duel\.GetTargetCards\(\s*e\s*\)", _slice_src(full_src, stmts[idx + 1]))
+            and re.search(r"Duel\.SpecialSummon\(\s*tg\s*,\s*0\s*,\s*tp\s*,\s*tp\s*,\s*(true|false)\s*,\s*false\s*,\s*POS_FACEUP\s*\)", _slice_src(full_src, stmts[idx + 2]))
+        ):
+            m_ign = re.search(r"Duel\.SpecialSummon\(\s*tg\s*,\s*0\s*,\s*tp\s*,\s*tp\s*,\s*(true|false)", _slice_src(full_src, stmts[idx + 2]))
+            assert m_ign is not None
+            steps.append(
+                {
+                    "block_id": "builtin:act_special_summon",
+                    "params": {"ignore_cond": m_ign.group(1) == "true"},
+                }
+            )
+            idx += 3
+            continue
+
+        # 4c. Target resolution: `local tc=Duel.GetFirstTarget()` + `if tc[:IsRelateToEffect(e)] then ... end`
+        m_ftg = re.fullmatch(r"local\s+([a-zA-Z_]\w*)\s*=\s*Duel\.GetFirstTarget\(\s*\)", src)
+        if m_ftg and idx + 1 < len(stmts):
+            tvar = m_ftg.group(1)
+            s1 = _slice_src(full_src, stmts[idx + 1])
+            m_rel_if = re.fullmatch(
+                rf"if\s+(?:{re.escape(tvar)}\s+and\s+)?{re.escape(tvar)}:IsRelateToEffect\(\s*e\s*\)\s+then\s+(.+?)\s+end",
+                s1,
+                re.DOTALL,
+            )
+            if m_rel_if:
+                inner = m_rel_if.group(1).strip()
+                if re.fullmatch(rf"Duel\.Destroy\(\s*{re.escape(tvar)}\s*,\s*REASON_EFFECT\s*\)", inner):
+                    steps.append({"block_id": "builtin:act_destroy_targets", "params": {}})
+                    idx += 2
+                    continue
+                m_rem = re.fullmatch(rf"Duel\.Remove\(\s*{re.escape(tvar)}\s*,\s*([A-Z0-9_|]+)\s*,\s*REASON_EFFECT\s*\)", inner)
+                if m_rem:
+                    steps.append({"block_id": "builtin:act_banish_targets", "params": {"position": m_rem.group(1).strip()}})
+                    idx += 2
+                    continue
+                if re.fullmatch(rf"Duel\.SendtoHand\(\s*{re.escape(tvar)}\s*,\s*nil\s*,\s*REASON_EFFECT\s*\)", inner):
+                    steps.append({"block_id": "builtin:act_return_to_hand", "params": {}})
+                    idx += 2
+                    continue
+                m_td = re.fullmatch(rf"Duel\.SendtoDeck\(\s*{re.escape(tvar)}\s*,\s*nil\s*,\s*(SEQ_DECKSHUFFLE|SEQ_DECKTOP|SEQ_DECKBOTTOM)\s*,\s*REASON_EFFECT\s*\)", inner)
+                if m_td:
+                    seq_bid = {
+                        "SEQ_DECKSHUFFLE": "builtin:act_shuffle_into_deck",
+                        "SEQ_DECKTOP": "builtin:act_place_on_top_deck",
+                        "SEQ_DECKBOTTOM": "builtin:act_place_on_bottom_deck",
+                    }[m_td.group(1)]
+                    steps.append({"block_id": seq_bid, "params": {}})
+                    idx += 2
+                    continue
+                m_ss = re.fullmatch(
+                    rf"Duel\.SpecialSummon\(\s*{re.escape(tvar)}\s*,\s*[^,]+\s*,\s*tp\s*,\s*tp\s*,\s*(true|false)\s*,\s*false\s*,\s*POS_FACEUP\s*\)",
+                    inner,
+                )
+                if m_ss:
+                    steps.append({"block_id": "builtin:act_special_summon", "params": {"ignore_cond": m_ss.group(1) == "true"}})
+                    idx += 2
+                    continue
+                m_pos = re.fullmatch(rf"Duel\.ChangePosition\(\s*{re.escape(tvar)}\s*,\s*([A-Z0-9_|]+)\s*\)", inner)
+                if m_pos:
+                    steps.append({"block_id": "builtin:act_change_battle_position", "params": {"position": m_pos.group(1).strip()}})
+                    idx += 2
+                    continue
+                m_ctrl = re.fullmatch(rf"Duel\.GetControl\(\s*{re.escape(tvar)}\s*,\s*tp(?:\s*,\s*([A-Z0-9_+]+)\s*,\s*1)?\s*\)", inner)
+                if m_ctrl:
+                    steps.append(
+                        {
+                            "block_id": "builtin:act_take_control",
+                            "params": {
+                                "until_phase": m_ctrl.group(1).strip() if m_ctrl.group(1) else "PHASE_END",
+                                "permanent": m_ctrl.group(1) is None,
+                            },
+                        }
+                    )
+                    idx += 2
+                    continue
+
+        # 4d. Target cards group resolution: `local tg=Duel.GetTargetCards(e)` + `if #tg>0 then ... end`
+        if re.fullmatch(r"local\s+tg\s*=\s*Duel\.GetTargetCards\(\s*e\s*\)", src) and idx + 1 < len(stmts):
+            s1 = _slice_src(full_src, stmts[idx + 1])
+            m_tg_if = re.fullmatch(r"if\s+#tg\s*>\s*0\s+then\s+(.+?)\s+end", s1, re.DOTALL)
+            if m_tg_if:
+                inner = m_tg_if.group(1).strip()
+                if re.fullmatch(r"Duel\.Destroy\(\s*tg\s*,\s*REASON_EFFECT\s*\)", inner):
+                    steps.append({"block_id": "builtin:act_destroy_targets", "params": {}})
+                    idx += 2
+                    continue
+                m_rem = re.fullmatch(r"Duel\.Remove\(\s*tg\s*,\s*([A-Z0-9_|]+)\s*,\s*REASON_EFFECT\s*\)", inner)
+                if m_rem:
+                    steps.append({"block_id": "builtin:act_banish_targets", "params": {"position": m_rem.group(1).strip()}})
+                    idx += 2
+                    continue
+                if re.fullmatch(r"Duel\.SendtoHand\(\s*tg\s*,\s*nil\s*,\s*REASON_EFFECT\s*\)", inner):
+                    steps.append({"block_id": "builtin:act_return_to_hand", "params": {}})
+                    idx += 2
+                    continue
+                m_td = re.fullmatch(r"Duel\.SendtoDeck\(\s*tg\s*,\s*nil\s*,\s*(SEQ_DECKSHUFFLE|SEQ_DECKTOP|SEQ_DECKBOTTOM)\s*,\s*REASON_EFFECT\s*\)", inner)
+                if m_td:
+                    seq_bid = {
+                        "SEQ_DECKSHUFFLE": "builtin:act_shuffle_into_deck",
+                        "SEQ_DECKTOP": "builtin:act_place_on_top_deck",
+                        "SEQ_DECKBOTTOM": "builtin:act_place_on_bottom_deck",
+                    }[m_td.group(1)]
+                    steps.append({"block_id": seq_bid, "params": {}})
+                    idx += 2
+                    continue
+                m_pos = re.fullmatch(r"Duel\.ChangePosition\(\s*tg\s*,\s*([A-Z0-9_|]+)\s*\)", inner)
+                if m_pos:
+                    steps.append({"block_id": "builtin:act_change_battle_position", "params": {"position": m_pos.group(1).strip()}})
+                    idx += 2
+                    continue
 
         # 5. Linear action blocks
         m_draw = re.fullmatch(r"Duel\.Draw\(\s*([^,]+)\s*,\s*(\d+)\s*,\s*REASON_EFFECT\s*\)", src)
@@ -888,6 +1787,153 @@ def _parse_operation_tokens(
             idx += 1
             continue
 
+        m_mill_eff = re.fullmatch(r"Duel\.DiscardDeck\(\s*([^,]+)\s*,\s*(\d+)\s*,\s*REASON_EFFECT\s*\)", src)
+        if m_mill_eff:
+            steps.append(
+                {
+                    "block_id": "builtin:act_mill_cards",
+                    "params": {"player": m_mill_eff.group(1).strip(), "count": int(m_mill_eff.group(2))},
+                }
+            )
+            idx += 1
+            continue
+
+        m_opp_disc = re.fullmatch(r"Duel\.DiscardHand\(\s*1\s*-\s*tp\s*,\s*nil\s*,\s*(\d+)\s*,\s*\d+\s*,\s*REASON_EFFECT\|REASON_DISCARD\s*\)", src)
+        if m_opp_disc:
+            steps.append(
+                {
+                    "block_id": "builtin:act_discard_opponent",
+                    "params": {"count": int(m_opp_disc.group(1)), "random": False},
+                }
+            )
+            idx += 1
+            continue
+
+        m_exc = re.fullmatch(r"Duel\.ConfirmDecktop\(\s*([^,]+)\s*,\s*(\d+)\s*\)", src)
+        if m_exc and idx + 1 < len(stmts) and re.fullmatch(r"local\s+g\s*=\s*Duel\.GetDecktopGroup\(\s*[^,]+\s*,\s*\d+\s*\)", _slice_src(full_src, stmts[idx + 1])):
+            steps.append(
+                {
+                    "block_id": "builtin:act_excavate_top_n",
+                    "params": {"player": m_exc.group(1).strip(), "count": int(m_exc.group(2))},
+                }
+            )
+            idx += 2
+            continue
+
+        if re.fullmatch(
+            r"if\s+Duel\.NegateActivation\(\s*ev\s*\)\s+and\s+re:GetHandler\(\s*\):IsRelateToEffect\(\s*re\s*\)\s+then\s+Duel\.Destroy\(\s*eg\s*,\s*REASON_EFFECT\s*\)\s+end",
+            src,
+            re.DOTALL,
+        ):
+            steps.append({"block_id": "builtin:act_negate_activation_and_destroy", "params": {"destroy": True}})
+            idx += 1
+            continue
+
+        if re.fullmatch(r"Duel\.NegateActivation\(\s*ev\s*\)", src):
+            steps.append({"block_id": "builtin:act_negate_activation_and_destroy", "params": {"destroy": False}})
+            idx += 1
+            continue
+
+        if re.fullmatch(r"Duel\.NegateSummon\(\s*eg\s*\)", src):
+            if idx + 1 < len(stmts) and re.fullmatch(r"Duel\.Destroy\(\s*eg\s*,\s*REASON_EFFECT\s*\)", _slice_src(full_src, stmts[idx + 1])):
+                steps.append({"block_id": "builtin:act_negate_summon", "params": {"destroy": True}})
+                idx += 2
+            else:
+                steps.append({"block_id": "builtin:act_negate_summon", "params": {"destroy": False}})
+                idx += 1
+            continue
+
+        if re.fullmatch(r"Duel\.NegateAttack\(\s*\)", src):
+            steps.append({"block_id": "builtin:act_negate_attack", "params": {}})
+            idx += 1
+            continue
+
+        m_coin = re.fullmatch(r"(?:local\s+\w+\s*=\s*)?Duel\.TossCoin\(\s*([^,]+)\s*,\s*(\d+)\s*\)", src)
+        if m_coin:
+            steps.append({"block_id": "builtin:act_coin_toss", "params": {"player": m_coin.group(1).strip(), "count": int(m_coin.group(2))}})
+            idx += 1
+            continue
+
+        m_dice = re.fullmatch(r"(?:local\s+\w+\s*=\s*)?Duel\.TossDice\(\s*([^,]+)\s*,\s*(\d+)\s*\)", src)
+        if m_dice:
+            steps.append({"block_id": "builtin:act_dice_roll", "params": {"player": m_dice.group(1).strip(), "count": int(m_dice.group(2))}})
+            idx += 1
+            continue
+
+        m_ann = re.fullmatch(r"Duel\.Hint\(\s*HINT_SELECTMSG\s*,\s*([^,]+)\s*,\s*HINTMSG_CODE\s*\)", src)
+        if m_ann and idx + 1 < len(stmts) and re.fullmatch(r"local\s+ac\s*=\s*Duel\.AnnounceCard\(\s*[^)]+\s*\)", _slice_src(full_src, stmts[idx + 1])):
+            steps.append({"block_id": "builtin:act_declare_card_name", "params": {"player": m_ann.group(1).strip()}})
+            idx += 2
+            continue
+
+        # 5b. Matching group wipe (Dark Hole / Mirror Force):
+        # local sg=Duel.GetMatchingGroup(flt,tp,ls,lo,nil) + [if #sg>0 then] Duel.Destroy/Remove/SendtoHand/ChangePosition(sg,...) [end]
+        m_grp = re.fullmatch(
+            r"local\s+([a-zA-Z_]\w*)\s*=\s*Duel\.GetMatchingGroup\(\s*([^,]+)\s*,\s*tp\s*,\s*([^,]+)\s*,\s*([^,]+)\s*,\s*nil(?:\s*,\s*tp)?\s*\)",
+            src,
+        )
+        if m_grp and idx + 1 < len(stmts):
+            gvar = m_grp.group(1)
+            flt_ref = m_grp.group(2).strip()
+            ls = m_grp.group(3).strip()
+            lo = m_grp.group(4).strip()
+            nxt = stmts[idx + 1]
+            nxt_src = _slice_src(full_src, nxt)
+
+            # Check for_each_matching first
+            m_for = re.match(rf"for\s+tc\s+in\s+aux\.Next\(\s*{re.escape(gvar)}\s*\)\s+do\b", nxt_src)
+            if m_for and nxt[-1].kind == "kw" and nxt[-1].value == "end":
+                do_pos = next((k for k, t in enumerate(nxt) if t.kind == "kw" and t.value == "do"), -1)
+                if do_pos != -1:
+                    inner_toks = nxt[do_pos + 1 : -1]
+                    inner_steps = _parse_operation_tokens(
+                        full_src, inner_toks, registry, funcs, referenced_helpers
+                    )
+                    steps.append(
+                        {
+                            "block_id": "builtin:for_each_matching",
+                            "params": {
+                                "filter_expr": flt_ref,
+                                "location_self": ls,
+                                "location_opp": lo,
+                            },
+                            "steps": inner_steps,
+                        }
+                    )
+                    idx += 2
+                    continue
+
+            # Check direct or `if #g>0 then Duel.Op(g, ...) end`
+            m_if_g = re.fullmatch(rf"if\s+#{re.escape(gvar)}\s*>\s*0\s+then\s+(.+?)\s+end", nxt_src, re.DOTALL)
+            act_call = m_if_g.group(1).strip() if m_if_g else nxt_src
+            if re.fullmatch(rf"Duel\.Destroy\(\s*{re.escape(gvar)}\s*,\s*REASON_EFFECT\s*\)", act_call):
+                p: dict[str, Any] = {"location_self": ls, "location_opp": lo, "count": 0, "all_matching": True}
+                if flt_ref != "aux.TRUE":
+                    _bind_filter_param(p, flt_ref, funcs, referenced_helpers, as_filter_fn=False)
+                steps.append({"block_id": "builtin:act_destroy_targets", "params": p})
+                idx += 2
+                continue
+            m_rem_g = re.fullmatch(rf"Duel\.Remove\(\s*{re.escape(gvar)}\s*,\s*([A-Z0-9_|]+)\s*,\s*REASON_EFFECT\s*\)", act_call)
+            if m_rem_g:
+                p = {"location_self": ls, "location_opp": lo, "count": 0, "position": m_rem_g.group(1).strip(), "all_matching": True}
+                if flt_ref != "Card.IsAbleToRemove":
+                    _bind_filter_param(p, flt_ref, funcs, referenced_helpers, as_filter_fn=False)
+                steps.append({"block_id": "builtin:act_banish_targets", "params": p})
+                idx += 2
+                continue
+            if re.fullmatch(rf"Duel\.SendtoHand\(\s*{re.escape(gvar)}\s*,\s*nil\s*,\s*REASON_EFFECT\s*\)", act_call):
+                p = {"location_self": ls, "location_opp": lo, "count": 0, "all_matching": True}
+                if flt_ref != "Card.IsAbleToHand":
+                    _bind_filter_param(p, flt_ref, funcs, referenced_helpers, as_filter_fn=False)
+                steps.append({"block_id": "builtin:act_return_to_hand", "params": p})
+                idx += 2
+                continue
+            m_pos_g = re.fullmatch(rf"Duel\.ChangePosition\(\s*{re.escape(gvar)}\s*,\s*([A-Z0-9_|]+)\s*\)", act_call)
+            if m_pos_g:
+                steps.append({"block_id": "builtin:act_change_battle_position", "params": {"position": m_pos_g.group(1).strip()}})
+                idx += 2
+                continue
+
         # 6. Generic if ... then ... [else ...] end -> builtin:branch_if
         if st[0].kind == "kw" and st[0].value == "if":
             if_branches, else_toks = _parse_if_branches(full_src, st)
@@ -921,37 +1967,7 @@ def _parse_operation_tokens(
                 idx += 1
                 continue
 
-        # 7. for_each_matching: local g=Duel.GetMatchingGroup(...) + for tc in aux.Next(g) do ... end
-        m_grp = re.fullmatch(
-            r"local\s+g\s*=\s*Duel\.GetMatchingGroup\(\s*([^,]+)\s*,\s*tp\s*,\s*([^,]+)\s*,\s*([^,]+)\s*,\s*nil\s*\)",
-            src,
-        )
-        if m_grp and idx + 1 < len(stmts):
-            nxt = stmts[idx + 1]
-            nxt_src = _slice_src(full_src, nxt)
-            m_for = re.match(r"for\s+tc\s+in\s+aux\.Next\(\s*g\s*\)\s+do\b", nxt_src)
-            if m_for and nxt[-1].kind == "kw" and nxt[-1].value == "end":
-                do_pos = next((k for k, t in enumerate(nxt) if t.kind == "kw" and t.value == "do"), -1)
-                if do_pos != -1:
-                    inner_toks = nxt[do_pos + 1 : -1]
-                    inner_steps = _parse_operation_tokens(
-                        full_src, inner_toks, registry, funcs, referenced_helpers
-                    )
-                    steps.append(
-                        {
-                            "block_id": "builtin:for_each_matching",
-                            "params": {
-                                "filter_expr": m_grp.group(1).strip(),
-                                "location_self": m_grp.group(2).strip(),
-                                "location_opp": m_grp.group(3).strip(),
-                            },
-                            "steps": inner_steps,
-                        }
-                    )
-                    idx += 2
-                    continue
-
-        # 8. Escape hatch: preserve verbatim
+        # 7. Escape hatch: preserve verbatim
         steps.append({"block_id": "builtin:raw_lua", "params": {"code": src}})
         idx += 1
 
@@ -1003,6 +2019,109 @@ def _collect_referenced_s_funcs(
     return out
 
 
+def _try_parse_modifier_builder(
+    b: dict[str, Any],
+    lua_source: str,
+    funcs: dict[str, _ParsedFunc],
+    registry: BlockRegistry,
+) -> tuple[str, dict[str, Any], list[dict[str, Any]]] | None:
+    """Attempt to recognize a continuous modifier/floodgate builder as a preset block."""
+    extra_map: dict[str, str] = {}
+    for es in b["extra_setters"]:
+        m_es = re.fullmatch(r"[a-zA-Z_]\w*:Set([A-Za-z0-9_]+)\((.+)\)", es, re.DOTALL)
+        if not m_es:
+            return None
+        method, args_src = m_es.group(1), m_es.group(2).strip()
+        if method in extra_map:
+            return None
+        extra_map[method] = args_src
+
+    # Disallow unexpected methods or callbacks
+    allowed = {"Value", "TargetRange", "Target"}
+    if not set(extra_map.keys()).issubset(allowed):
+        return None
+    if b["cost"] or b["tg"] or b["op"]:
+        return None
+
+    # Parse condition only if simple or absent; if SetCondition references custom s.*, keep raw unless simple
+    cond_steps: list[dict[str, Any]] = []
+    if b["con"]:
+        con_expr = b["con"]
+        if con_expr.startswith("s.") and con_expr[2:] in funcs:
+            cond_steps = _parse_condition_fn(lua_source, funcs[con_expr[2:]].body_tokens, registry)
+            if any(c["block_id"] == "builtin:cond_custom_lua" for c in cond_steps):
+                return None
+        else:
+            return None
+
+    code = b["code"].strip()
+    etype = b["type"].replace(" ", "")
+    rng = b["range"].strip() or "LOCATION_MZONE"
+    val = extra_map.get("Value", "")
+    tgrange = extra_map.get("TargetRange", "")
+    tg_fn = extra_map.get("Target", "")
+
+    # Never convert effects whose SetValue/SetTarget calls custom s.* functions (e.g. Apocalypse's s.efilter/s.atkval)
+    if re.search(r"\bs\.[a-zA-Z_]\w*", val) or re.search(r"\bs\.[a-zA-Z_]\w*", tg_fn):
+        return None
+
+    if code == "EFFECT_INDESTRUCTABLE_BATTLE" and val == "1" and not tgrange and not tg_fn:
+        return "builtin:mod_cannot_destroy_battle", {"scope": b["type"], "range": rng}, cond_steps
+    if code == "EFFECT_INDESTRUCTABLE_EFFECT" and val in ("aux.indoval", "1") and not tgrange and not tg_fn:
+        return "builtin:mod_cannot_destroy_effect", {"scope": b["type"], "range": rng, "opponent_only": val == "aux.indoval"}, cond_steps
+    if code == "EFFECT_CANNOT_BE_EFFECT_TARGET" and val in ("aux.tgoval", "1") and not tgrange and not tg_fn:
+        return "builtin:mod_cannot_target_effect", {"scope": b["type"], "range": rng, "opponent_only": val == "aux.tgoval"}, cond_steps
+    if code == "EFFECT_IMMUNE_EFFECT" and val.startswith("aux.imval") and not tgrange and not tg_fn:
+        return "builtin:mod_unaffected_by_effects", {"range": rng, "value_fn": val}, cond_steps
+    if code == "EFFECT_PIERCE" and not val and not tgrange and not tg_fn:
+        return "builtin:mod_piercing_damage", {"scope": b["type"], "range": rng}, cond_steps
+    if code == "EFFECT_DIRECT_ATTACK" and not val and not tgrange and not tg_fn:
+        return "builtin:mod_direct_attack", {"scope": b["type"], "range": rng}, cond_steps
+    if code == "EFFECT_UNRELEASABLE_SUM" and val in ("1",) and not tgrange and not tg_fn:
+        return "builtin:mod_cannot_tribute", {"range": rng, "value": 1}, cond_steps
+    if code in (
+        "EFFECT_CANNOT_BE_FUSION_MATERIAL",
+        "EFFECT_CANNOT_BE_SYNCHRO_MATERIAL",
+        "EFFECT_CANNOT_BE_XYZ_MATERIAL",
+        "EFFECT_CANNOT_BE_LINK_MATERIAL",
+    ) and val == "1" and not tgrange and not tg_fn:
+        return "builtin:mod_cannot_use_material", {"material_code": code}, cond_steps
+    if code == "EFFECT_AVOID_BATTLE_DAMAGE" and val == "1" and not tgrange and not tg_fn:
+        return "builtin:mod_battle_damage_zero", {"scope": b["type"]}, cond_steps
+    if code == "EFFECT_TO_GRAVE_REDIRECT" and etype == "EFFECT_TYPE_FIELD" and val == "LOCATION_REMOVED" and tgrange:
+        parts = [p.strip() for p in tgrange.split(",")]
+        if len(parts) == 2:
+            return "builtin:floodgate_macro_banish", {"range": rng, "target_self": parts[0], "target_opp": parts[1]}, cond_steps
+    if code == "EFFECT_DISABLE" and etype == "EFFECT_TYPE_FIELD" and tgrange and tg_fn:
+        parts = [p.strip() for p in tgrange.split(",")]
+        if len(parts) == 2:
+            return "builtin:floodgate_negate_field_effects", {
+                "range": rng,
+                "target_self": parts[0],
+                "target_opp": parts[1],
+                "filter_expr": tg_fn,
+            }, cond_steps
+    if code == "EFFECT_CANNOT_ACTIVATE" and etype == "EFFECT_TYPE_FIELD" and tgrange and "LOCATION_GRAVE" in val:
+        parts = [p.strip() for p in tgrange.split(",")]
+        if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+            return "builtin:floodgate_cannot_activate_in_gy", {
+                "range": rng,
+                "player_self": int(parts[0]),
+                "player_opp": int(parts[1]),
+            }, cond_steps
+    if code == "EFFECT_CANNOT_SPECIAL_SUMMON" and etype == "EFFECT_TYPE_FIELD" and "EFFECT_FLAG_PLAYER_TARGET" in b["properties"] and tgrange:
+        parts = [p.strip() for p in tgrange.split(",")]
+        if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+            return "builtin:floodgate_cannot_spsummon_type", {
+                "range": rng,
+                "player_self": int(parts[0]),
+                "player_opp": int(parts[1]),
+                "filter_expr": tg_fn or "aux.TRUE",
+            }, cond_steps
+
+    return None
+
+
 def parse_lua_to_program(
     lua_source: str,
     passcode: int = 0,
@@ -1014,7 +2133,6 @@ def parse_lua_to_program(
     tokens, _lex_errs = tokenize_lua(lua_source)
     helpers, funcs, prelude = _parse_top_level(lua_source, tokens)
 
-    # Extract name/passcode from header comment if not supplied
     if not name or not passcode:
         first_line = lua_source.lstrip().splitlines()[0] if lua_source.strip() else ""
         m_hdr = re.match(r"^--\s*(.+?)\s*\((\d+)\)\s*$", first_line)
@@ -1031,11 +2149,126 @@ def parse_lua_to_program(
         builders: dict[str, dict[str, Any]] = {}
         init_stmts = _split_statements(init_fn.body_tokens)
         custom_counter = 0
+        s_idx = 0
 
-        for st in init_stmts:
+        while s_idx < len(init_stmts):
+            st = init_stmts[s_idx]
             if not st:
+                s_idx += 1
                 continue
             src = _slice_src(lua_source, st)
+
+            # Check Extra Deck / Ritual procedures preceded by c:EnableReviveLimit()
+            if re.fullmatch(r"c:EnableReviveLimit\(\s*\)", src) and s_idx + 1 < len(init_stmts):
+                nxt_src = _slice_src(lua_source, init_stmts[s_idx + 1])
+                m_xyz = re.fullmatch(r"Xyz\.AddProcedure\(\s*c\s*,\s*([^,]+)\s*,\s*(\d+)\s*,\s*(\d+)\s*\)", nxt_src)
+                if m_xyz:
+                    custom_counter += 1
+                    effects.append(
+                        EffectGraph(
+                            effect_id=f"p{custom_counter}",
+                            description_index=None,
+                            category="custom",
+                            operations=[
+                                {
+                                    "block_id": "builtin:proc_xyz_attach",
+                                    "params": {
+                                        "material_filter": m_xyz.group(1).strip(),
+                                        "level": int(m_xyz.group(2)),
+                                        "material_count": int(m_xyz.group(3)),
+                                    },
+                                }
+                            ],
+                        )
+                    )
+                    s_idx += 2
+                    continue
+                m_fus = re.fullmatch(r"Fusion\.AddProcMixN\(\s*c\s*,\s*(true|false)\s*,\s*(true|false)\s*,\s*(.+)\s*,\s*(\d+)\s*\)", nxt_src)
+                if m_fus:
+                    custom_counter += 1
+                    effects.append(
+                        EffectGraph(
+                            effect_id=f"p{custom_counter}",
+                            description_index=None,
+                            category="custom",
+                            operations=[
+                                {
+                                    "block_id": "builtin:proc_fusion_summon",
+                                    "params": {
+                                        "sub": m_fus.group(1) == "true",
+                                        "insf": m_fus.group(2) == "true",
+                                        "material_filter": m_fus.group(3).strip(),
+                                        "material_count": int(m_fus.group(4)),
+                                    },
+                                }
+                            ],
+                        )
+                    )
+                    s_idx += 2
+                    continue
+                m_syn = re.fullmatch(
+                    r"Synchro\.AddProcedure\(\s*c\s*,\s*([^,]+)\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*([^,]+)\s*,\s*(\d+)\s*,\s*(\d+)\s*\)",
+                    nxt_src,
+                )
+                if m_syn:
+                    custom_counter += 1
+                    effects.append(
+                        EffectGraph(
+                            effect_id=f"p{custom_counter}",
+                            description_index=None,
+                            category="custom",
+                            operations=[
+                                {
+                                    "block_id": "builtin:proc_synchro_tuner",
+                                    "params": {
+                                        "tuner_filter": m_syn.group(1).strip(),
+                                        "tuner_min": int(m_syn.group(2)),
+                                        "tuner_max": int(m_syn.group(3)),
+                                        "nontuner_filter": m_syn.group(4).strip(),
+                                        "nontuner_min": int(m_syn.group(5)),
+                                        "nontuner_max": int(m_syn.group(6)),
+                                    },
+                                }
+                            ],
+                        )
+                    )
+                    s_idx += 2
+                    continue
+                m_lnk = re.fullmatch(r"Link\.AddProcedure\(\s*c\s*,\s*([^,]+)\s*,\s*(\d+)\s*,\s*(\d+)\s*\)", nxt_src)
+                if m_lnk:
+                    custom_counter += 1
+                    effects.append(
+                        EffectGraph(
+                            effect_id=f"p{custom_counter}",
+                            description_index=None,
+                            category="custom",
+                            operations=[
+                                {
+                                    "block_id": "builtin:proc_link_summon",
+                                    "params": {
+                                        "material_filter": m_lnk.group(1).strip(),
+                                        "min_count": int(m_lnk.group(2)),
+                                        "max_count": int(m_lnk.group(3)),
+                                    },
+                                }
+                            ],
+                        )
+                    )
+                    s_idx += 2
+                    continue
+
+            if re.fullmatch(r"Pendulum\.AddProcedure\(\s*c\s*\)", src):
+                custom_counter += 1
+                effects.append(
+                    EffectGraph(
+                        effect_id=f"p{custom_counter}",
+                        description_index=None,
+                        category="custom",
+                        operations=[{"block_id": "builtin:proc_pendulum_scales", "params": {}}],
+                    )
+                )
+                s_idx += 1
+                continue
 
             # Check for custom block pattern first (e.g. ROES.RegisterUndying / RegisterAttackPositionOnly)
             matched = registry.match_reverse_pattern(src)
@@ -1052,6 +2285,7 @@ def parse_lua_to_program(
                         operations=[{"block_id": blk.block_id, "params": params}],
                     )
                 )
+                s_idx += 1
                 continue
 
             # local e1=Effect.CreateEffect(c)
@@ -1075,6 +2309,7 @@ def parse_lua_to_program(
                     "op": None,
                     "extra_setters": [],
                 }
+                s_idx += 1
                 continue
 
             # local e2=e1:Clone()
@@ -1088,6 +2323,7 @@ def parse_lua_to_program(
                 cloned["hint_timing"] = list(cloned["hint_timing"])
                 cloned["extra_setters"] = list(cloned["extra_setters"])
                 builders[var] = cloned
+                s_idx += 1
                 continue
 
             # <var>:Set<Method>(<args>)
@@ -1132,12 +2368,33 @@ def parse_lua_to_program(
                     b["op"] = args_src
                 else:
                     b["extra_setters"].append(src)
+                s_idx += 1
                 continue
 
             # c:RegisterEffect(<var>)
             m_reg = re.fullmatch(r"c:RegisterEffect\(\s*([a-zA-Z_]\w*)\s*\)", src)
             if m_reg and m_reg.group(1) in builders:
                 b = builders[m_reg.group(1)]
+
+                # Check if builder cleanly matches a continuous modifier / floodgate preset block
+                if b["extra_setters"]:
+                    mod_match = _try_parse_modifier_builder(b, lua_source, funcs, registry)
+                    if mod_match is not None:
+                        mod_bid, mod_params, mod_conds = mod_match
+                        effects.append(
+                            EffectGraph(
+                                effect_id=b["effect_id"],
+                                description_index=b["description_index"],
+                                category="continuous",
+                                range=b["range"],
+                                event_code=b["code"],
+                                conditions=mod_conds,
+                                operations=[{"block_id": mod_bid, "params": mod_params}],
+                            )
+                        )
+                        s_idx += 1
+                        continue
+
                 cat = _map_effect_category(b["type"], b["code"], b["range"])
                 referenced_helpers: set[str] = set()
                 direct_handled_funcs: set[str] = {"initial_effect"}
@@ -1158,14 +2415,28 @@ def parse_lua_to_program(
                     else:
                         conditions = [{"block_id": "builtin:cond_custom_lua", "params": {"code": con_expr}}]
 
-                # Parse Cost
+                # Parse Cost (including modern Cost.* expressions)
                 costs: list[dict[str, Any]] = []
                 if b["cost"]:
                     cost_expr = b["cost"]
                     if cost_expr.startswith("s.") and cost_expr[2:] in funcs:
                         fn = funcs[cost_expr[2:]]
                         direct_handled_funcs.add(fn.name)
-                        costs = _parse_cost_fn(lua_source, fn.body_tokens, registry)
+                        costs = _parse_cost_fn(
+                            lua_source, fn.body_tokens, registry, funcs, referenced_helpers
+                        )
+                    elif re.fullmatch(r"Cost\.PayLP\(\s*(\d+)\s*\)", cost_expr):
+                        m_clp = re.fullmatch(r"Cost\.PayLP\(\s*(\d+)\s*\)", cost_expr)
+                        assert m_clp is not None
+                        costs = [{"block_id": "builtin:cost_pay_lp", "params": {"amount": int(m_clp.group(1))}}]
+                    elif cost_expr in ("Cost.SelfTribute", "Cost.SelfTribute()"):
+                        costs = [{"block_id": "builtin:cost_tribute_self", "params": {}}]
+                    elif cost_expr in ("Cost.SelfBanish", "Cost.SelfBanish()"):
+                        costs = [{"block_id": "builtin:cost_banish_self", "params": {}}]
+                    elif re.fullmatch(r"Cost\.DetachFromSelf\(\s*(\d+)\s*\)", cost_expr):
+                        m_cdet = re.fullmatch(r"Cost\.DetachFromSelf\(\s*(\d+)\s*\)", cost_expr)
+                        assert m_cdet is not None
+                        costs = [{"block_id": "builtin:cost_detach_xyz", "params": {"count": int(m_cdet.group(1))}}]
                     else:
                         costs = [{"block_id": "builtin:raw_lua", "params": {"code": cost_expr}}]
 
@@ -1196,41 +2467,30 @@ def parse_lua_to_program(
                     if tg_expr.startswith("s.") and tg_expr[2:] in funcs:
                         fn = funcs[tg_expr[2:]]
                         direct_handled_funcs.add(fn.name)
-                        tg_stmts = _split_statements(fn.body_tokens)
-                        # Check if compiler-style inferred target (only chk==0 + SetOperationInfo)
-                        # AND all referenced custom s.* filters are already bound by structured operation steps.
-                        has_raw_op = any(
-                            op.get("block_id") == "builtin:raw_lua" for op in operations
+                        parsed_tg, tg_ok = _parse_target_fn(
+                            lua_source, fn.body_tokens, funcs, operations, referenced_helpers
                         )
-                        is_simple_inferred = (
-                            not has_raw_op
-                            and bool(operations)
-                            and all(
-                                re.match(r"if\s+chk\s*==\s*0\s+then\b", _slice_src(lua_source, s_))
-                                or re.match(r"Duel\.SetOperationInfo\(", _slice_src(lua_source, s_))
-                                or re.match(r"Duel\.SetPossibleOperationInfo\(", _slice_src(lua_source, s_))
-                                for s_ in tg_stmts
-                            )
-                        )
-                        if not is_simple_inferred:
+                        if tg_ok:
+                            targets = parsed_tg
+                        else:
                             targets = [{"block_id": "builtin:raw_lua", "params": {"code": fn.body_src}}]
                             referenced_helpers.update(
                                 m.group(1) for m in re.finditer(r"\bs\.([a-zA-Z_]\w*)", fn.body_src)
                             )
-                        else:
-                            for m in re.finditer(r"\bs\.([a-zA-Z_]\w*)", fn.body_src):
-                                fn_ref = m.group(1)
-                                if fn_ref in funcs and any(
-                                    op.get("params", {}).get("filter_fn") == f"s.{fn_ref}"
-                                    for op in operations
-                                ):
-                                    referenced_helpers.add(fn_ref)
                     else:
                         targets = [{"block_id": "builtin:raw_lua", "params": {"code": tg_expr}}]
 
-                # If effect has extra setters (e.g. SetValue, SetTargetRange, SetTarget), preserve raw creation block
+                # If effect has extra setters or is a bespoke continuous trigger, preserve raw creation block
                 raw_lua_fallback = ""
-                if b["extra_setters"]:
+                is_bespoke_continuous = (
+                    "EFFECT_TYPE_CONTINUOUS" in b["type"].replace(" ", "")
+                    and (
+                        b["con"]
+                        or b["op"]
+                        or any(op.get("block_id") == "builtin:raw_lua" for op in operations)
+                    )
+                )
+                if b["extra_setters"] or is_bespoke_continuous:
                     raw_lines = [f"local {b['effect_id']}=Effect.CreateEffect(c)"]
                     if b["description_index"] is not None:
                         raw_lines.append(f"{b['effect_id']}:SetDescription(aux.Stringid(id,{b['description_index']}))")
@@ -1262,7 +2522,6 @@ def parse_lua_to_program(
                             raw_lines.append(f"{b['effect_id']}:Set{setter_name}({val})")
                     raw_lines.append(f"c:RegisterEffect({b['effect_id']})")
                     raw_lua_fallback = "\n".join(raw_lines)
-                    # Clear structured lanes when falling back to full raw effect block so codegen emits verbatim
                     conditions = []
                     costs = []
                     targets = []
@@ -1280,6 +2539,8 @@ def parse_lua_to_program(
                         helper_blobs.append(p["code"])
                     if isinstance(p.get("filter_fn"), str):
                         helper_blobs.append(p["filter_fn"])
+                    if isinstance(p.get("filter_expr"), str):
+                        helper_blobs.append(p["filter_expr"])
                 for rname in referenced_helpers:
                     if rname in funcs:
                         helper_blobs.append(f"s.{rname}")
@@ -1307,6 +2568,7 @@ def parse_lua_to_program(
                         helper_functions=helper_fn_map,
                     )
                 )
+                s_idx += 1
                 continue
 
             # Any other standalone or loop statement inside initial_effect (never dropped!)
@@ -1322,6 +2584,7 @@ def parse_lua_to_program(
                     helper_functions=helper_fn_map,
                 )
             )
+            s_idx += 1
 
     nodes: list[BranchNode] = []
     counter = [0]
