@@ -1,3 +1,9 @@
+> **Fork notice — Rocks of the Eternal Shore (ROES)**
+> This repository forks `edo9300/edopro` to host and test a custom 9-card expansion (**ROES**) under [`roes/`](roes/README.md).
+> See [`FORK_CHANGES.md`](FORK_CHANGES.md) for a summary of everything added on top of upstream EDOPro.
+
+---
+
 # [Project Ignis](https://github.com/ProjectIgnis): EDOPro
 
 The bleeding-edge automatic duel simulator, a fork of the [YGOPro client](https://github.com/Fluorohydride/ygopro).
