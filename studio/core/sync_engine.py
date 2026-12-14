@@ -24,6 +24,7 @@ from studio.core.crypto_tofu import verify_pack_tofu
 from studio.core.paths import (
     DEFAULT_PROFILE,
     LEGACY_ROES_STATE_REL,
+    LOCAL_WORKSPACE_REL,
     PACKS_DIR_REL,
     REPO_ROOT,
     ROES_ROOT,
@@ -40,9 +41,13 @@ from studio.core.registry import (
 )
 from studio.core.remapper import apply_conflict_policy
 from studio.core.schemas import (
+    ART_PRIVACY_MODES,
     CONFLICT_POLICIES,
+    CREATOR_CATALOG_SCHEMA_VERSION,
+    STUDIO_SETTINGS_DEFAULTS,
     STUDIO_STATE_SCHEMA_VERSION,
     normalize_id,
+    validate_creator_catalog,
     validate_id,
 )
 from studio.publish.art_vault import ArtVaultError, decode_vault_invite, fetch_vault_art_file
@@ -59,6 +64,7 @@ DEFAULT_GITHUB_PACK_REPO = "edopro-custom-packs"
 
 _GITHUB_HANDLE_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$")
 _GITHUB_SHORTHAND_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+_PACK_JSON_ASSET_RE = re.compile(r"/pack(?:--[a-z0-9][a-z0-9_-]*)?\.json$")
 _SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 _ART_SUFFIXES = (".png", ".jpg", ".jpeg")
 _IGNORED_COPY_NAMES = {".git", "__pycache__"}
@@ -121,11 +127,25 @@ def _atomic_write_bytes(path: Path, payload: bytes) -> None:
         raise
 
 
+def _default_settings() -> dict[str, Any]:
+    return {
+        "conflict_policy": str(STUDIO_SETTINGS_DEFAULTS["conflict_policy"]),
+        "allow_vanilla_lan_override": bool(STUDIO_SETTINGS_DEFAULTS["allow_vanilla_lan_override"]),
+        "auto_subscribe_followed_creators": list(
+            STUDIO_SETTINGS_DEFAULTS["auto_subscribe_followed_creators"]
+        ),
+        "github_oauth_client_id": str(STUDIO_SETTINGS_DEFAULTS["github_oauth_client_id"]),
+        "github_app_client_id": str(STUDIO_SETTINGS_DEFAULTS["github_app_client_id"]),
+    }
+
+
 def _default_state() -> dict[str, Any]:
     return {
         "schema_version": STUDIO_STATE_SCHEMA_VERSION,
         "friends": {},
         "subscriptions": {},
+        "followed_creators": {},
+        "settings": _default_settings(),
         "tofu_pins": {},
         "trusted_creators": {},
         "vault_credentials": {},
@@ -139,12 +159,76 @@ def _default_state() -> dict[str, Any]:
     }
 
 
+def _normalize_followed_creators(raw_fc: Any) -> dict[str, dict[str, Any]]:
+    if not isinstance(raw_fc, dict):
+        return {}
+    out: dict[str, dict[str, Any]] = {}
+    for raw_cid, entry in raw_fc.items():
+        cid = normalize_id(str(raw_cid or ""))
+        if not cid or validate_id(cid, "creator_id"):
+            continue
+        if not isinstance(entry, dict):
+            continue
+        known = entry.get("known_packs")
+        known_list = (
+            sorted({normalize_id(str(p)) for p in known if normalize_id(str(p))})
+            if isinstance(known, list)
+            else []
+        )
+        out[cid] = {
+            "catalog_url": str(entry.get("catalog_url") or ""),
+            "source": str(entry.get("source") or entry.get("catalog_url") or cid),
+            "display_name": str(entry.get("display_name") or cid),
+            "auto_subscribe_new": bool(entry.get("auto_subscribe_new", False)),
+            "known_packs": known_list,
+            "followed_at": str(entry.get("followed_at") or ""),
+            "last_checked_at": str(entry.get("last_checked_at") or ""),
+        }
+    return out
+
+
+def _normalize_settings(
+    raw_settings: Any,
+    *,
+    top_policy: str,
+    followed_creators: dict[str, dict[str, Any]],
+) -> dict[str, Any]:
+    settings = _default_settings()
+    if isinstance(raw_settings, dict):
+        if "allow_vanilla_lan_override" in raw_settings:
+            settings["allow_vanilla_lan_override"] = bool(
+                raw_settings["allow_vanilla_lan_override"]
+            )
+        if "github_oauth_client_id" in raw_settings:
+            settings["github_oauth_client_id"] = str(
+                raw_settings.get("github_oauth_client_id") or ""
+            ).strip()
+        if "github_app_client_id" in raw_settings:
+            settings["github_app_client_id"] = str(
+                raw_settings.get("github_app_client_id") or ""
+            ).strip()
+        raw_auto = raw_settings.get("auto_subscribe_followed_creators")
+        if isinstance(raw_auto, list):
+            settings["auto_subscribe_followed_creators"] = sorted(
+                {normalize_id(str(c)) for c in raw_auto if normalize_id(str(c))}
+            )
+    settings["conflict_policy"] = top_policy if top_policy in CONFLICT_POLICIES else "auto_remap"
+    if followed_creators:
+        from_fc = sorted(
+            cid for cid, info in followed_creators.items() if info.get("auto_subscribe_new")
+        )
+        if from_fc or not settings["auto_subscribe_followed_creators"]:
+            settings["auto_subscribe_followed_creators"] = from_fc
+    return settings
+
+
 def _normalize_loaded_state(raw: dict[str, Any]) -> dict[str, Any]:
     state = _default_state()
     if isinstance(raw.get("friends"), dict):
         state["friends"] = dict(raw["friends"])
     if isinstance(raw.get("subscriptions"), dict):
         state["subscriptions"] = dict(raw["subscriptions"])
+    state["followed_creators"] = _normalize_followed_creators(raw.get("followed_creators"))
     if isinstance(raw.get("tofu_pins"), dict):
         state["tofu_pins"] = {
             str(k): str(v).strip().lower()
@@ -157,8 +241,15 @@ def _normalize_loaded_state(raw: dict[str, Any]) -> dict[str, Any]:
         state["vault_credentials"] = dict(raw["vault_credentials"])
 
     policy = raw.get("conflict_policy", "auto_remap")
+    if policy not in CONFLICT_POLICIES and isinstance(raw.get("settings"), dict):
+        policy = raw["settings"].get("conflict_policy", "auto_remap")
     if policy in CONFLICT_POLICIES:
         state["conflict_policy"] = policy
+    state["settings"] = _normalize_settings(
+        raw.get("settings"),
+        top_policy=state["conflict_policy"],
+        followed_creators=state["followed_creators"],
+    )
 
     if isinstance(raw.get("manual_conflict_overrides"), dict):
         state["manual_conflict_overrides"] = dict(raw["manual_conflict_overrides"])
@@ -208,10 +299,18 @@ def save_state(profile: Path | str, state: dict[str, Any]) -> Path:
     policy = state.get("conflict_policy", "auto_remap")
     if policy not in CONFLICT_POLICIES:
         policy = "auto_remap"
+    followed_creators = _normalize_followed_creators(state.get("followed_creators"))
+    settings = _normalize_settings(
+        state.get("settings"),
+        top_policy=policy,
+        followed_creators=followed_creators,
+    )
     payload = {
         "schema_version": STUDIO_STATE_SCHEMA_VERSION,
         "friends": dict(sorted((state.get("friends") or {}).items())),
         "subscriptions": dict(sorted((state.get("subscriptions") or {}).items())),
+        "followed_creators": dict(sorted(followed_creators.items())),
+        "settings": settings,
         "tofu_pins": dict(sorted((state.get("tofu_pins") or {}).items())),
         "trusted_creators": dict(sorted((state.get("trusted_creators") or {}).items())),
         "vault_credentials": dict(sorted((state.get("vault_credentials") or {}).items())),
@@ -437,14 +536,14 @@ def resolve_source(
                 "resolved_source": base,
                 "pack_meta": None,
             }
-        if base.endswith("/pack.json"):
+        if base.endswith("/pack.json") or _PACK_JSON_ASSET_RE.search(base):
             meta = _try_fetch_pack_json(base, http_fn=http_fn)
             return {
                 "input": raw,
                 "kind": "http_pack_json",
                 "resolved_source": base,
                 "pack_json_url": base,
-                "pack_base_url": base[: -len("/pack.json")],
+                "pack_base_url": base.rsplit("/", 1)[0],
                 "pack_meta": meta,
             }
         if _looks_like_hosted_git_repo_url(base):
@@ -1675,6 +1774,269 @@ def sync_pack_from_source(
     }
 
 
+def _wrap_single_pack_as_catalog(
+    pack_meta: dict[str, Any],
+    pack_json_url: str,
+    *,
+    fallback_creator_id: str = "",
+) -> dict[str, Any]:
+    cid = normalize_id(str(pack_meta.get("creator_id") or fallback_creator_id or "unknown"))
+    pid = normalize_id(str(pack_meta.get("pack_id") or "pack"))
+    if validate_id(cid, "creator_id"):
+        cid = "unknown"
+    if validate_id(pid, "pack_id"):
+        pid = "pack"
+    compat_sha = str(pack_meta.get("compat_sha256") or "")
+    if not _SHA256_RE.match(compat_sha):
+        compat_sha = "0" * 64
+    art_privacy = str(pack_meta.get("art_privacy") or "public")
+    if art_privacy not in ART_PRIVACY_MODES:
+        art_privacy = "public"
+    catalog = {
+        "schema_version": CREATOR_CATALOG_SCHEMA_VERSION,
+        "creator_id": cid,
+        "display_name": str(pack_meta.get("display_name") or cid),
+        "updated_at": str(pack_meta.get("updated_at") or _utc_now_iso()),
+        "packs": [
+            {
+                "pack_id": pid,
+                "pack_key": pack_key(cid, pid),
+                "pack_version": str(pack_meta.get("pack_version") or "1.0.0"),
+                "title": str(pack_meta.get("title") or pack_meta.get("display_name") or pid),
+                "description": str(pack_meta.get("description") or ""),
+                "card_count": len(pack_meta.get("passcodes") or []),
+                "pack_json_url": pack_json_url,
+                "compat_sha256": compat_sha,
+                "art_privacy": art_privacy,
+            }
+        ],
+    }
+    errs = validate_creator_catalog(catalog)
+    if errs:
+        raise ValueError(f"Invalid wrapped creator catalog: {'; '.join(errs)}")
+    return catalog
+
+
+def fetch_creator_catalog(
+    handle_or_url: str,
+    http_fn: HttpFn | None = None,
+    *,
+    default_repo: str = DEFAULT_GITHUB_PACK_REPO,
+) -> dict[str, Any]:
+    """Fetch creator-index.json for a handle/repo/URL/path, falling back to single pack.json."""
+    raw = str(handle_or_url or "").strip()
+    if not raw:
+        raise ValueError("Creator handle or URL cannot be empty")
+
+    # 1. Local directory or JSON file
+    local_path = Path(raw).expanduser()
+    if local_path.is_file():
+        loaded = json.loads(local_path.read_text(encoding="utf-8"))
+        if not isinstance(loaded, dict):
+            raise ValueError(f"Expected JSON object in {local_path}")
+        if "packs" in loaded:
+            errs = validate_creator_catalog(loaded)
+            if errs:
+                raise ValueError(f"Invalid creator-index.json: {'; '.join(errs)}")
+            out = dict(loaded)
+            out.setdefault("catalog_url", str(local_path.resolve()))
+            out.setdefault("fallback_single_pack", False)
+            return out
+        wrapped = _wrap_single_pack_as_catalog(loaded, str(local_path.resolve()))
+        wrapped["catalog_url"] = str(local_path.resolve())
+        wrapped["fallback_single_pack"] = True
+        return wrapped
+
+    if local_path.is_dir():
+        idx_file = local_path / "creator-index.json"
+        if idx_file.is_file():
+            loaded = json.loads(idx_file.read_text(encoding="utf-8"))
+            if not isinstance(loaded, dict):
+                raise ValueError(f"Expected JSON object in {idx_file}")
+            errs = validate_creator_catalog(loaded)
+            if errs:
+                raise ValueError(f"Invalid creator-index.json: {'; '.join(errs)}")
+            out = dict(loaded)
+            out.setdefault("catalog_url", str(idx_file.resolve()))
+            out.setdefault("fallback_single_pack", False)
+            return out
+        pack_file = local_path / "pack.json"
+        if pack_file.is_file():
+            loaded_pack = json.loads(pack_file.read_text(encoding="utf-8"))
+            if not isinstance(loaded_pack, dict):
+                raise ValueError(f"Expected JSON object in {pack_file}")
+            wrapped = _wrap_single_pack_as_catalog(loaded_pack, str(pack_file.resolve()))
+            wrapped["catalog_url"] = str(pack_file.resolve())
+            wrapped["fallback_single_pack"] = True
+            return wrapped
+        raise FileNotFoundError(
+            f"Neither creator-index.json nor pack.json found in {local_path}"
+        )
+
+    # 2. Candidate HTTP URLs
+    catalog_url: str | None = None
+    pack_json_url: str | None = None
+    fallback_creator_id = ""
+
+    if _is_http_url(raw):
+        base = raw.rstrip("/")
+        if base.endswith("/creator-index.json"):
+            catalog_url = base
+        elif base.endswith("/pack.json") or _PACK_JSON_ASSET_RE.search(base):
+            pack_json_url = base
+        elif _looks_like_hosted_git_repo_url(base):
+            parsed = urllib.parse.urlsplit(base)
+            parts = [p for p in parsed.path.split("/") if p]
+            if parsed.netloc.lower() == "github.com" and len(parts) == 2:
+                owner, repo = parts
+                fallback_creator_id = owner
+                dl_base = f"https://github.com/{owner}/{repo}/releases/latest/download"
+                catalog_url = f"{dl_base}/creator-index.json"
+                pack_json_url = f"{dl_base}/pack.json"
+            else:
+                catalog_url = f"{base}/creator-index.json"
+                pack_json_url = f"{base}/pack.json"
+        else:
+            catalog_url = f"{base}/creator-index.json"
+            pack_json_url = f"{base}/pack.json"
+    elif _GITHUB_SHORTHAND_RE.fullmatch(raw):
+        owner, repo = raw.split("/", 1)
+        repo_clean = repo[:-4] if repo.endswith(".git") else repo
+        fallback_creator_id = owner
+        dl_base = f"https://github.com/{owner}/{repo_clean}/releases/latest/download"
+        catalog_url = f"{dl_base}/creator-index.json"
+        pack_json_url = f"{dl_base}/pack.json"
+    elif _GITHUB_HANDLE_RE.fullmatch(raw):
+        owner = raw
+        fallback_creator_id = owner
+        dl_base = f"https://github.com/{owner}/{default_repo}/releases/latest/download"
+        catalog_url = f"{dl_base}/creator-index.json"
+        pack_json_url = f"{dl_base}/pack.json"
+    else:
+        raise ValueError(f"Unsupported creator catalog source: {handle_or_url!r}")
+
+    if catalog_url is not None:
+        cat_data = _try_fetch_pack_json(catalog_url, http_fn=http_fn)
+        if isinstance(cat_data, dict) and "packs" in cat_data:
+            errs = validate_creator_catalog(cat_data)
+            if errs:
+                raise ValueError(f"Invalid creator-index.json from {catalog_url}: {'; '.join(errs)}")
+            out = dict(cat_data)
+            out.setdefault("catalog_url", catalog_url)
+            out.setdefault("fallback_single_pack", False)
+            return out
+
+    if pack_json_url is not None:
+        pack_meta = _try_fetch_pack_json(pack_json_url, http_fn=http_fn)
+        if isinstance(pack_meta, dict):
+            wrapped = _wrap_single_pack_as_catalog(
+                pack_meta,
+                pack_json_url,
+                fallback_creator_id=fallback_creator_id,
+            )
+            wrapped["catalog_url"] = catalog_url or pack_json_url
+            wrapped["fallback_single_pack"] = True
+            return wrapped
+
+    raise FileNotFoundError(
+        f"No creator-index.json or pack.json found for {handle_or_url!r}"
+    )
+
+
+def subscribe_creator_packs(
+    profile: Path | str,
+    handle_or_url: str,
+    pack_ids: list[str] | None = None,
+    follow_new_packs: bool = False,
+    http_fn: HttpFn | None = None,
+    *,
+    policy: str | None = None,
+    allow_unsigned: bool = True,
+    vendor_dir: Path | str | None = None,
+    no_vendor_check: bool = False,
+) -> dict[str, Any]:
+    """Subscribe to all or a selected subset of packs from a creator's catalog independently."""
+    safe_profile = ensure_safe_profile(profile)
+    catalog = fetch_creator_catalog(handle_or_url, http_fn=http_fn)
+    creator_id = normalize_id(str(catalog["creator_id"]))
+    catalog_packs = [p for p in (catalog.get("packs") or []) if isinstance(p, dict)]
+
+    if pack_ids is None:
+        selected = catalog_packs
+    else:
+        wanted = [
+            normalize_id(str(p).split("/", 1)[1] if "/" in str(p) else str(p))
+            for p in pack_ids
+            if str(p).strip()
+        ]
+        if not wanted:
+            raise ValueError("pack_ids list cannot be empty when explicitly provided")
+        by_pid = {normalize_id(str(p.get("pack_id") or "")): p for p in catalog_packs}
+        missing = [pid for pid in wanted if pid not in by_pid]
+        if missing:
+            raise KeyError(
+                f"Pack(s) not found in creator {creator_id} catalog: {', '.join(missing)}"
+            )
+        selected = [by_pid[pid] for pid in wanted]
+
+    subscribed: list[str] = []
+    results: dict[str, dict[str, Any]] = {}
+    for item in selected:
+        pid = normalize_id(str(item["pack_id"]))
+        pack_url = str(item["pack_json_url"])
+        res = sync_pack_from_source(
+            safe_profile,
+            pack_url,
+            creator_id=creator_id,
+            pack_id=pid,
+            source_url=pack_url,
+            policy=policy,
+            allow_unsigned=allow_unsigned,
+            vendor_dir=vendor_dir,
+            no_vendor_check=no_vendor_check,
+            http_fn=http_fn,
+        )
+        subscribed.append(res["pack_key"])
+        results[res["pack_key"]] = res
+
+    state = load_state(safe_profile)
+    known_packs = sorted({normalize_id(str(p.get("pack_id") or "")) for p in catalog_packs if p.get("pack_id")})
+    existing_follow = state["followed_creators"].get(creator_id) or {}
+    now_iso = _utc_now_iso()
+    catalog_source = str(catalog.get("catalog_url") or handle_or_url)
+    follow_entry = {
+        "catalog_url": catalog_source,
+        "source": str(handle_or_url).strip(),
+        "display_name": str(catalog.get("display_name") or creator_id),
+        "auto_subscribe_new": bool(follow_new_packs),
+        "known_packs": known_packs,
+        "followed_at": str(existing_follow.get("followed_at") or now_iso),
+        "last_checked_at": now_iso,
+    }
+    state["followed_creators"][creator_id] = follow_entry
+    state["settings"]["auto_subscribe_followed_creators"] = sorted(
+        cid
+        for cid, info in state["followed_creators"].items()
+        if info.get("auto_subscribe_new")
+    )
+    save_state(safe_profile, state)
+
+    return {
+        "ok": True,
+        "creator_id": creator_id,
+        "catalog_url": catalog_source,
+        "follow_new_packs": bool(follow_new_packs),
+        "subscribed": subscribed,
+        "count": len(subscribed),
+        "known_packs": known_packs,
+        "followed_creator": follow_entry,
+        "results": results,
+        "profile_compat_sha256": compute_profile_compat_sha256(
+            list(state["subscriptions"].values())
+        ),
+    }
+
+
 def sync_all(
     profile: Path | str,
     *,
@@ -1683,12 +2045,13 @@ def sync_all(
     allow_unsigned: bool = True,
     http_fn: HttpFn | None = None,
 ) -> dict[str, Any]:
-    """Re-sync all subscribed packs in profile."""
+    """Re-sync all subscribed packs and pull new packs for auto-followed creators."""
     safe_profile = ensure_safe_profile(profile)
     state = load_state(safe_profile)
     keys = sorted(state.get("subscriptions", {}).keys())
 
     synced: list[str] = []
+    auto_subscribed: list[str] = []
     results: dict[str, dict[str, Any]] = {}
     all_updated_pics: set[int] = set()
     all_art_failures: list[dict[str, Any]] = []
@@ -1725,10 +2088,63 @@ def sync_all(
                 }
             )
 
+    # Auto-subscribe newly published packs ONLY for followed creators with auto_subscribe_new == True
+    follow_snapshot = dict(sorted((load_state(safe_profile).get("followed_creators") or {}).items()))
+    auto_list = set(load_state(safe_profile).get("settings", {}).get("auto_subscribe_followed_creators") or [])
+    for creator_id, follow_info in follow_snapshot.items():
+        if not (follow_info.get("auto_subscribe_new") or creator_id in auto_list):
+            continue
+        cat_source = str(follow_info.get("catalog_url") or follow_info.get("source") or creator_id)
+        catalog = fetch_creator_catalog(cat_source, http_fn=http_fn)
+        known_set = {normalize_id(str(p)) for p in (follow_info.get("known_packs") or []) if p}
+        cur_state = load_state(safe_profile)
+        cur_subs = cur_state.get("subscriptions") or {}
+
+        for item in catalog.get("packs") or []:
+            if not isinstance(item, dict):
+                continue
+            pid = normalize_id(str(item.get("pack_id") or ""))
+            if not pid:
+                continue
+            pkey = pack_key(creator_id, pid)
+            if pid not in known_set and pkey not in cur_subs:
+                pack_url = str(item["pack_json_url"])
+                res = sync_pack_from_source(
+                    safe_profile,
+                    pack_url,
+                    creator_id=creator_id,
+                    pack_id=pid,
+                    source_url=pack_url,
+                    allow_unsigned=allow_unsigned,
+                    vendor_dir=vendor_dir,
+                    no_vendor_check=no_vendor_check,
+                    http_fn=http_fn,
+                )
+                synced.append(pkey)
+                auto_subscribed.append(pkey)
+                results[pkey] = res
+                all_updated_pics.update(res.get("updated_pic_codes") or [])
+                all_art_failures.extend(res.get("art_failed_cards") or [])
+                if res.get("art_substantive"):
+                    substantive_changes.append(
+                        {
+                            "pack_key": pkey,
+                            "art_change_note": res.get("art_change_note", ""),
+                        }
+                    )
+            known_set.add(pid)
+
+        post_follow_state = load_state(safe_profile)
+        if creator_id in post_follow_state["followed_creators"]:
+            post_follow_state["followed_creators"][creator_id]["known_packs"] = sorted(known_set)
+            post_follow_state["followed_creators"][creator_id]["last_checked_at"] = _utc_now_iso()
+            save_state(safe_profile, post_follow_state)
+
     final_state = load_state(safe_profile)
     summary = {
         "synced_at": _utc_now_iso(),
         "synced": synced,
+        "auto_subscribed": auto_subscribed,
         "count": len(synced),
         "updated_pic_codes": sorted(all_updated_pics),
         "art_failed_cards": all_art_failures,
@@ -1828,12 +2244,18 @@ def get_status(profile: Path | str) -> dict[str, Any]:
         }
 
     backup_rel = state.get("user_configs_backup") or USER_CONFIGS_BACKUP_REL.as_posix()
+    settings = dict(state.get("settings") or _default_settings())
+    followed_creators = dict(sorted((state.get("followed_creators") or {}).items()))
     return {
         "ok": True,
         "profile": str(safe_profile),
         "schema_version": state.get("schema_version", STUDIO_STATE_SCHEMA_VERSION),
         "profile_compat_sha256": compat_sha,
         "conflict_policy": state.get("conflict_policy", "auto_remap"),
+        "allow_vanilla_lan_override": bool(settings.get("allow_vanilla_lan_override", False)),
+        "settings": settings,
+        "followed_creators": followed_creators,
+        "followed_creator_count": len(followed_creators),
         "subscription_count": len(sub_details),
         "friend_count": len(friends),
         "trusted_creator_count": len(trusted_creators),
@@ -1845,6 +2267,86 @@ def get_status(profile: Path | str) -> dict[str, Any]:
         "last_sync_summary": state.get("last_sync_summary"),
         "user_configs_exists": (safe_profile / USER_CONFIGS_REL).is_file(),
         "user_configs_backup_exists": (safe_profile / backup_rel).is_file(),
+    }
+
+
+def get_settings(profile: Path | str) -> dict[str, Any]:
+    """Return normalized Studio settings for profile."""
+    safe_profile = ensure_safe_profile(profile)
+    state = load_state(safe_profile)
+    return {
+        "ok": True,
+        "profile": str(safe_profile),
+        "settings": dict(state["settings"]),
+        "followed_creators": dict(sorted((state.get("followed_creators") or {}).items())),
+    }
+
+
+def update_settings(profile: Path | str, patch: dict[str, Any]) -> dict[str, Any]:
+    """Validate and apply a settings patch to config/edopro_studio.json."""
+    if not isinstance(patch, dict):
+        raise ValueError("Settings patch must be a JSON object")
+    safe_profile = ensure_safe_profile(profile)
+    state = load_state(safe_profile)
+    settings = dict(state["settings"])
+
+    if "allow_vanilla_lan_override" in patch:
+        val = patch["allow_vanilla_lan_override"]
+        if not isinstance(val, bool):
+            raise ValueError("allow_vanilla_lan_override must be a boolean")
+        settings["allow_vanilla_lan_override"] = val
+
+    if "conflict_policy" in patch:
+        pol = str(patch["conflict_policy"] or "").strip()
+        if pol not in CONFLICT_POLICIES:
+            raise ValueError(f"conflict_policy must be one of {CONFLICT_POLICIES}, got {pol!r}")
+        settings["conflict_policy"] = pol
+        state["conflict_policy"] = pol
+
+    for key in ("github_oauth_client_id", "github_app_client_id"):
+        if key in patch:
+            raw_id = patch[key]
+            if raw_id is None:
+                settings[key] = ""
+            elif isinstance(raw_id, str):
+                settings[key] = raw_id.strip()
+            else:
+                raise ValueError(f"{key} must be a string")
+
+    if "auto_subscribe_followed_creators" in patch:
+        raw_list = patch["auto_subscribe_followed_creators"]
+        if not isinstance(raw_list, list):
+            raise ValueError("auto_subscribe_followed_creators must be a list of creator IDs")
+        norm_list = sorted(
+            {normalize_id(str(c)) for c in raw_list if normalize_id(str(c))}
+        )
+        for cid in norm_list:
+            errs = validate_id(cid, "creator_id")
+            if errs:
+                raise ValueError("; ".join(errs))
+        settings["auto_subscribe_followed_creators"] = norm_list
+        auto_set = set(norm_list)
+        for cid, entry in state["followed_creators"].items():
+            entry["auto_subscribe_new"] = cid in auto_set
+        for cid in norm_list:
+            if cid not in state["followed_creators"]:
+                state["followed_creators"][cid] = {
+                    "catalog_url": "",
+                    "source": cid,
+                    "display_name": cid,
+                    "auto_subscribe_new": True,
+                    "known_packs": [],
+                    "followed_at": _utc_now_iso(),
+                    "last_checked_at": "",
+                }
+
+    state["settings"] = settings
+    save_state(safe_profile, state)
+    return {
+        "ok": True,
+        "profile": str(safe_profile),
+        "settings": dict(state["settings"]),
+        "followed_creators": dict(sorted(state["followed_creators"].items())),
     }
 
 
@@ -1861,6 +2363,7 @@ def set_conflict_policy(
     safe_profile = ensure_safe_profile(profile)
     state = load_state(safe_profile)
     state["conflict_policy"] = policy
+    state["settings"]["conflict_policy"] = policy
     if manual_overrides is not None:
         if pack_key_str:
             state["manual_conflict_overrides"][pack_key_str] = dict(manual_overrides)
@@ -2164,11 +2667,543 @@ def rollback_all(profile: Path | str) -> dict[str, Any]:
     }
 
 
+def _parse_workspace_ref(workspace_key: str) -> tuple[str, str, str]:
+    raw = str(workspace_key or "").strip()
+    if "/" in raw:
+        c_raw, p_raw = raw.split("/", 1)
+    elif "__" in raw:
+        c_raw, p_raw = raw.split("__", 1)
+    else:
+        raise ValueError(
+            f"Workspace key must be '<creator_id>/<pack_id>' or '<creator_id>__<pack_id>', got {workspace_key!r}"
+        )
+    cid = normalize_id(c_raw)
+    pid = normalize_id(p_raw)
+    errs = validate_id(cid, "creator_id") + validate_id(pid, "pack_id")
+    if errs:
+        raise ValueError("; ".join(errs))
+    return cid, pid, pack_key(cid, pid)
+
+
+def _resolve_workspace_dir(safe_profile: Path, workspace_key: str) -> tuple[Path, str, dict[str, Any]]:
+    cid, pid, canonical_key = _parse_workspace_ref(workspace_key)
+    ws_root = (safe_profile / LOCAL_WORKSPACE_REL / "packs").resolve()
+    ws_dir = (ws_root / pack_dir_name(cid, pid)).resolve()
+    if not ws_dir.is_relative_to(ws_root):
+        raise ValueError(f"Unsafe workspace key: {workspace_key!r}")
+    manifest_path = ws_dir / "manifest.json"
+    if not manifest_path.is_file():
+        raise FileNotFoundError(f"Workspace pack not found: {canonical_key}")
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if not isinstance(manifest, dict):
+        raise ValueError(f"Invalid manifest.json in {ws_dir}")
+    return ws_dir, canonical_key, manifest
+
+
+def _parse_semver(version: str) -> tuple[int, ...]:
+    nums = [int(m) for m in re.findall(r"\d+", str(version or ""))]
+    return tuple(nums) if nums else (0,)
+
+
+def _compute_dep_block_sha256(block_desc: dict[str, Any], helper_lua: str | None = None) -> str:
+    payload = {k: v for k, v in block_desc.items() if k != "sha256"}
+    if helper_lua is not None and "helper_lua" not in payload:
+        payload["helper_lua"] = helper_lua
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest().lower()
+
+
+def _match_block_in_list(blocks: Any, target_block_id: str) -> dict[str, Any] | None:
+    if not isinstance(blocks, list):
+        return None
+    norm_target = normalize_id(target_block_id.split(":", 1)[-1])
+    for item in blocks:
+        if not isinstance(item, dict):
+            continue
+        bid_raw = str(item.get("block_id") or "")
+        bid_short = normalize_id(bid_raw.split(":", 1)[-1])
+        if bid_short == norm_target:
+            return dict(item)
+    return None
+
+
+def _read_block_from_pack_dir(pack_dir: Path, block_id: str) -> dict[str, Any] | None:
+    if not pack_dir.is_dir():
+        return None
+    norm_target = normalize_id(block_id)
+    pack_desc: dict[str, Any] = {}
+    pack_json_path = pack_dir / "pack.json"
+    if pack_json_path.is_file():
+        try:
+            loaded = json.loads(pack_json_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                pack_desc = loaded
+        except (OSError, json.JSONDecodeError):
+            pass
+
+    found_block: dict[str, Any] | None = None
+    blocks_dir = pack_dir / "blocks"
+    if blocks_dir.is_dir():
+        exact = blocks_dir / f"{norm_target}.block.json"
+        if exact.is_file():
+            found_block = json.loads(exact.read_text(encoding="utf-8"))
+        else:
+            for bfile in sorted(blocks_dir.glob("*.block.json")):
+                cand = json.loads(bfile.read_text(encoding="utf-8"))
+                if isinstance(cand, dict) and normalize_id(str(cand.get("block_id") or "")) == norm_target:
+                    found_block = cand
+                    break
+
+    if found_block is None and pack_desc:
+        found_block = _match_block_in_list(pack_desc.get("blocks"), norm_target) or _match_block_in_list(
+            pack_desc.get("derived_blocks"), norm_target
+        )
+
+    if found_block is None:
+        return None
+
+    helper_lua = found_block.get("helper_lua")
+    helper_mod = found_block.get("helper_module")
+    if helper_lua is None and isinstance(helper_mod, str) and helper_mod.strip():
+        safe_mod = Path(helper_mod.strip()).name
+        for sdir in (pack_dir / "script", pack_dir / "scripts"):
+            hpath = sdir / safe_mod
+            if hpath.is_file():
+                helper_lua = hpath.read_text(encoding="utf-8")
+                break
+    if isinstance(helper_lua, str):
+        found_block["helper_lua"] = helper_lua
+
+    version = str(
+        found_block.get("version") or pack_desc.get("pack_version") or "1.0.0"
+    )
+    sha256 = str(found_block.get("sha256") or "").strip().lower()
+    if not _SHA256_RE.match(sha256):
+        sha256 = _compute_dep_block_sha256(found_block, helper_lua if isinstance(helper_lua, str) else None)
+    return {
+        "block": found_block,
+        "helper_lua": helper_lua if isinstance(helper_lua, str) else None,
+        "version": version,
+        "sha256": sha256,
+        "release_notes": str(
+            found_block.get("release_notes") or pack_desc.get("release_notes") or ""
+        ),
+        "pack_desc": pack_desc,
+        "source_url": str(pack_desc.get("source_url") or str(pack_dir)),
+    }
+
+
+def _fetch_block_from_http_source(
+    source_url: str,
+    block_id: str,
+    *,
+    http_fn: HttpFn | None = None,
+) -> dict[str, Any] | None:
+    cleaned = str(source_url or "").strip()
+    if not cleaned:
+        return None
+
+    # Local path or file://
+    if cleaned.startswith("file://"):
+        cleaned = urllib.parse.unquote(urllib.parse.urlsplit(cleaned).path)
+    if not _is_http_url(cleaned):
+        local_p = Path(cleaned).expanduser()
+        if local_p.is_dir():
+            return _read_block_from_pack_dir(local_p, block_id)
+        if local_p.is_file():
+            if local_p.name.endswith(".json"):
+                pack_desc = json.loads(local_p.read_text(encoding="utf-8"))
+                if not isinstance(pack_desc, dict):
+                    return None
+                norm_target = normalize_id(block_id)
+                blk = _match_block_in_list(pack_desc.get("blocks"), norm_target) or _match_block_in_list(
+                    pack_desc.get("derived_blocks"), norm_target
+                )
+                if blk is None:
+                    sibling = _read_block_from_pack_dir(local_p.parent, norm_target)
+                    return sibling
+                helper_lua = blk.get("helper_lua")
+                helper_mod = blk.get("helper_module")
+                if helper_lua is None and isinstance(helper_mod, str) and helper_mod.strip():
+                    safe_mod = Path(helper_mod.strip()).name
+                    for sdir in (local_p.parent / "script", local_p.parent / "scripts"):
+                        hpath = sdir / safe_mod
+                        if hpath.is_file():
+                            helper_lua = hpath.read_text(encoding="utf-8")
+                            break
+                if isinstance(helper_lua, str):
+                    blk["helper_lua"] = helper_lua
+                version = str(blk.get("version") or pack_desc.get("pack_version") or "1.0.0")
+                sha256 = str(blk.get("sha256") or "").strip().lower()
+                if not _SHA256_RE.match(sha256):
+                    sha256 = _compute_dep_block_sha256(
+                        blk, helper_lua if isinstance(helper_lua, str) else None
+                    )
+                return {
+                    "block": blk,
+                    "helper_lua": helper_lua if isinstance(helper_lua, str) else None,
+                    "version": version,
+                    "sha256": sha256,
+                    "release_notes": str(
+                        blk.get("release_notes") or pack_desc.get("release_notes") or ""
+                    ),
+                    "pack_desc": pack_desc,
+                    "source_url": source_url,
+                }
+        return None
+
+    base = cleaned.rstrip("/")
+    if base.endswith(".json"):
+        pack_json_url = base
+        pack_base_url = base.rsplit("/", 1)[0]
+    else:
+        pack_json_url = f"{base}/pack.json"
+        pack_base_url = base
+
+    pack_desc = _try_fetch_pack_json(pack_json_url, http_fn=http_fn)
+    if not isinstance(pack_desc, dict):
+        return None
+
+    norm_target = normalize_id(block_id)
+    blk = _match_block_in_list(pack_desc.get("blocks"), norm_target) or _match_block_in_list(
+        pack_desc.get("derived_blocks"), norm_target
+    )
+    if blk is None:
+        blk_url = f"{pack_base_url}/blocks/{norm_target}.block.json"
+        blk_fetched = _try_fetch_pack_json(blk_url, http_fn=http_fn)
+        if isinstance(blk_fetched, dict):
+            blk = blk_fetched
+    if blk is None:
+        return None
+
+    helper_lua = blk.get("helper_lua")
+    helper_mod = blk.get("helper_module")
+    if helper_lua is None and isinstance(helper_mod, str) and helper_mod.strip():
+        safe_mod = Path(helper_mod.strip()).name
+        for rel_path in (f"script/{safe_mod}", f"scripts/{safe_mod}", safe_mod):
+            st, _, raw = _http_get(f"{pack_base_url}/{rel_path}", http_fn=http_fn)
+            if st < 400 and raw:
+                helper_lua = raw.decode("utf-8", errors="replace")
+                break
+    if isinstance(helper_lua, str):
+        blk["helper_lua"] = helper_lua
+
+    version = str(blk.get("version") or pack_desc.get("pack_version") or "1.0.0")
+    sha256 = str(blk.get("sha256") or "").strip().lower()
+    if not _SHA256_RE.match(sha256):
+        sha256 = _compute_dep_block_sha256(
+            blk, helper_lua if isinstance(helper_lua, str) else None
+        )
+    return {
+        "block": blk,
+        "helper_lua": helper_lua if isinstance(helper_lua, str) else None,
+        "version": version,
+        "sha256": sha256,
+        "release_notes": str(
+            blk.get("release_notes") or pack_desc.get("release_notes") or ""
+        ),
+        "pack_desc": pack_desc,
+        "source_url": pack_json_url,
+    }
+
+
+def _resolve_latest_dependency_candidate(
+    safe_profile: Path,
+    state: dict[str, Any],
+    dep: dict[str, Any],
+    *,
+    http_fn: HttpFn | None = None,
+) -> dict[str, Any] | None:
+    dep_key = str(dep.get("pack_key") or "").strip()
+    block_id = normalize_id(str(dep.get("block_id") or ""))
+    candidates: list[dict[str, Any]] = []
+
+    subs = state.get("subscriptions") or {}
+    sub = subs.get(dep_key)
+    if isinstance(sub, dict):
+        repo_path = str(sub.get("repo_path") or "").lstrip("./")
+        if repo_path:
+            local_cand = _read_block_from_pack_dir(safe_profile / repo_path, block_id)
+            if local_cand is not None:
+                candidates.append(local_cand)
+
+    src_url = str(dep.get("source_url") or (sub.get("source_url") if isinstance(sub, dict) else "") or "").strip()
+    if src_url:
+        try:
+            remote_cand = _fetch_block_from_http_source(src_url, block_id, http_fn=http_fn)
+            if remote_cand is not None:
+                candidates.append(remote_cand)
+        except (GitHubAuthError, urllib.error.URLError, OSError, ValueError, json.JSONDecodeError):
+            pass
+
+    if not candidates:
+        return None
+    if len(candidates) == 1:
+        return candidates[0]
+    pinned_sha = str(dep.get("pinned_sha256") or "").strip().lower()
+    return max(
+        candidates,
+        key=lambda c: (
+            _parse_semver(str(c.get("version") or "0")),
+            1 if (pinned_sha and str(c.get("sha256") or "").lower() != pinned_sha) else 0,
+        ),
+    )
+
+
+def _detect_breaking_hint(
+    local_block: dict[str, Any] | None,
+    latest_block: dict[str, Any],
+    pinned_version: str,
+    latest_version: str,
+) -> str:
+    explicit = latest_block.get("breaking_hint")
+    if isinstance(explicit, str) and explicit.strip():
+        return explicit.strip()
+
+    reasons: list[str] = []
+    if latest_block.get("breaking") is True:
+        reasons.append("Marked as breaking update by creator")
+
+    pv_parts = _parse_semver(pinned_version)
+    lv_parts = _parse_semver(latest_version)
+    if lv_parts and pv_parts and lv_parts[0] > pv_parts[0]:
+        reasons.append(f"Major version bump ({pinned_version} -> {latest_version})")
+
+    if isinstance(local_block, dict):
+        old_inputs = {
+            str(inp.get("name")): inp
+            for inp in (local_block.get("inputs") or [])
+            if isinstance(inp, dict) and inp.get("name")
+        }
+        new_inputs = {
+            str(inp.get("name")): inp
+            for inp in (latest_block.get("inputs") or [])
+            if isinstance(inp, dict) and inp.get("name")
+        }
+        removed_inputs = sorted(set(old_inputs.keys()) - set(new_inputs.keys()))
+        if removed_inputs:
+            reasons.append(f"Removed input(s): {', '.join(removed_inputs)}")
+        added_required = sorted(
+            name
+            for name, spec in new_inputs.items()
+            if name not in old_inputs and "default" not in spec
+        )
+        if added_required:
+            reasons.append(f"New required input(s) without default: {', '.join(added_required)}")
+        type_changes = sorted(
+            name
+            for name in set(old_inputs.keys()) & set(new_inputs.keys())
+            if old_inputs[name].get("type") != new_inputs[name].get("type")
+        )
+        if type_changes:
+            reasons.append(f"Changed input type(s): {', '.join(type_changes)}")
+
+        old_branches = {
+            str(b.get("name") if isinstance(b, dict) else b)
+            for b in (local_block.get("branches") or [])
+        }
+        new_branches = {
+            str(b.get("name") if isinstance(b, dict) else b)
+            for b in (latest_block.get("branches") or [])
+        }
+        if old_branches != new_branches:
+            reasons.append("Branch sockets changed")
+
+    return "; ".join(reasons)
+
+
+def check_dependency_updates(
+    profile: Path | str,
+    workspace_key: str,
+    http_fn: HttpFn | None = None,
+) -> dict[str, Any]:
+    """Check pinned block dependencies for updates without ever mutating workspace pins."""
+    safe_profile = ensure_safe_profile(profile)
+    ws_dir, canonical_ws_key, manifest = _resolve_workspace_dir(safe_profile, workspace_key)
+    state = load_state(safe_profile)
+
+    pinned_deps = manifest.get("pinned_dependencies")
+    if not isinstance(pinned_deps, list):
+        pack_json_path = ws_dir / "pack.json"
+        if pack_json_path.is_file():
+            loaded_pj = json.loads(pack_json_path.read_text(encoding="utf-8"))
+            if isinstance(loaded_pj, dict) and isinstance(loaded_pj.get("pinned_dependencies"), list):
+                pinned_deps = loaded_pj["pinned_dependencies"]
+            else:
+                pinned_deps = []
+        else:
+            pinned_deps = []
+
+    updates: list[dict[str, Any]] = []
+    for dep in pinned_deps:
+        if not isinstance(dep, dict):
+            continue
+        dep_pack_key = str(dep.get("pack_key") or "").strip()
+        block_id = normalize_id(str(dep.get("block_id") or ""))
+        if not dep_pack_key or not block_id:
+            continue
+        pinned_version = str(dep.get("pinned_version") or "1.0.0")
+        pinned_sha256 = str(dep.get("pinned_sha256") or "").strip().lower()
+
+        cand = _resolve_latest_dependency_candidate(safe_profile, state, dep, http_fn=http_fn)
+        if cand is None:
+            continue
+
+        latest_version = str(cand["version"])
+        latest_sha256 = str(cand["sha256"]).lower()
+        version_changed = latest_version != pinned_version
+        sha_changed = bool(pinned_sha256 and latest_sha256 and latest_sha256 != pinned_sha256)
+        if not (version_changed or sha_changed):
+            continue
+
+        local_block: dict[str, Any] | None = None
+        local_block_path = ws_dir / "blocks" / f"{block_id}.block.json"
+        if local_block_path.is_file():
+            try:
+                loaded_blk = json.loads(local_block_path.read_text(encoding="utf-8"))
+                if isinstance(loaded_blk, dict):
+                    local_block = loaded_blk
+            except (OSError, json.JSONDecodeError):
+                local_block = None
+
+        breaking_hint = _detect_breaking_hint(
+            local_block, cand["block"], pinned_version, latest_version
+        )
+        updates.append(
+            {
+                "pack_key": dep_pack_key,
+                "block_id": block_id,
+                "pinned_version": pinned_version,
+                "latest_version": latest_version,
+                "pinned_sha256": pinned_sha256,
+                "latest_sha256": latest_sha256,
+                "release_notes": cand.get("release_notes", ""),
+                "breaking_hint": breaking_hint,
+                "source_url": cand.get("source_url") or str(dep.get("source_url") or ""),
+            }
+        )
+
+    return {
+        "ok": True,
+        "workspace_key": canonical_ws_key,
+        "checked_count": len(pinned_deps),
+        "has_updates": bool(updates),
+        "updates": updates,
+    }
+
+
+def upgrade_dependency_pin(
+    profile: Path | str,
+    workspace_key: str,
+    dep_pack_key: str,
+    block_id: str,
+    http_fn: HttpFn | None = None,
+) -> dict[str, Any]:
+    """Explicitly upgrade a workspace pinned dependency and vendor its updated block & helper Lua."""
+    safe_profile = ensure_safe_profile(profile)
+    ws_dir, canonical_ws_key, manifest = _resolve_workspace_dir(safe_profile, workspace_key)
+    state = load_state(safe_profile)
+
+    norm_dep_key = str(dep_pack_key or "").strip()
+    if "/" not in norm_dep_key and "__" in norm_dep_key:
+        c_raw, p_raw = norm_dep_key.split("__", 1)
+        norm_dep_key = pack_key(normalize_id(c_raw), normalize_id(p_raw))
+    elif "/" in norm_dep_key:
+        c_raw, p_raw = norm_dep_key.split("/", 1)
+        norm_dep_key = pack_key(normalize_id(c_raw), normalize_id(p_raw))
+
+    norm_block_id = normalize_id(str(block_id or "").split(":", 1)[-1])
+    pinned_deps = manifest.get("pinned_dependencies")
+    if not isinstance(pinned_deps, list):
+        raise KeyError(f"No pinned_dependencies registered in workspace {canonical_ws_key}")
+
+    target_idx: int | None = None
+    for idx, dep in enumerate(pinned_deps):
+        if not isinstance(dep, dict):
+            continue
+        if (
+            str(dep.get("pack_key") or "").strip() == norm_dep_key
+            and normalize_id(str(dep.get("block_id") or "")) == norm_block_id
+        ):
+            target_idx = idx
+            break
+    if target_idx is None:
+        raise KeyError(
+            f"Pinned dependency {norm_dep_key}:{norm_block_id} not found in workspace {canonical_ws_key}"
+        )
+
+    dep_entry = dict(pinned_deps[target_idx])
+    cand = _resolve_latest_dependency_candidate(safe_profile, state, dep_entry, http_fn=http_fn)
+    if cand is None:
+        raise FileNotFoundError(
+            f"Unable to locate upstream or subscribed source for {norm_dep_key}:{norm_block_id}"
+        )
+
+    latest_block = dict(cand["block"])
+    latest_version = str(cand["version"])
+    latest_sha256 = str(cand["sha256"]).lower()
+    helper_lua = cand.get("helper_lua")
+
+    latest_block.setdefault("schema_version", 1)
+    latest_block["block_id"] = norm_block_id
+    latest_block["version"] = latest_version
+    latest_block["sha256"] = latest_sha256
+    latest_block["derived_from"] = {"pack_id": norm_dep_key, "block_id": norm_block_id}
+    if isinstance(helper_lua, str):
+        latest_block["helper_lua"] = helper_lua
+
+    blocks_dir = ws_dir / "blocks"
+    blocks_dir.mkdir(parents=True, exist_ok=True)
+    block_path = blocks_dir / f"{norm_block_id}.block.json"
+    _atomic_write_json(block_path, latest_block)
+
+    helper_path: Path | None = None
+    helper_mod = latest_block.get("helper_module")
+    if isinstance(helper_mod, str) and helper_mod.strip() and isinstance(helper_lua, str):
+        scripts_dir = ws_dir / "scripts"
+        scripts_dir.mkdir(parents=True, exist_ok=True)
+        helper_path = scripts_dir / Path(helper_mod.strip()).name
+        _atomic_write_text(helper_path, helper_lua)
+
+    prev_version = str(dep_entry.get("pinned_version") or "")
+    prev_sha256 = str(dep_entry.get("pinned_sha256") or "")
+    updated_dep = {
+        "pack_key": norm_dep_key,
+        "block_id": norm_block_id,
+        "pinned_version": latest_version,
+        "pinned_sha256": latest_sha256,
+        "bundled_fallback": True,
+        "source_url": str(cand.get("source_url") or dep_entry.get("source_url") or ""),
+    }
+    pinned_deps[target_idx] = updated_dep
+    manifest["pinned_dependencies"] = pinned_deps
+    manifest["updated_at"] = _utc_now_iso()
+    _atomic_write_json(ws_dir / "manifest.json", manifest)
+
+    return {
+        "ok": True,
+        "workspace_key": canonical_ws_key,
+        "pack_key": norm_dep_key,
+        "block_id": norm_block_id,
+        "previous_version": prev_version,
+        "pinned_version": latest_version,
+        "previous_sha256": prev_sha256,
+        "pinned_sha256": latest_sha256,
+        "block_path": str(block_path),
+        "helper_path": str(helper_path) if helper_path else None,
+        "pinned_dependency": updated_dep,
+        "ready_for_engine_verify": True,
+    }
+
+
 __all__ = [
     "DEFAULT_VENDOR",
     "SecurityError",
     "add_friend",
     "add_trusted_creator",
+    "check_dependency_updates",
+    "fetch_creator_catalog",
+    "get_settings",
     "get_status",
     "import_friends",
     "import_vault_invite",
@@ -2183,9 +3218,12 @@ __all__ = [
     "save_state",
     "set_conflict_policy",
     "stage_pack_source",
+    "subscribe_creator_packs",
     "sync_all",
     "sync_pack_artwork",
     "sync_pack_from_source",
     "sync_user_configs",
     "unsubscribe_pack",
+    "update_settings",
+    "upgrade_dependency_pin",
 ]

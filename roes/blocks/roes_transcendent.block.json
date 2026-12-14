@@ -1,5 +1,6 @@
 {
   "schema_version": 1,
+  "version": "1.0.0",
   "block_id": "transcendent",
   "source_pack": "lucas-buckley/roes",
   "name": "Transcendent",
@@ -15,6 +16,11 @@
   ],
   "branches": [],
   "lua_template": "ROES.RegisterTranscendent({target})",
+  "psct_template": "Transcendent (Cannot be Normal/Special Summoned or Set; locked while face-up in the Extra Deck; max 1 face-up copy across both Extra Decks).",
+  "psct_patterns": [
+    "\\bTranscendent\\b(?:\\s*\\([^)]*\\))?",
+    "Cannot be (?:Normal/Special Summoned|Normal Summoned/Set|Special Summoned)[^.]*Extra Deck"
+  ],
   "helper_module": "roes_lib.lua",
   "reverse_patterns": [
     "ROES\\.RegisterTranscendent\\(\\s*(?P<target>[^)\\s]+)\\s*\\)"

@@ -1,5 +1,6 @@
 {
   "schema_version": 1,
+  "version": "1.0.0",
   "block_id": "undying",
   "source_pack": "lucas-buckley/roes",
   "name": "Undying",
@@ -25,6 +26,12 @@
   ],
   "branches": [],
   "lua_template": "ROES.RegisterUndying({target},{delay_turns},{unnegatable})",
+  "psct_template": "Undying (Standby Phase of the turn after next). This effect and its activation cannot be negated.",
+  "psct_patterns": [
+    "Undying\\s*\\(\\s*Standby Phase of the turn after next\\s*\\)(?:\\.\\s*This effect and its activation cannot be negated\\.?)?",
+    "Undying\\s*\\(\\s*(?P<delay_turns>\\d+)\\s+turns?\\s+later\\s*\\)",
+    "\\bUndying\\b"
+  ],
   "helper_module": "roes_mantle.lua",
   "reverse_patterns": [
     "ROES\\.RegisterUndying\\(\\s*(?P<target>[^,\\s)]+)\\s*,\\s*(?P<delay_turns>\\d+)\\s*,\\s*(?P<unnegatable>true|false)\\s*\\)",

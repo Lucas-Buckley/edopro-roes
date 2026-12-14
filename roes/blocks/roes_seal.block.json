@@ -1,5 +1,6 @@
 {
   "schema_version": 1,
+  "version": "1.0.0",
   "block_id": "seal",
   "source_pack": "lucas-buckley/roes",
   "name": "Seal",
@@ -35,6 +36,12 @@
   ],
   "branches": [],
   "lua_template": "ROES.Seal({target},{reason},{effect_ref},{player},{opts})",
+  "psct_template": "seal {target}",
+  "psct_patterns": [
+    "\\bseal\\s+(?P<count>\\d+)\\s+(?P<filter>[^,.;]+)",
+    "\\bseal\\s+(?P<target>(?:the|that|this|all)\\s+[^,.;]+)",
+    "\\bare\\s+sealed\\s+instead\\b"
+  ],
   "helper_module": "roes_lib.lua",
   "reverse_patterns": [
     "ROES\\.Seal\\(\\s*(?P<target>[^,]+?)\\s*,\\s*(?P<reason>[^,]+?)\\s*,\\s*(?P<effect_ref>[^,]+?)\\s*,\\s*(?P<player>[^,]+?)\\s*,\\s*(?P<opts>\\{[^}]*\\})\\s*\\)",

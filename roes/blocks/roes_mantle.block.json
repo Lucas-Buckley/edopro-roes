@@ -1,5 +1,6 @@
 {
   "schema_version": 1,
+  "version": "1.0.0",
   "block_id": "mantle",
   "source_pack": "lucas-buckley/roes",
   "name": "Apocalyptic Mantle",
@@ -15,6 +16,12 @@
   ],
   "branches": [],
   "lua_template": "ROES.RegisterMantle({target})",
+  "psct_template": "Activate and resolve this card only while you control \"Apocalypse\". Cannot target or be equipped to \"Apocalypse\". Special Summon the target in Attack Position.",
+  "psct_patterns": [
+    "Activate and resolve this card only while you control \"Apocalypse\"\\.\\s*Cannot target or be equipped to \"Apocalypse\"\\.\\s*Special Summon the target in Attack Position\\.?",
+    "Equip Spell\\s*[—–-]\\s*Mantle",
+    "\\bApocalyptic Mantle\\b"
+  ],
   "helper_module": "roes_mantle.lua",
   "reverse_patterns": [
     "ROES\\.RegisterMantle\\(\\s*(?P<target>[^,\\s)]+)\\s*\\)",

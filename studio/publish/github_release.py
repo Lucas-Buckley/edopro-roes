@@ -11,6 +11,7 @@ import re
 import sqlite3
 import tarfile
 import urllib.parse
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -18,12 +19,15 @@ from studio.core.crypto_tofu import load_or_create_creator_keypair, sign_pack_de
 from studio.core.schemas import (
     ART_FALLBACK_MODES,
     ART_PRIVACY_MODES,
+    CREATOR_CATALOG_SCHEMA_VERSION,
     PACK_SCHEMA_VERSION,
     normalize_id,
     validate_block_descriptor,
+    validate_creator_catalog,
     validate_id,
     validate_mechanics_descriptor,
     validate_pack_descriptor,
+    validate_pinned_dependencies,
 )
 from studio.publish.github_auth import (
     GITHUB_API_BASE,
@@ -45,6 +49,131 @@ class GitHubReleaseError(RuntimeError):
 
 def _sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def _compute_block_sha256(block_desc: dict[str, Any], helper_lua: str | None = None) -> str:
+    payload = {k: v for k, v in block_desc.items() if k != "sha256"}
+    if helper_lua is not None and "helper_lua" not in payload:
+        payload["helper_lua"] = helper_lua
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return _sha256_bytes(encoded.encode("utf-8"))
+
+
+def _resolve_pinned_dependencies_for_bundle(
+    src_dir: Path,
+    norm_creator: str,
+    norm_pack: str,
+    explicit_deps: list[dict[str, Any]] | None,
+    existing_desc: dict[str, Any],
+    gameplay_entries: dict[str, bytes],
+    blocks: list[dict[str, Any]],
+    derived_blocks: list[dict[str, Any]] | None,
+) -> list[dict[str, Any]]:
+    self_key = f"{norm_creator}/{norm_pack}"
+    raw_deps: list[dict[str, Any]] = []
+    if explicit_deps is not None:
+        raw_deps.extend(dict(d) for d in explicit_deps if isinstance(d, dict))
+    else:
+        if isinstance(existing_desc.get("pinned_dependencies"), list):
+            raw_deps.extend(dict(d) for d in existing_desc["pinned_dependencies"] if isinstance(d, dict))
+        else:
+            manifest_path = src_dir / "manifest.json"
+            if manifest_path.is_file():
+                try:
+                    man = json.loads(manifest_path.read_text(encoding="utf-8"))
+                    if isinstance(man, dict) and isinstance(man.get("pinned_dependencies"), list):
+                        raw_deps.extend(
+                            dict(d) for d in man["pinned_dependencies"] if isinstance(d, dict)
+                        )
+                except (OSError, json.JSONDecodeError):
+                    pass
+
+    all_blocks: list[dict[str, Any]] = [*blocks, *(derived_blocks or [])]
+    block_by_key: dict[tuple[str, str], dict[str, Any]] = {}
+    for blk in all_blocks:
+        if not isinstance(blk, dict):
+            continue
+        bid = normalize_id(str(blk.get("block_id") or ""))
+        df = blk.get("derived_from")
+        if isinstance(df, dict):
+            dp = str(df.get("pack_id") or "").strip()
+            db = normalize_id(str(df.get("block_id") or bid))
+            if "/" in dp and db:
+                block_by_key[(dp, db)] = blk
+
+    seen: set[tuple[str, str]] = set()
+    normalized: list[dict[str, Any]] = []
+
+    def _vendor_fallback_for_block(blk: dict[str, Any] | None) -> bool:
+        if not isinstance(blk, dict):
+            return False
+        hmod = blk.get("helper_module")
+        hlua = blk.get("helper_lua")
+        if isinstance(hmod, str) and hmod.strip():
+            safe_mod = Path(hmod.strip()).name
+            rel_script = f"script/{safe_mod}"
+            if rel_script in gameplay_entries:
+                return True
+            if isinstance(hlua, str) and hlua:
+                gameplay_entries[rel_script] = hlua.encode("utf-8")
+                return True
+            for search_dir in (src_dir / "script", src_dir / "scripts"):
+                cand = search_dir / safe_mod
+                if cand.is_file():
+                    gameplay_entries[rel_script] = cand.read_bytes()
+                    return True
+        return bool(blk.get("lua_template"))
+
+    for dep in raw_deps:
+        pk = str(dep.get("pack_key") or "").strip()
+        bid = normalize_id(str(dep.get("block_id") or ""))
+        if not pk or not bid:
+            normalized.append(dep)
+            continue
+        seen.add((pk, bid))
+        blk = block_by_key.get((pk, bid))
+        if blk is None:
+            for cand in all_blocks:
+                if normalize_id(str(cand.get("block_id") or "")) == bid:
+                    blk = cand
+                    break
+        has_fallback = _vendor_fallback_for_block(blk)
+        bundled_fb = bool(dep.get("bundled_fallback", has_fallback))
+        pinned_sha = str(dep.get("pinned_sha256") or "").strip().lower()
+        if not pinned_sha and blk is not None:
+            pinned_sha = str(blk.get("sha256") or "").strip().lower() or _compute_block_sha256(blk)
+        normalized.append(
+            {
+                "pack_key": pk,
+                "block_id": bid,
+                "pinned_version": str(dep.get("pinned_version") or (blk.get("version") if blk else "") or "1.0.0"),
+                "pinned_sha256": pinned_sha,
+                "bundled_fallback": bundled_fb,
+                "source_url": str(dep.get("source_url") or ""),
+            }
+        )
+
+    for (dp, db), blk in sorted(block_by_key.items()):
+        if dp == self_key or (dp, db) in seen:
+            continue
+        has_fallback = _vendor_fallback_for_block(blk)
+        pinned_sha = str(blk.get("sha256") or "").strip().lower() or _compute_block_sha256(blk)
+        normalized.append(
+            {
+                "pack_key": dp,
+                "block_id": db,
+                "pinned_version": str(blk.get("version") or "1.0.0"),
+                "pinned_sha256": pinned_sha,
+                "bundled_fallback": has_fallback,
+                "source_url": str(blk.get("source_url") or ""),
+            }
+        )
+
+    return normalized
 
 
 def _build_deterministic_targz(entries: list[tuple[str, bytes]]) -> bytes:
@@ -235,6 +364,9 @@ def build_publishable_bundle(
     race_bits: list[int] | None = None,
     system_ids: list[int] | None = None,
     counters: list[int] | None = None,
+    pinned_dependencies: list[dict[str, Any]] | None = None,
+    schema_minor: int | None = None,
+    description: str | None = None,
 ) -> dict[str, Any]:
     """Build deterministic v2 pack/art tarballs and an Ed25519-signed pack.json."""
     src_dir = Path(pack_dir).resolve()
@@ -299,6 +431,21 @@ def build_publishable_bundle(
         if errs:
             raise GitHubReleaseError(f"Invalid mechanics descriptor: {'; '.join(errs)}")
 
+    final_pinned_deps = _resolve_pinned_dependencies_for_bundle(
+        src_dir,
+        norm_creator,
+        norm_pack,
+        pinned_dependencies,
+        existing_desc,
+        gameplay_entries,
+        final_blocks,
+        derived_blocks,
+    )
+    if final_pinned_deps:
+        dep_errs = validate_pinned_dependencies(final_pinned_deps)
+        if dep_errs:
+            raise GitHubReleaseError(f"Invalid pinned_dependencies: {'; '.join(dep_errs)}")
+
     file_hashes = {k: _sha256_bytes(v) for k, v in sorted(gameplay_entries.items())}
     compat_sha256 = _sha256_bytes(json.dumps(file_hashes, sort_keys=True).encode("utf-8"))
 
@@ -335,6 +482,9 @@ def build_publishable_bundle(
     }
     if source_url:
         pack_desc["source_url"] = source_url
+    eff_desc = description if description is not None else existing_desc.get("description")
+    if isinstance(eff_desc, str) and eff_desc:
+        pack_desc["description"] = eff_desc
     if art_base_url:
         pack_desc["art_base_url"] = art_base_url
     if pic_url_template:
@@ -348,6 +498,11 @@ def build_publishable_bundle(
         pack_desc["derived_blocks"] = derived_blocks
     if final_mechanics is not None:
         pack_desc["mechanics"] = final_mechanics
+    if final_pinned_deps:
+        pack_desc["schema_minor"] = 1 if schema_minor is None else int(schema_minor)
+        pack_desc["pinned_dependencies"] = final_pinned_deps
+    elif schema_minor is not None:
+        pack_desc["schema_minor"] = int(schema_minor)
 
     target_out = Path(out_dir).resolve() if out_dir is not None else (src_dir / "dist")
     target_out.mkdir(parents=True, exist_ok=True)
@@ -571,6 +726,146 @@ def _upload_release_asset(
     return {"name": asset_name, "id": None, "size": len(data), "browser_download_url": ""}
 
 
+def pack_descriptor_to_catalog_entry(
+    pack_desc: dict[str, Any],
+    pack_json_url: str,
+    *,
+    archive_url: str | None = None,
+    tag: str | None = None,
+    description: str = "",
+) -> dict[str, Any]:
+    """Convert a pack.json descriptor into a creator-index.json pack summary entry."""
+    norm_creator = normalize_id(str(pack_desc.get("creator_id") or ""))
+    norm_pack = normalize_id(str(pack_desc.get("pack_id") or ""))
+    for err in validate_id(norm_creator, "creator_id") + validate_id(norm_pack, "pack_id"):
+        raise GitHubReleaseError(err)
+
+    art_privacy = str(pack_desc.get("art_privacy") or "public")
+    if art_privacy not in ART_PRIVACY_MODES:
+        art_privacy = "public"
+
+    entry: dict[str, Any] = {
+        "pack_id": norm_pack,
+        "pack_key": f"{norm_creator}/{norm_pack}",
+        "pack_version": str(pack_desc.get("pack_version") or "1.0.0"),
+        "title": str(pack_desc.get("title") or pack_desc.get("display_name") or norm_pack),
+        "description": str(description or pack_desc.get("description") or ""),
+        "card_count": len(pack_desc.get("passcodes") or []),
+        "pack_json_url": str(pack_json_url).strip(),
+        "compat_sha256": str(pack_desc.get("compat_sha256") or ("0" * 64)),
+        "art_privacy": art_privacy,
+    }
+    if archive_url:
+        entry["archive_url"] = str(archive_url)
+    elif pack_desc.get("archive_url"):
+        entry["archive_url"] = str(pack_desc["archive_url"])
+    if tag:
+        entry["tag"] = str(tag)
+    pub_key = (pack_desc.get("signature") or {}).get("public_key")
+    if pub_key:
+        entry["public_key"] = str(pub_key)
+    return entry
+
+
+def build_creator_catalog(
+    creator_id: str,
+    packs: list[dict[str, Any]],
+    *,
+    display_name: str | None = None,
+    existing_catalog: dict[str, Any] | None = None,
+    updated_at: str | None = None,
+) -> dict[str, Any]:
+    """Build and validate a schema v1 creator-index.json catalog merging existing and new packs."""
+    norm_creator = normalize_id(creator_id)
+    for err in validate_id(norm_creator, "creator_id"):
+        raise GitHubReleaseError(err)
+
+    by_key: dict[str, dict[str, Any]] = {}
+    if isinstance(existing_catalog, dict) and isinstance(existing_catalog.get("packs"), list):
+        for item in existing_catalog["packs"]:
+            if not isinstance(item, dict):
+                continue
+            pid = normalize_id(str(item.get("pack_id") or ""))
+            pk = str(item.get("pack_key") or (f"{norm_creator}/{pid}" if pid else ""))
+            if pk:
+                by_key[pk] = dict(item)
+
+    for item in packs:
+        if not isinstance(item, dict):
+            raise GitHubReleaseError("Catalog pack entry must be a JSON object")
+        if "pack_json_url" in item and "pack_key" in item and "title" in item:
+            entry = dict(item)
+        else:
+            p_url = str(item.get("pack_json_url") or item.get("source_url") or "")
+            entry = pack_descriptor_to_catalog_entry(item, p_url)
+        pk = str(entry["pack_key"])
+        by_key[pk] = entry
+
+    eff_display = (
+        display_name
+        or (existing_catalog.get("display_name") if isinstance(existing_catalog, dict) else None)
+        or norm_creator
+    )
+    catalog: dict[str, Any] = {
+        "schema_version": CREATOR_CATALOG_SCHEMA_VERSION,
+        "creator_id": norm_creator,
+        "display_name": str(eff_display),
+        "updated_at": updated_at or _utc_now_iso(),
+        "packs": [by_key[k] for k in sorted(by_key.keys())],
+    }
+    errors = validate_creator_catalog(catalog)
+    if errors:
+        raise GitHubReleaseError(f"Generated creator-index.json failed validation: {'; '.join(errors)}")
+    return catalog
+
+
+def _fetch_existing_catalog_from_release(
+    token: str,
+    owner: str,
+    repo_name: str,
+    release: dict[str, Any],
+    http_fn: HttpFn | None,
+) -> dict[str, Any] | None:
+    for asset in release.get("assets") or []:
+        if not isinstance(asset, dict) or asset.get("name") != "creator-index.json":
+            continue
+        dl_url = str(asset.get("browser_download_url") or "").strip()
+        if dl_url:
+            status, _, raw = github_http_request(
+                dl_url,
+                method="GET",
+                headers=github_api_headers(token, accept="application/json"),
+                http_fn=http_fn,
+            )
+            if status < 400 and raw:
+                try:
+                    loaded = json.loads(raw.decode("utf-8"))
+                    if isinstance(loaded, dict):
+                        return loaded
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    pass
+        asset_id = asset.get("id")
+        if asset_id is not None:
+            api_url = (
+                f"{GITHUB_API_BASE}/repos/{urllib.parse.quote(owner)}/"
+                f"{urllib.parse.quote(repo_name)}/releases/assets/{asset_id}"
+            )
+            status, _, raw = github_http_request(
+                api_url,
+                method="GET",
+                headers=github_api_headers(token, accept="application/octet-stream"),
+                http_fn=http_fn,
+            )
+            if status < 400 and raw:
+                try:
+                    loaded = json.loads(raw.decode("utf-8"))
+                    if isinstance(loaded, dict):
+                        return loaded
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    pass
+    return None
+
+
 def publish_to_github_release(
     token: str,
     owner: str,
@@ -579,8 +874,13 @@ def publish_to_github_release(
     bundle_result: dict[str, Any],
     include_public_art: bool = True,
     http_fn: HttpFn | None = None,
+    *,
+    update_catalog: bool = False,
+    catalog_tag: str = "latest",
+    multi_pack: bool | None = None,
+    pack_description: str = "",
 ) -> dict[str, Any]:
-    """Ensure repo & release exist on GitHub and upload pack + optional public art assets."""
+    """Ensure repo & release exist on GitHub and upload pack, optional art, and multi-pack catalog."""
     cleaned_token = str(token or "").strip()
     if not cleaned_token:
         raise GitHubReleaseError("GitHub token is required for publishing")
@@ -606,25 +906,125 @@ def publish_to_github_release(
     pack_json_path = Path(bundle_result["pack_json_path"])
     archive_path = Path(bundle_result["archive_path"])
     sha256_path = Path(bundle_result["sha256_path"])
+    pack_json_bytes = pack_json_path.read_bytes()
+    archive_bytes = archive_path.read_bytes()
+    sha256_bytes = sha256_path.read_bytes()
+
+    eff_multi_pack = (
+        bool(multi_pack)
+        if multi_pack is not None
+        else (update_catalog or tag == catalog_tag or tag.startswith("pack-"))
+    )
+    norm_creator = normalize_id(str(pack_desc.get("creator_id") or bundle_result.get("creator_id") or owner))
+    norm_pack = normalize_id(str(pack_desc.get("pack_id") or bundle_result.get("pack_id") or ""))
+    per_pack_json_name = f"pack--{norm_pack}.json" if norm_pack else "pack.json"
 
     assets_to_upload: list[tuple[str, bytes, str]] = [
-        ("pack.json", pack_json_path.read_bytes(), "application/json"),
-        (archive_path.name, archive_path.read_bytes(), "application/gzip"),
-        (sha256_path.name, sha256_path.read_bytes(), "text/plain"),
+        ("pack.json", pack_json_bytes, "application/json"),
     ]
+    if eff_multi_pack and norm_pack:
+        assets_to_upload.append((per_pack_json_name, pack_json_bytes, "application/json"))
+    assets_to_upload.extend(
+        [
+            (archive_path.name, archive_bytes, "application/gzip"),
+            (sha256_path.name, sha256_bytes, "text/plain"),
+        ]
+    )
 
     art_privacy = pack_desc.get("art_privacy", "public")
+    art_assets: list[tuple[str, bytes, str]] = []
     if include_public_art and art_privacy == "public":
         art_archive_str = bundle_result.get("art_archive_path")
         if art_archive_str:
             art_archive = Path(art_archive_str)
             if art_archive.is_file():
-                assets_to_upload.append(("art-pack.tar.gz", art_archive.read_bytes(), "application/gzip"))
+                art_bytes = art_archive.read_bytes()
+                assets_to_upload.append(("art-pack.tar.gz", art_bytes, "application/gzip"))
+                if eff_multi_pack:
+                    art_assets.append((art_archive.name, art_bytes, "application/gzip"))
         for fname, fpath_str in sorted((bundle_result.get("art_file_paths") or {}).items()):
             fpath = Path(fpath_str)
             if fpath.is_file():
                 mime, _ = mimetypes.guess_type(fpath.name)
+                art_assets.append((fname, fpath.read_bytes(), mime or "application/octet-stream"))
                 assets_to_upload.append((fname, fpath.read_bytes(), mime or "application/octet-stream"))
+
+    creator_catalog: dict[str, Any] | None = None
+    catalog_uploaded: list[dict[str, Any]] = []
+    per_pack_json_url = (
+        f"https://github.com/{owner}/{repo_name}/releases/latest/download/{per_pack_json_name}"
+        if tag == catalog_tag
+        else f"https://github.com/{owner}/{repo_name}/releases/download/{tag}/{per_pack_json_name}"
+    )
+    archive_dl_url = (
+        f"https://github.com/{owner}/{repo_name}/releases/latest/download/{archive_path.name}"
+        if tag == catalog_tag
+        else f"https://github.com/{owner}/{repo_name}/releases/download/{tag}/{archive_path.name}"
+    )
+
+    if eff_multi_pack and norm_creator and norm_pack:
+        if tag == catalog_tag:
+            catalog_release = release
+        else:
+            catalog_release = _get_or_create_release(
+                cleaned_token, owner, repo_name, catalog_tag, pack_desc, http_fn
+            )
+        existing_catalog = _fetch_existing_catalog_from_release(
+            cleaned_token, owner, repo_name, catalog_release, http_fn
+        )
+        cat_entry = pack_descriptor_to_catalog_entry(
+            pack_desc,
+            per_pack_json_url,
+            archive_url=archive_dl_url,
+            tag=tag,
+            description=pack_description,
+        )
+        creator_catalog = build_creator_catalog(
+            norm_creator,
+            [cat_entry],
+            display_name=str(pack_desc.get("display_name") or norm_creator),
+            existing_catalog=existing_catalog,
+        )
+        catalog_bytes = (
+            json.dumps(creator_catalog, indent=2, sort_keys=False, ensure_ascii=False) + "\n"
+        ).encode("utf-8")
+
+        if tag == catalog_tag:
+            assets_to_upload.append(("creator-index.json", catalog_bytes, "application/json"))
+        else:
+            cat_release_id = catalog_release["id"]
+            cat_raw_upload = str(catalog_release.get("upload_url", "")).split("{", 1)[0]
+            cat_upload_base = cat_raw_upload or (
+                f"https://uploads.github.com/repos/{urllib.parse.quote(owner)}/"
+                f"{urllib.parse.quote(repo_name)}/releases/{cat_release_id}/assets"
+            )
+            cat_existing_assets = {
+                str(asset["name"]): int(asset["id"])
+                for asset in (catalog_release.get("assets") or [])
+                if isinstance(asset, dict) and asset.get("name") and asset.get("id") is not None
+            }
+            cat_assets_to_upload: list[tuple[str, bytes, str]] = [
+                ("creator-index.json", catalog_bytes, "application/json"),
+                ("pack.json", pack_json_bytes, "application/json"),
+                (per_pack_json_name, pack_json_bytes, "application/json"),
+                (archive_path.name, archive_bytes, "application/gzip"),
+                (sha256_path.name, sha256_bytes, "text/plain"),
+                *art_assets,
+            ]
+            for asset_name, payload_bytes, ctype in cat_assets_to_upload:
+                catalog_uploaded.append(
+                    _upload_release_asset(
+                        cleaned_token,
+                        owner,
+                        repo_name,
+                        cat_upload_base,
+                        cat_existing_assets,
+                        asset_name,
+                        payload_bytes,
+                        ctype,
+                        http_fn,
+                    )
+                )
 
     uploaded: list[dict[str, Any]] = []
     for asset_name, payload_bytes, ctype in assets_to_upload:
@@ -642,7 +1042,7 @@ def publish_to_github_release(
             )
         )
 
-    return {
+    out: dict[str, Any] = {
         "owner": owner,
         "repo_name": repo_name,
         "tag": tag,
@@ -654,3 +1054,12 @@ def publish_to_github_release(
         "tag_pack_json_url": f"https://github.com/{owner}/{repo_name}/releases/download/{tag}/pack.json",
         "uploaded_assets": uploaded,
     }
+    if eff_multi_pack and norm_pack:
+        out["per_pack_json_url"] = per_pack_json_url
+        out["creator_index_url"] = (
+            f"https://github.com/{owner}/{repo_name}/releases/latest/download/creator-index.json"
+        )
+        out["creator_catalog"] = creator_catalog
+        if catalog_uploaded:
+            out["catalog_uploaded_assets"] = catalog_uploaded
+    return out
