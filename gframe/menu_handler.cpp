@@ -30,6 +30,7 @@
 #include "localtime.h"
 #include "studio_bridge.h"
 #include "studio_webview.h"
+#include "match_trust_ui.h"
 
 namespace ygo {
 
@@ -316,6 +317,12 @@ bool MenuHandler::OnEvent(const irr::SEvent& event) {
 				if(!mainGame->deckBuilder.SetCurrentDeckFromFile(Utils::ToPathString(mainGame->cbDeckSelect->getItem(selected)), false,
 																 mainGame->dInfo.HasFieldFlag(DUEL_EXTRA_DECK_RITUAL) ? RITUAL_LOCATION::EXTRA : RITUAL_LOCATION::MAIN))
 					break;
+				std::string block_reason;
+				bool lan_override_possible = false;
+				if(!MatchTrustUI::CheckCustomDeckReadyAllowed(block_reason, lan_override_possible)) {
+					mainGame->PopupMessage(BufferIO::DecodeUTF8(block_reason), L"Custom Cards Check");
+					break;
+				}
 				UpdateDeck();
 				DuelClient::SendPacketToServer(CTOS_HS_READY);
 				mainGame->cbDeckSelect->setEnabled(false);
@@ -832,6 +839,13 @@ bool MenuHandler::OnEvent(const irr::SEvent& event) {
 						   Utils::ToPathString(mainGame->cbDeckSelect->getItem(selected)), false,
 						   mainGame->dInfo.HasFieldFlag(DUEL_EXTRA_DECK_RITUAL) ? RITUAL_LOCATION::EXTRA : RITUAL_LOCATION::MAIN)) {
 						static_cast<irr::gui::IGUICheckBox*>(caller)->setChecked(false);
+						break;
+					}
+					std::string block_reason;
+					bool lan_override_possible = false;
+					if(!MatchTrustUI::CheckCustomDeckReadyAllowed(block_reason, lan_override_possible)) {
+						static_cast<irr::gui::IGUICheckBox*>(caller)->setChecked(false);
+						mainGame->PopupMessage(BufferIO::DecodeUTF8(block_reason), L"Custom Cards Check");
 						break;
 					}
 					UpdateDeck();

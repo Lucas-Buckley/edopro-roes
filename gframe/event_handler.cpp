@@ -2251,6 +2251,11 @@ bool ClientField::OnCommonEvent(const irr::SEvent& event, bool& stopPropagation)
 				mainGame->wInfos->setActiveTab(4);
 			break;
 		}
+		case irr::KEY_KEY_6: {
+			if (event.KeyInput.Control && !event.KeyInput.PressedDown)
+				mainGame->wInfos->setActiveTab(5);
+			break;
+		}
 		default: break;
 		}
 		break;
@@ -2322,6 +2327,9 @@ bool ClientField::OnCommonEvent(const irr::SEvent& event, bool& stopPropagation)
 					Utils::SystemOpen(path, Utils::OPEN_FILE);
 			} else if(elem == mainGame->stPasscodeScope) {
 				Utils::OSOperator->copyToClipboard(epro::format(L"{}", mainGame->showingcard).data());
+			} else if(elem == mainGame->stMechanicsHint) {
+				if(mainGame->wInfos)
+					mainGame->wInfos->setActiveTab(5);
 			} else if(elem == mainGame->stCreatorAttribution) {
 				CardCreatorMeta meta;
 				bool has_meta = gDataManager->GetCardCreatorMeta(mainGame->showingcard, meta);

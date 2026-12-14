@@ -2,7 +2,10 @@
 #include <IReadFile.h>
 #include <sqlite3.h>
 #include <nlohmann/json.hpp>
+#include <algorithm>
+#include <cctype>
 #include <stack>
+#include <unordered_set>
 #include "ireadfile_sqlite.h"
 #include "bufferio.h"
 #include "logging.h"
@@ -806,6 +809,35 @@ bool ParseJsonPasscode(const nlohmann::json& val, uint32_t& out_code) {
 	return false;
 }
 
+bool ParseJsonUint64(const nlohmann::json& val, uint64_t& out_val) {
+	if(val.is_number_unsigned()) {
+		out_val = val.get<uint64_t>();
+		return true;
+	}
+	if(val.is_number_integer()) {
+		const auto v = val.get<int64_t>();
+		if(v >= 0) {
+			out_val = static_cast<uint64_t>(v);
+			return true;
+		}
+		return false;
+	}
+	if(val.is_string()) {
+		try {
+			const auto s = TrimAsciiWhitespace(val.get<std::string>());
+			if(s.empty())
+				return false;
+			size_t idx = 0;
+			const unsigned long long parsed = std::stoull(s, &idx, 0);
+			if(idx == s.size()) {
+				out_val = static_cast<uint64_t>(parsed);
+				return true;
+			}
+		} catch(...) {}
+	}
+	return false;
+}
+
 std::string ReadJsonStringField(const nlohmann::json& obj, const char* key) {
 	if(!obj.is_object())
 		return {};
@@ -813,6 +845,221 @@ std::string ReadJsonStringField(const nlohmann::json& obj, const char* key) {
 	if(it != obj.end() && it->is_string())
 		return TrimAsciiWhitespace(it->get<std::string>());
 	return {};
+}
+
+std::string ToLowerAscii(std::string_view sv) {
+	std::string out;
+	out.reserve(sv.size());
+	for(unsigned char c : sv)
+		out.push_back(static_cast<char>(std::tolower(c)));
+	return out;
+}
+
+bool ContainsTermCaseInsensitive(const std::string& haystack_lower, std::string_view term) {
+	const std::string needle = ToLowerAscii(TrimAsciiWhitespace(term));
+	if(needle.empty() || haystack_lower.size() < needle.size())
+		return false;
+	const bool check_left_boundary = std::isalnum(static_cast<unsigned char>(needle.front())) != 0;
+	size_t pos = 0;
+	while((pos = haystack_lower.find(needle, pos)) != std::string::npos) {
+		if(!check_left_boundary || pos == 0 || !std::isalnum(static_cast<unsigned char>(haystack_lower[pos - 1])))
+			return true;
+		++pos;
+	}
+	return false;
+}
+
+std::string ReadRuleText(const nlohmann::json& obj) {
+	for(const char* key : { "rule_text", "summary", "description" }) {
+		if(auto v = ReadJsonStringField(obj, key); !v.empty())
+			return v;
+	}
+	return {};
+}
+
+std::vector<std::string> ReadMatchTerms(const nlohmann::json& obj) {
+	std::vector<std::string> terms;
+	if(!obj.is_object())
+		return terms;
+	if(auto it = obj.find("match_terms"); it != obj.end() && it->is_array()) {
+		for(const auto& item : *it) {
+			if(item.is_string()) {
+				auto trimmed = TrimAsciiWhitespace(item.get<std::string>());
+				if(!trimmed.empty())
+					terms.push_back(std::move(trimmed));
+			}
+		}
+	}
+	return terms;
+}
+
+void UpsertMechanicEntry(std::vector<PackMechanicEntry>& list, PackMechanicEntry&& entry) {
+	if(entry.name.empty())
+		return;
+	const std::string key_name = ToLowerAscii(entry.name);
+	const std::string key_kind = ToLowerAscii(entry.kind);
+	for(auto& existing : list) {
+		if(ToLowerAscii(existing.name) == key_name && ToLowerAscii(existing.kind) == key_kind) {
+			if(!entry.rule_text.empty() && (existing.rule_text.empty() || entry.rule_text.size() >= existing.rule_text.size()))
+				existing.rule_text = entry.rule_text;
+			for(const auto& term : entry.match_terms) {
+				const std::string tl = ToLowerAscii(term);
+				const bool dup = std::any_of(existing.match_terms.begin(), existing.match_terms.end(),
+					[&](const std::string& cur) { return ToLowerAscii(cur) == tl; });
+				if(!dup)
+					existing.match_terms.push_back(term);
+			}
+			if(existing.value == 0 && entry.value != 0)
+				existing.value = entry.value;
+			if(existing.bit_mask == 0 && entry.bit_mask != 0)
+				existing.bit_mask = entry.bit_mask;
+			return;
+		}
+	}
+	list.push_back(std::move(entry));
+}
+
+void ParseMechanicsJsonObject(const nlohmann::json& mech_obj,
+                              const std::string& fallback_pack_key,
+                              std::vector<PackMechanicEntry>& out_entries) {
+	if(!mech_obj.is_object())
+		return;
+
+	std::string pack_key = fallback_pack_key;
+	if(pack_key.empty()) {
+		pack_key = ReadJsonStringField(mech_obj, "pack_key");
+		if(pack_key.empty()) {
+			const std::string cid = ReadJsonStringField(mech_obj, "creator_id");
+			const std::string pid = ReadJsonStringField(mech_obj, "pack_id");
+			if(!cid.empty() && !pid.empty())
+				pack_key = cid + "/" + pid;
+		}
+	}
+	if(pack_key.empty())
+		return;
+
+	if(auto it = mech_obj.find("custom_types"); it != mech_obj.end() && it->is_array()) {
+		for(const auto& item : *it) {
+			if(!item.is_object())
+				continue;
+			PackMechanicEntry e;
+			e.pack_key = pack_key;
+			e.name = ReadJsonStringField(item, "name");
+			const std::string category = ReadJsonStringField(item, "category");
+			if(category == "monster_subtype")
+				e.kind = "Custom Ability";
+			else if(category == "spell_sub_property" || category == "trap_sub_property")
+				e.kind = "Custom Subtype";
+			else
+				e.kind = "Custom Type";
+			e.rule_text = ReadRuleText(item);
+			e.match_terms = ReadMatchTerms(item);
+			uint64_t val = 0;
+			for(const char* k : { "setcode_int", "setcode", "value" }) {
+				if(auto vit = item.find(k); vit != item.end() && ParseJsonUint64(*vit, val)) {
+					e.value = static_cast<uint32_t>(val & 0xffffffffu);
+					break;
+				}
+			}
+			uint64_t mask = 0;
+			for(const char* k : { "type_mask", "bit_mask" }) {
+				if(auto mit = item.find(k); mit != item.end() && ParseJsonUint64(*mit, mask)) {
+					e.bit_mask = mask;
+					break;
+				}
+			}
+			UpsertMechanicEntry(out_entries, std::move(e));
+		}
+	}
+
+	if(auto it = mech_obj.find("custom_races"); it != mech_obj.end() && it->is_array()) {
+		for(const auto& item : *it) {
+			if(!item.is_object())
+				continue;
+			PackMechanicEntry e;
+			e.pack_key = pack_key;
+			e.name = ReadJsonStringField(item, "name");
+			e.kind = "Custom Race";
+			e.rule_text = ReadRuleText(item);
+			e.match_terms = ReadMatchTerms(item);
+			uint64_t sys_id = 0;
+			if(auto sit = item.find("system_id"); sit != item.end() && ParseJsonUint64(*sit, sys_id))
+				e.value = static_cast<uint32_t>(sys_id & 0xffffffffu);
+			uint64_t mask = 0;
+			for(const char* k : { "value", "hex" }) {
+				if(auto mit = item.find(k); mit != item.end() && ParseJsonUint64(*mit, mask)) {
+					e.bit_mask = mask;
+					break;
+				}
+			}
+			if(e.bit_mask == 0) {
+				uint64_t bit = 0;
+				for(const char* k : { "bit", "race_bit" }) {
+					if(auto bit_it = item.find(k); bit_it != item.end() && ParseJsonUint64(*bit_it, bit) && bit < 64) {
+						e.bit_mask = (uint64_t{1} << bit);
+						break;
+					}
+				}
+			}
+			UpsertMechanicEntry(out_entries, std::move(e));
+		}
+	}
+
+	if(auto it = mech_obj.find("custom_counters"); it != mech_obj.end() && it->is_array()) {
+		for(const auto& item : *it) {
+			if(!item.is_object())
+				continue;
+			PackMechanicEntry e;
+			e.pack_key = pack_key;
+			e.name = ReadJsonStringField(item, "name");
+			e.kind = "Custom Counter";
+			e.rule_text = ReadRuleText(item);
+			e.match_terms = ReadMatchTerms(item);
+			uint64_t val = 0;
+			for(const char* k : { "value", "counter", "hex", "id", "code" }) {
+				if(auto vit = item.find(k); vit != item.end() && ParseJsonUint64(*vit, val)) {
+					e.value = static_cast<uint32_t>(val & 0xffffffffu);
+					break;
+				}
+			}
+			UpsertMechanicEntry(out_entries, std::move(e));
+		}
+	}
+
+	if(auto it = mech_obj.find("keywords"); it != mech_obj.end() && it->is_array()) {
+		for(const auto& item : *it) {
+			if(!item.is_object())
+				continue;
+			PackMechanicEntry e;
+			e.pack_key = pack_key;
+			e.name = ReadJsonStringField(item, "name");
+			e.kind = "Custom Keyword";
+			e.rule_text = ReadRuleText(item);
+			e.match_terms = ReadMatchTerms(item);
+			UpsertMechanicEntry(out_entries, std::move(e));
+		}
+	}
+
+	if(auto it = mech_obj.find("custom_setcodes"); it != mech_obj.end() && it->is_array()) {
+		for(const auto& item : *it) {
+			if(!item.is_object())
+				continue;
+			PackMechanicEntry e;
+			e.pack_key = pack_key;
+			e.name = ReadJsonStringField(item, "name");
+			e.kind = "Custom Setcode";
+			e.rule_text = ReadRuleText(item);
+			e.match_terms = ReadMatchTerms(item);
+			uint64_t val = 0;
+			for(const char* k : { "value", "setcode", "id", "code" }) {
+				if(auto vit = item.find(k); vit != item.end() && ParseJsonUint64(*vit, val)) {
+					e.value = static_cast<uint32_t>(val & 0xffffffffu);
+					break;
+				}
+			}
+			UpsertMechanicEntry(out_entries, std::move(e));
+		}
+	}
 }
 
 CardCreatorMeta NormalizeCreatorMeta(CardCreatorMeta meta) {
@@ -934,12 +1181,56 @@ void DataManager::LoadCreatorMetadataFromPackJson(const epro::path_string& pack_
 		}
 	}
 
-	if(parsed_entries.empty())
+	std::string base_display_name = ReadJsonStringField(root, "display_name");
+	if(base_display_name.empty())
+		base_display_name = ReadJsonStringField(root, "set_title");
+	if(base_display_name.empty())
+		base_display_name = base_meta.pack_id;
+	if(base_display_name.empty())
+		base_display_name = base_meta.pack_key;
+
+	std::vector<PackMechanicEntry> parsed_mechanics;
+	if(auto mit = root.find("mechanics"); mit != root.end() && mit->is_object()) {
+		ParseMechanicsJsonObject(*mit, base_meta.pack_key, parsed_mechanics);
+	}
+	const epro::path_string sibling_mechanics_path = Utils::GetFilePath(pack_json_path) + EPRO_TEXT("mechanics.json");
+	if(Utils::FileExists(sibling_mechanics_path)) {
+		FileStream mech_file{ sibling_mechanics_path, FileStream::in };
+		if(!mech_file.fail()) {
+			try {
+				nlohmann::json mech_root;
+				mech_file >> mech_root;
+				ParseMechanicsJsonObject(mech_root, base_meta.pack_key, parsed_mechanics);
+			} catch(const std::exception& e) {
+				ErrorLog("Failed to load sibling mechanics json \"{}\": {}", Utils::ToUTF8IfNeeded(sibling_mechanics_path), e.what());
+			}
+		}
+	}
+
+	if(parsed_entries.empty() && parsed_mechanics.empty() && (base_meta.pack_key.empty() || base_display_name.empty()))
 		return;
 
 	std::lock_guard<epro::mutex> lck(creator_meta_mutex);
-	for(auto& [code, meta] : parsed_entries)
-		creator_metadata[code] = std::move(meta);
+	for(auto& [code, meta] : parsed_entries) {
+		auto it = creator_metadata.find(code);
+		if(!is_temporary || it == creator_metadata.end() || it->second.is_temporary)
+			creator_metadata[code] = std::move(meta);
+	}
+	if(!base_meta.pack_key.empty() && !base_display_name.empty()) {
+		auto dit = pack_display_names.find(base_meta.pack_key);
+		if(!is_temporary || dit == pack_display_names.end() || dit->second.is_temporary)
+			pack_display_names[base_meta.pack_key] = StoredPackDisplay{ base_display_name, is_temporary };
+	}
+	if(!parsed_mechanics.empty()) {
+		std::unordered_map<std::string, std::vector<PackMechanicEntry>> grouped;
+		for(auto& entry : parsed_mechanics)
+			grouped[entry.pack_key].push_back(std::move(entry));
+		for(auto& [pkey, entries] : grouped) {
+			auto mit = pack_mechanics.find(pkey);
+			if(!is_temporary || mit == pack_mechanics.end() || mit->second.is_temporary)
+				pack_mechanics[pkey] = StoredPackMechanics{ std::move(entries), is_temporary };
+		}
+	}
 }
 
 void DataManager::ClearTemporaryCreatorMetadata() {
@@ -947,6 +1238,18 @@ void DataManager::ClearTemporaryCreatorMetadata() {
 	for(auto it = creator_metadata.begin(); it != creator_metadata.end();) {
 		if(it->second.is_temporary)
 			it = creator_metadata.erase(it);
+		else
+			++it;
+	}
+	for(auto it = pack_mechanics.begin(); it != pack_mechanics.end();) {
+		if(it->second.is_temporary)
+			it = pack_mechanics.erase(it);
+		else
+			++it;
+	}
+	for(auto it = pack_display_names.begin(); it != pack_display_names.end();) {
+		if(it->second.is_temporary)
+			it = pack_display_names.erase(it);
 		else
 			++it;
 	}
@@ -1008,6 +1311,171 @@ bool DataManager::GetCardCreatorMeta(uint32_t code, CardCreatorMeta& out) const 
 
 	out = std::move(parsed);
 	return true;
+}
+
+std::vector<PackMechanicEntry> DataManager::GetCardMechanicsEntries(uint32_t code) const {
+	if(code == 0)
+		return {};
+	const CardDataC* cd = GetCardData(code);
+	if(!cd)
+		return {};
+
+	CardCreatorMeta meta;
+	bool has_meta = GetCardCreatorMeta(code, meta);
+	if(!has_meta && cd->IsInArtworkOffsetRange())
+		has_meta = GetCardCreatorMeta(cd->alias, meta);
+	if(!has_meta || meta.pack_key.empty())
+		return {};
+
+	std::vector<PackMechanicEntry> candidates;
+	{
+		std::lock_guard<epro::mutex> lck(creator_meta_mutex);
+		auto mit = pack_mechanics.find(meta.pack_key);
+		if(mit == pack_mechanics.end() || mit->second.entries.empty())
+			return {};
+		candidates = mit->second.entries;
+	}
+
+	auto setcodes = cd->setcodes;
+	if(cd->alias) {
+		if(const CardDataC* alias_cd = GetCardData(cd->alias))
+			setcodes = alias_cd->setcodes;
+	}
+
+	const uint32_t tmp_code = cd->IsInArtworkOffsetRange() ? cd->alias : code;
+	std::string haystack;
+	haystack += Utils::ToUTF8IfNeeded(GetName(tmp_code));
+	haystack.push_back('\n');
+	if(tmp_code != code) {
+		haystack += Utils::ToUTF8IfNeeded(GetName(code));
+		haystack.push_back('\n');
+	}
+	haystack += Utils::ToUTF8IfNeeded(FormatType(cd->type));
+	haystack.push_back(' ');
+	haystack += Utils::ToUTF8IfNeeded(FormatRace(cd->race, (cd->type & TYPE_SKILL) != 0));
+	haystack.push_back(' ');
+	haystack += Utils::ToUTF8IfNeeded(FormatSetName(setcodes));
+	haystack.push_back('\n');
+
+	auto append_card_strings = [&](uint32_t target_code) {
+		auto csit = cards.find(target_code);
+		if(csit == cards.end())
+			return;
+		const auto& cs = csit->second.GetStrings();
+		if(!cs.text.empty()) {
+			haystack += Utils::ToUTF8IfNeeded(cs.text);
+			haystack.push_back('\n');
+		}
+		for(size_t i = 0; i < std::size(cs.desc); ++i) {
+			if(!cs.desc[i].empty()) {
+				haystack += Utils::ToUTF8IfNeeded(cs.desc[i]);
+				haystack.push_back('\n');
+			}
+		}
+	};
+	append_card_strings(code);
+	if(tmp_code != code)
+		append_card_strings(tmp_code);
+
+	const std::string haystack_lower = ToLowerAscii(haystack);
+
+	std::vector<PackMechanicEntry> matched;
+	std::unordered_map<std::string, size_t> seen_names;
+	for(const auto& entry : candidates) {
+		bool is_match = false;
+
+		if(entry.value != 0 &&
+		   (entry.kind == "Custom Ability" || entry.kind == "Custom Subtype" ||
+		    entry.kind == "Custom Type" || entry.kind == "Custom Setcode")) {
+			const uint16_t settype = static_cast<uint16_t>(entry.value & 0xfffu);
+			const uint16_t setsubtype = static_cast<uint16_t>(entry.value & 0xf000u);
+			for(uint16_t sc : setcodes) {
+				if(!sc)
+					break;
+				if((sc & 0xfffu) == settype && (sc & 0xf000u & setsubtype) == setsubtype) {
+					is_match = true;
+					break;
+				}
+			}
+		}
+
+		if(!is_match && entry.kind == "Custom Race" && entry.bit_mask != 0) {
+			if((cd->race & entry.bit_mask) != 0)
+				is_match = true;
+		}
+
+		if(!is_match && !entry.name.empty()) {
+			if(ContainsTermCaseInsensitive(haystack_lower, entry.name))
+				is_match = true;
+		}
+
+		if(!is_match) {
+			for(const auto& term : entry.match_terms) {
+				if(ContainsTermCaseInsensitive(haystack_lower, term)) {
+					is_match = true;
+					break;
+				}
+			}
+		}
+
+		if(!is_match)
+			continue;
+
+		const std::string name_key = ToLowerAscii(entry.name);
+		auto sit = seen_names.find(name_key);
+		if(sit == seen_names.end()) {
+			seen_names.emplace(name_key, matched.size());
+			matched.push_back(entry);
+		} else {
+			auto& prev = matched[sit->second];
+			if(prev.rule_text.empty() && !entry.rule_text.empty())
+				prev = entry;
+		}
+	}
+	return matched;
+}
+
+std::vector<std::string> DataManager::DetectDeckCustomPacks(const std::vector<uint32_t>& codes) const {
+	std::vector<std::string> packs;
+	std::unordered_set<std::string> seen;
+
+	for(uint32_t code : codes) {
+		if(code == 0)
+			continue;
+		CardCreatorMeta meta;
+		bool has_meta = GetCardCreatorMeta(code, meta);
+		if(!has_meta) {
+			if(const CardDataC* cd = GetCardData(code); cd && cd->IsInArtworkOffsetRange())
+				has_meta = GetCardCreatorMeta(cd->alias, meta);
+		}
+
+		if(has_meta) {
+			std::string label;
+			if(!meta.pack_key.empty()) {
+				std::lock_guard<epro::mutex> lck(creator_meta_mutex);
+				auto dit = pack_display_names.find(meta.pack_key);
+				if(dit != pack_display_names.end() && !dit->second.display_name.empty())
+					label = dit->second.display_name;
+			}
+			if(label.empty()) {
+				if(!meta.pack_id.empty())
+					label = meta.pack_id;
+				else if(!meta.pack_key.empty())
+					label = meta.pack_key;
+				else if(!meta.creator_id.empty())
+					label = meta.creator_id;
+				else
+					label = "Custom Pack";
+			}
+			if(seen.insert(label).second)
+				packs.push_back(std::move(label));
+		} else if(code >= 990000000u) {
+			static constexpr const char* kUnknown = "Unknown Custom Cards";
+			if(seen.insert(kUnknown).second)
+				packs.emplace_back(kUnknown);
+		}
+	}
+	return packs;
 }
 
 }

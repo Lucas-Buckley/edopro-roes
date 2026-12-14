@@ -139,6 +139,16 @@ struct CardCreatorMeta {
 	bool is_temporary{false};
 };
 
+struct PackMechanicEntry {
+	std::string pack_key;
+	std::string name;
+	std::string kind;
+	std::string rule_text;
+	std::vector<std::string> match_terms;
+	uint32_t value{0};
+	uint64_t bit_mask{0};
+};
+
 class DataManager {
 public:
 	DataManager();
@@ -161,6 +171,8 @@ public:
 	void LoadCreatorMetadataFromPackJson(const epro::path_string& pack_json_path, bool is_temporary = false);
 	void ClearTemporaryCreatorMetadata();
 	bool GetCardCreatorMeta(uint32_t code, CardCreatorMeta& out) const;
+	std::vector<PackMechanicEntry> GetCardMechanicsEntries(uint32_t code) const;
+	std::vector<std::string> DetectDeckCustomPacks(const std::vector<uint32_t>& codes) const;
 	const CardDataC* GetCardData(uint32_t code) const;
 	const CardDataC* GetMappedCardData(uint32_t code) const;
 	epro::wstringview GetName(uint32_t code) const;
@@ -255,8 +267,18 @@ private:
 	LocaleStringHelper _sysStrings;
 	std::string cur_database;
 	std::map<uint32_t, uint32_t> mapped_ids;
+	struct StoredPackMechanics {
+		std::vector<PackMechanicEntry> entries;
+		bool is_temporary{false};
+	};
+	struct StoredPackDisplay {
+		std::string display_name;
+		bool is_temporary{false};
+	};
 	mutable epro::mutex creator_meta_mutex;
 	std::unordered_map<uint32_t, CardCreatorMeta> creator_metadata;
+	std::unordered_map<std::string, StoredPackMechanics> pack_mechanics;
+	std::unordered_map<std::string, StoredPackDisplay> pack_display_names;
 };
 
 extern DataManager* gDataManager;

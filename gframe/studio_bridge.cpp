@@ -5,6 +5,7 @@
 #include <cstring>
 #include <nlohmann/json.hpp>
 
+#include "file_stream.h"
 #include "logging.h"
 #include "utils.h"
 
@@ -57,6 +58,27 @@ std::string JoinPath(const std::string& base, const std::string& child) {
 	return base + "/" + child;
 }
 
+std::string ParentDirOf(const std::string& path) {
+	if(path.empty())
+		return {};
+	std::string trimmed = path;
+	while(trimmed.size() > 1 && (trimmed.back() == '/' || trimmed.back() == '\\'))
+		trimmed.pop_back();
+	const size_t pos = trimmed.find_last_of("/\\");
+	if(pos == std::string::npos)
+		return ".";
+	if(pos == 0)
+		return "/";
+	return trimmed.substr(0, pos);
+}
+
+bool IsRegularFilePath(const std::string& path) {
+	if(path.empty())
+		return false;
+	const auto ps = Utils::ToPathString(path);
+	return Utils::FileExists(ps) && !Utils::DirectoryExists(ps);
+}
+
 #ifndef _WIN32
 bool IsExecutableRegularFile(const std::string& path) {
 	if(path.empty())
@@ -92,13 +114,20 @@ std::string FindInPosixPath(const std::string& binary_name) {
 	return {};
 }
 
-std::string BuildPrependPythonPath(const std::string& python_parent) {
-	if(python_parent.empty())
+std::string BuildPrependPythonPath(const std::string& python_parent, const std::string& bridge_dir) {
+	std::string prefix = python_parent;
+	if(!bridge_dir.empty() && bridge_dir != python_parent) {
+		if(prefix.empty())
+			prefix = bridge_dir;
+		else
+			prefix += ":" + bridge_dir;
+	}
+	if(prefix.empty())
 		return {};
 	const char* existing = std::getenv("PYTHONPATH");
 	if(!existing || existing[0] == '\0')
-		return python_parent;
-	return python_parent + ":" + std::string(existing);
+		return prefix;
+	return prefix + ":" + std::string(existing);
 }
 
 bool SetCloexec(int fd) {
@@ -159,12 +188,23 @@ std::wstring QuoteWinArg(const std::wstring& arg) {
 	return quoted;
 }
 
-std::vector<wchar_t> BuildWindowsEnvBlock(const std::string& python_parent) {
+std::vector<wchar_t> BuildWindowsEnvBlock(const std::string& python_parent, const std::string& bridge_path) {
 	std::vector<std::wstring> entries;
 	LPWCH raw_env = GetEnvironmentStringsW();
 	bool set_pythonpath = false;
 	bool set_unbuffered = false;
-	const std::wstring wide_parent = Utf8ToWide(python_parent);
+	bool set_roes_bridge = false;
+	bool set_edopro_bridge = false;
+	const std::string bridge_dir = bridge_path.empty() ? std::string{} : ParentDirOf(bridge_path);
+	std::string py_prefix = python_parent;
+	if(!bridge_dir.empty() && bridge_dir != python_parent) {
+		if(py_prefix.empty())
+			py_prefix = bridge_dir;
+		else
+			py_prefix += ";" + bridge_dir;
+	}
+	const std::wstring wide_parent = Utf8ToWide(py_prefix);
+	const std::wstring wide_bridge = Utf8ToWide(bridge_path);
 
 	if(raw_env) {
 		const wchar_t* cur = raw_env;
@@ -181,6 +221,12 @@ std::vector<wchar_t> BuildWindowsEnvBlock(const std::string& python_parent) {
 				} else if(_wcsicmp(key.c_str(), L"PYTHONUNBUFFERED") == 0) {
 					entry = L"PYTHONUNBUFFERED=1";
 					set_unbuffered = true;
+				} else if(_wcsicmp(key.c_str(), L"ROES_BRIDGE_PATH") == 0 && !wide_bridge.empty()) {
+					entry = L"ROES_BRIDGE_PATH=" + wide_bridge;
+					set_roes_bridge = true;
+				} else if(_wcsicmp(key.c_str(), L"EDOPRO_OCG_BRIDGE_PATH") == 0 && !wide_bridge.empty()) {
+					entry = L"EDOPRO_OCG_BRIDGE_PATH=" + wide_bridge;
+					set_edopro_bridge = true;
 				}
 			}
 			entries.push_back(std::move(entry));
@@ -191,6 +237,10 @@ std::vector<wchar_t> BuildWindowsEnvBlock(const std::string& python_parent) {
 		entries.push_back(L"PYTHONPATH=" + wide_parent);
 	if(!set_unbuffered)
 		entries.push_back(L"PYTHONUNBUFFERED=1");
+	if(!set_roes_bridge && !wide_bridge.empty())
+		entries.push_back(L"ROES_BRIDGE_PATH=" + wide_bridge);
+	if(!set_edopro_bridge && !wide_bridge.empty())
+		entries.push_back(L"EDOPRO_OCG_BRIDGE_PATH=" + wide_bridge);
 
 	std::vector<wchar_t> block;
 	for(const auto& e : entries) {
@@ -232,6 +282,29 @@ StudioBridge::~StudioBridge() {
 }
 
 std::string StudioBridge::FindStudioRoot() {
+	const std::string exe_folder = Utils::ToUTF8IfNeeded(Utils::GetExeFolder());
+
+	// 1. Prioritize bundled zero-dependency app runtime directories FIRST.
+	if(!exe_folder.empty()) {
+#ifdef __APPLE__
+		const std::string bundled_exe_candidates[] = {
+			JoinPath(exe_folder, "../Resources/studio_runtime/studio"),
+			JoinPath(exe_folder, "studio_runtime/studio"),
+		};
+#else
+		const std::string bundled_exe_candidates[] = {
+			JoinPath(exe_folder, "studio_runtime/studio"),
+		};
+#endif
+		for(const auto& cand : bundled_exe_candidates) {
+			if(IsValidStudioDir(cand))
+				return NormalizeAbsoluteUtf8(cand);
+		}
+	}
+	if(IsValidStudioDir("./studio_runtime/studio"))
+		return NormalizeAbsoluteUtf8("./studio_runtime/studio");
+
+	// 2. Development / override fallbacks.
 	if(const char* env_root = std::getenv("EDOPRO_STUDIO_ROOT")) {
 		const std::string raw(env_root);
 		if(IsValidStudioDir(raw))
@@ -251,7 +324,6 @@ std::string StudioBridge::FindStudioRoot() {
 			return NormalizeAbsoluteUtf8(cand);
 	}
 
-	const std::string exe_folder = Utils::ToUTF8IfNeeded(Utils::GetExeFolder());
 	if(!exe_folder.empty()) {
 		const std::string exe_candidates[] = {
 			JoinPath(exe_folder, "studio"),
@@ -269,20 +341,108 @@ std::string StudioBridge::FindStudioRoot() {
 }
 
 std::string StudioBridge::ResolvePythonPathParent(const std::string& studio_root) {
-	if(studio_root.empty())
-		return {};
-	std::string trimmed = studio_root;
-	while(trimmed.size() > 1 && (trimmed.back() == '/' || trimmed.back() == '\\'))
-		trimmed.pop_back();
-	const size_t pos = trimmed.find_last_of("/\\");
-	if(pos == std::string::npos)
-		return ".";
-	if(pos == 0)
-		return "/";
-	return trimmed.substr(0, pos);
+	return ParentDirOf(studio_root);
+}
+
+std::string StudioBridge::ResolveBridgeLibraryPath(const std::string& studio_root) {
+	if(const char* env_bridge = std::getenv("EDOPRO_OCG_BRIDGE_PATH")) {
+		if(env_bridge[0] != '\0' && IsRegularFilePath(env_bridge))
+			return NormalizeAbsoluteUtf8(env_bridge);
+	}
+	if(const char* env_roes_bridge = std::getenv("ROES_BRIDGE_PATH")) {
+		if(env_roes_bridge[0] != '\0' && IsRegularFilePath(env_roes_bridge))
+			return NormalizeAbsoluteUtf8(env_roes_bridge);
+	}
+
+#ifdef _WIN32
+	const char* lib_names[] = { "ocg_bridge.dll", "libocg_bridge.dll" };
+#elif defined(__APPLE__)
+	const char* lib_names[] = { "libocg_bridge.dylib" };
+#else
+	const char* lib_names[] = { "libocg_bridge.so" };
+#endif
+
+	std::vector<std::string> bridge_dirs;
+	if(!studio_root.empty()) {
+		const std::string studio_parent = ResolvePythonPathParent(studio_root);
+		bridge_dirs.push_back(JoinPath(studio_parent, "bridge"));
+		bridge_dirs.push_back(JoinPath(studio_parent, "roes/build/ocgcore"));
+		bridge_dirs.push_back(JoinPath(studio_parent, "roes/build/ocgcore/Release"));
+	}
+
+	const std::string exe_folder = Utils::ToUTF8IfNeeded(Utils::GetExeFolder());
+	if(!exe_folder.empty()) {
+#ifdef __APPLE__
+		bridge_dirs.push_back(JoinPath(exe_folder, "../Resources/studio_runtime/bridge"));
+#endif
+		bridge_dirs.push_back(JoinPath(exe_folder, "studio_runtime/bridge"));
+	}
+	bridge_dirs.push_back("./studio_runtime/bridge");
+
+	for(const auto& dir : bridge_dirs) {
+		for(const char* name : lib_names) {
+			const std::string cand = JoinPath(dir, name);
+			if(IsRegularFilePath(cand))
+				return NormalizeAbsoluteUtf8(cand);
+		}
+	}
+	return {};
 }
 
 std::string StudioBridge::FindPythonExecutable() {
+	const std::string exe_folder = Utils::ToUTF8IfNeeded(Utils::GetExeFolder());
+
+	// 1. Prioritize bundled standalone Python FIRST.
+#ifdef _WIN32
+	if(!exe_folder.empty()) {
+		const std::string win_bundled[] = {
+			JoinPath(exe_folder, "studio_runtime/python/python.exe"),
+			JoinPath(exe_folder, "studio_runtime/python/python3.12.exe"),
+		};
+		for(const auto& cand : win_bundled) {
+			if(IsRegularFilePath(cand))
+				return NormalizeAbsoluteUtf8(cand);
+		}
+	}
+	for(const char* rel_win : { "./studio_runtime/python/python.exe", "./studio_runtime/python/python3.12.exe" }) {
+		if(IsRegularFilePath(rel_win))
+			return NormalizeAbsoluteUtf8(rel_win);
+	}
+#elif defined(__APPLE__)
+	if(!exe_folder.empty()) {
+		const std::string mac_bundled[] = {
+			JoinPath(exe_folder, "../Resources/studio_runtime/python/bin/python3.12"),
+			JoinPath(exe_folder, "../Resources/studio_runtime/python/bin/python3"),
+			JoinPath(exe_folder, "studio_runtime/python/bin/python3.12"),
+			JoinPath(exe_folder, "studio_runtime/python/bin/python3"),
+		};
+		for(const auto& cand : mac_bundled) {
+			if(IsExecutableRegularFile(cand))
+				return NormalizeAbsoluteUtf8(cand);
+		}
+	}
+	for(const char* rel_mac : { "./studio_runtime/python/bin/python3.12", "./studio_runtime/python/bin/python3" }) {
+		if(IsExecutableRegularFile(rel_mac))
+			return NormalizeAbsoluteUtf8(rel_mac);
+	}
+#else
+	if(!exe_folder.empty()) {
+		const std::string linux_bundled[] = {
+			JoinPath(exe_folder, "studio_runtime/python/bin/python3.12"),
+			JoinPath(exe_folder, "studio_runtime/python/bin/python3"),
+		};
+		for(const auto& cand : linux_bundled) {
+			if(IsExecutableRegularFile(cand))
+				return NormalizeAbsoluteUtf8(cand);
+		}
+	}
+	for(const char* rel_linux : { "./studio_runtime/python/bin/python3.12", "./studio_runtime/python/bin/python3" }) {
+		if(IsExecutableRegularFile(rel_linux))
+			return NormalizeAbsoluteUtf8(rel_linux);
+	}
+#endif
+
+	// 2. Explicit environment override and system fallbacks.
 	if(const char* env_py = std::getenv("EDOPRO_STUDIO_PYTHON")) {
 		if(env_py[0] != '\0')
 			return std::string(env_py);
@@ -322,6 +482,7 @@ StudioBridge::CommandOutput StudioBridge::RunStudioCli(const std::vector<std::st
 		return out;
 	}
 	const std::string python_parent = ResolvePythonPathParent(studio_root);
+	const std::string bridge_path = ResolveBridgeLibraryPath(studio_root);
 	const std::string python_exe = FindPythonExecutable();
 	const std::string effective_profile = profile_dir.empty() ? "." : profile_dir;
 
@@ -360,7 +521,7 @@ StudioBridge::CommandOutput StudioBridge::RunStudioCli(const std::vector<std::st
 			cmdline.push_back(L' ');
 		cmdline += QuoteWinArg(Utf8ToWide(full_args[i]));
 	}
-	auto env_block = BuildWindowsEnvBlock(python_parent);
+	auto env_block = BuildWindowsEnvBlock(python_parent, bridge_path);
 
 	STARTUPINFOW si{};
 	si.cb = sizeof(si);
@@ -474,7 +635,8 @@ StudioBridge::CommandOutput StudioBridge::RunStudioCli(const std::vector<std::st
 	SetCloexec(stdout_pipe[0]);
 	SetCloexec(stderr_pipe[0]);
 
-	const std::string py_path = BuildPrependPythonPath(python_parent);
+	const std::string bridge_dir = bridge_path.empty() ? std::string{} : ParentDirOf(bridge_path);
+	const std::string py_path = BuildPrependPythonPath(python_parent, bridge_dir);
 
 	const pid_t pid = fork();
 	if(pid < 0) {
@@ -500,6 +662,10 @@ StudioBridge::CommandOutput StudioBridge::RunStudioCli(const std::vector<std::st
 
 		if(!py_path.empty())
 			setenv("PYTHONPATH", py_path.c_str(), 1);
+		if(!bridge_path.empty()) {
+			setenv("ROES_BRIDGE_PATH", bridge_path.c_str(), 1);
+			setenv("EDOPRO_OCG_BRIDGE_PATH", bridge_path.c_str(), 1);
+		}
 		setenv("PYTHONUNBUFFERED", "1", 1);
 
 		std::vector<char*> c_args;
@@ -817,6 +983,7 @@ bool StudioBridge::EnsureStudioServerRunning(int& out_port, std::string& out_url
 		return false;
 	}
 	const std::string python_parent = ResolvePythonPathParent(studio_root);
+	const std::string bridge_path = ResolveBridgeLibraryPath(studio_root);
 	const std::string python_exe = FindPythonExecutable();
 	const std::string effective_profile = profile_dir.empty() ? "." : profile_dir;
 
@@ -853,7 +1020,7 @@ bool StudioBridge::EnsureStudioServerRunning(int& out_port, std::string& out_url
 			cmdline.push_back(L' ');
 		cmdline += QuoteWinArg(Utf8ToWide(args[i]));
 	}
-	auto env_block = BuildWindowsEnvBlock(python_parent);
+	auto env_block = BuildWindowsEnvBlock(python_parent, bridge_path);
 
 	STARTUPINFOW si{};
 	si.cb = sizeof(si);
@@ -923,7 +1090,8 @@ bool StudioBridge::EnsureStudioServerRunning(int& out_port, std::string& out_url
 		return false;
 	}
 	SetCloexec(stdout_pipe[0]);
-	const std::string py_path = BuildPrependPythonPath(python_parent);
+	const std::string bridge_dir = bridge_path.empty() ? std::string{} : ParentDirOf(bridge_path);
+	const std::string py_path = BuildPrependPythonPath(python_parent, bridge_dir);
 
 	const pid_t pid = fork();
 	if(pid < 0) {
@@ -945,6 +1113,10 @@ bool StudioBridge::EnsureStudioServerRunning(int& out_port, std::string& out_url
 
 		if(!py_path.empty())
 			setenv("PYTHONPATH", py_path.c_str(), 1);
+		if(!bridge_path.empty()) {
+			setenv("ROES_BRIDGE_PATH", bridge_path.c_str(), 1);
+			setenv("EDOPRO_OCG_BRIDGE_PATH", bridge_path.c_str(), 1);
+		}
 		setenv("PYTHONUNBUFFERED", "1", 1);
 
 		std::vector<char*> c_args;
@@ -1189,6 +1361,50 @@ bool StudioBridge::ExtractReplayCards(const std::string& replay_path, std::vecto
 	} catch(const std::exception&) {
 		return false;
 	}
+}
+
+bool StudioBridge::IsVanillaLanOverrideAllowed(const std::string& profile_dir) const {
+	const std::string base = profile_dir.empty() ? "." : profile_dir;
+	const std::string config_path = JoinPath(base, "config/edopro_studio.json");
+	FileStream state_file{ Utils::ToPathString(config_path), FileStream::in };
+	if(state_file.fail())
+		return false;
+
+	try {
+		nlohmann::json root;
+		state_file >> root;
+		if(!root.is_object())
+			return false;
+		const auto settings_it = root.find("settings");
+		if(settings_it == root.end() || !settings_it->is_object())
+			return false;
+		const auto allow_it = settings_it->find("allow_vanilla_lan_override");
+		if(allow_it == settings_it->end() || !allow_it->is_boolean())
+			return false;
+		return allow_it->get<bool>();
+	} catch(const std::exception&) {
+		return false;
+	}
+}
+
+std::string StudioBridge::RunStudioCommandJson(const std::vector<std::string>& args, const std::string& profile_dir, int timeout_ms) {
+	const CommandOutput cmd = RunStudioCli(args, profile_dir, timeout_ms);
+	if(!cmd.stdout_text.empty()) {
+		try {
+			const auto parsed = nlohmann::json::parse(cmd.stdout_text);
+			if(parsed.is_object() || parsed.is_array()) {
+				return cmd.stdout_text;
+			}
+		} catch(const std::exception&) {}
+	}
+
+	nlohmann::json err = {
+		{ "ok", false },
+		{ "error", "cli_error" },
+		{ "exit_code", cmd.exit_code },
+		{ "message", ExtractJsonErrorMessage(nlohmann::json{}, cmd.stderr_text, cmd.spawn_error) },
+	};
+	return err.dump();
 }
 
 } // namespace ygo

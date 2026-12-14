@@ -650,6 +650,14 @@ void Game::Initialize() {
 	defaultStrings.emplace_back(btnClearDeck, 1304);
 	btnDeleteDeck = AlignElementWithParent(env->addButton(Scale(225, 95, 290, 120), wDeckEdit, BUTTON_DELETE_DECK, gDataManager->GetSysString(1308).data()));
 	defaultStrings.emplace_back(btnDeleteDeck, 1308);
+	{
+		auto deckCustom = irr::gui::CGUICustomText::addCustomText(L"", false, env, nullptr, -1, Scale(430, 137, 615, 157));
+		deckCustom->setTextAlignment(irr::gui::EGUIA_CENTER, irr::gui::EGUIA_CENTER);
+		deckCustom->setTextAutoScrolling(irr::gui::CGUICustomText::LEFT_TO_RIGHT_BOUNCING, 0, 1.0f, 0, 120, 300);
+		deckCustom->setOverrideColor(irr::video::SColor(255, 240, 195, 70));
+		deckCustom->setVisible(false);
+		stDeckCustomPacks = AlignElementWithParent(deckCustom);
+	}
 	btnSideOK = AlignElementWithParent(env->addButton(Scale(510, 40, 820, 80), nullptr, BUTTON_SIDE_OK, gDataManager->GetSysString(1334).data()));
 	defaultStrings.emplace_back(btnSideOK, 1334);
 	btnSideOK->setVisible(false);
@@ -1545,6 +1553,10 @@ void Game::PopulateTabSettingsWindow() {
 		stCreatorAttribution->setWordWrap(true);
 		stCreatorAttribution->setOverrideColor(irr::video::SColor(255, 0, 175, 215));
 		stCreatorAttribution->setVisible(false);
+		stMechanicsHint = irr::gui::CGUICustomText::addCustomText(L"", false, env, tabInfo, -1, Scale(15, 152, 287, 175));
+		stMechanicsHint->setWordWrap(true);
+		stMechanicsHint->setOverrideColor(irr::video::SColor(255, 240, 195, 70));
+		stMechanicsHint->setVisible(false);
 		{
 			auto text = irr::gui::CGUICustomText::addCustomText(L"", false, env, tabInfo, -1, Scale(15, 152, 287, 324));
 			text->enableScrollBar();
@@ -1669,6 +1681,14 @@ void Game::PopulateTabSettingsWindow() {
 		defaultStrings.emplace_back(tabRepositories, 2045);
 		mTabRepositories = irr::gui::CGUICustomContextMenu::addCustomContextMenu(env, tabRepositories, -1, Scale(1, 275, 301, 639));
 		mTabRepositories->setCloseHandling(irr::gui::ECONTEXT_MENU_CLOSE::ECMC_HIDE);
+	}
+	//mechanics (tab index 5)
+	{
+		tabMechanics = wInfos->addTab(L"Mechanics");
+		auto mechBody = irr::gui::CGUICustomText::addCustomText(L"No custom mechanics apply to this card.", false, env, tabMechanics, -1, Scale(15, 10, 287, 324));
+		mechBody->enableScrollBar();
+		mechBody->setWordWrap(true);
+		stMechanicsBody = mechBody;
 	}
 }
 
@@ -2272,7 +2292,9 @@ bool Game::MainLoop() {
 						imageManager.InvalidateCardTextures(sync_res.updated_pic_codes);
 					ReloadActivePackCreatorMetadata(sync_res.packs_updated > 0);
 					if(showingcard)
-						ShowCardInfo(showingcard, true);
+						if(stDeckCustomPacks)
+		stDeckCustomPacks->setRelativePosition(Resize(430, 137, 615, 157));
+	ShowCardInfo(showingcard, true);
 				}
 				if(stStudioSyncStatus) {
 					UpdateStudioSyncStatusBanner(stStudioSyncStatus, sync_res);
@@ -2921,6 +2943,12 @@ void Game::ShowCardInfo(uint32_t code, bool resize, imgType type) {
 		stPasscodeScope->setRelativePosition(widthRect);
 		if(stCreatorAttribution)
 			stCreatorAttribution->setRelativePosition(widthRect);
+		if(stMechanicsHint)
+			stMechanicsHint->setRelativePosition(widthRect);
+		if(stMechanicsBody && stMechanicsBody->getParent()) {
+			const auto parentHeight = stMechanicsBody->getParent()->getAbsolutePosition().getHeight();
+			stMechanicsBody->setRelativePosition(irr::core::recti(Scale(15), Scale(10), Scale(287 * window_scale.X), std::max(Scale(40), parentHeight - Scale(4))));
+		}
 		stText->setRelativePosition(widthRect);
 	}
 	if(code == 0) {
@@ -3027,6 +3055,47 @@ void Game::ShowCardInfo(uint32_t code, bool resize, imgType type) {
 		} else
 			stDataInfo->setText(L"");
 	}
+	if(stMechanicsHint || stMechanicsBody) {
+		auto entries = gDataManager->GetCardMechanicsEntries(code);
+		if(entries.empty() && tmp_code != code)
+			entries = gDataManager->GetCardMechanicsEntries(tmp_code);
+		if(!entries.empty()) {
+			if(stMechanicsHint) {
+				std::wstring hint_names;
+				for(size_t i = 0; i < entries.size(); ++i) {
+					if(i > 0)
+						hint_names += L", ";
+					hint_names += BufferIO::DecodeUTF8(entries[i].name);
+				}
+				stMechanicsHint->setText(epro::format(L"Custom Mechanics: {}  [Open Mechanics Tab]", hint_names).data());
+				stMechanicsHint->setVisible(true);
+			}
+			if(stMechanicsBody) {
+				std::wstring body = epro::format(L"Custom Mechanics & Vocabulary ({})\n", BufferIO::DecodeUTF8(entries.front().pack_key));
+				for(const auto& entry : entries) {
+					body += L"\n[";
+					body += BufferIO::DecodeUTF8(entry.name);
+					if(!entry.kind.empty()) {
+						body += L" \u2014 ";
+						body += BufferIO::DecodeUTF8(entry.kind);
+					}
+					body += L"]\n";
+					if(!entry.rule_text.empty()) {
+						body += BufferIO::DecodeUTF8(entry.rule_text);
+						body += L"\n";
+					}
+				}
+				stMechanicsBody->setText(body.data());
+			}
+		} else {
+			if(stMechanicsHint) {
+				stMechanicsHint->setText(L"");
+				stMechanicsHint->setVisible(false);
+			}
+			if(stMechanicsBody)
+				stMechanicsBody->setText(L"No custom mechanics apply to this card.");
+		}
+	}
 	RefreshCardInfoTextPositions();
 	stText->setText(gDataManager->GetText(code).data());
 }
@@ -3046,6 +3115,8 @@ void Game::RefreshCardInfoTextPositions() {
 	offsetIfVisibleWithContent(stPasscodeScope);
 	if(stCreatorAttribution)
 		offsetIfVisibleWithContent(stCreatorAttribution);
+	if(stMechanicsHint)
+		offsetIfVisibleWithContent(stMechanicsHint);
 	stText->setRelativePosition(irr::core::recti(xLeft, offset, xRight, stText->getParent()->getAbsolutePosition().getHeight() - Scale(1)));
 }
 void Game::ClearCardInfo(int player) {
@@ -3059,6 +3130,12 @@ void Game::ClearCardInfo(int player) {
 		stCreatorAttribution->setText(L"");
 		stCreatorAttribution->setVisible(false);
 	}
+	if(stMechanicsHint) {
+		stMechanicsHint->setText(L"");
+		stMechanicsHint->setVisible(false);
+	}
+	if(stMechanicsBody)
+		stMechanicsBody->setText(L"No custom mechanics apply to this card.");
 	lastClickedCreatorPackKey.clear();
 	lastClickedCreatorSourceUrl.clear();
 	stText->setText(L"");
@@ -3211,6 +3288,12 @@ void Game::CloseDuelWindow() {
 		stCreatorAttribution->setText(L"");
 		stCreatorAttribution->setVisible(false);
 	}
+	if(stMechanicsHint) {
+		stMechanicsHint->setText(L"");
+		stMechanicsHint->setVisible(false);
+	}
+	if(stMechanicsBody)
+		stMechanicsBody->setText(L"No custom mechanics apply to this card.");
 	lastClickedCreatorPackKey.clear();
 	lastClickedCreatorSourceUrl.clear();
 	stText->setText(L"");
@@ -3690,6 +3773,8 @@ void Game::ReloadCBVsync() {
 		gSettings.cbVSync->addItem(gDataManager->GetSysString(i).data());
 }
 void Game::ReloadElementsStrings() {
+	if(stDeckCustomPacks)
+		stDeckCustomPacks->setRelativePosition(Resize(430, 137, 615, 157));
 	ShowCardInfo(showingcard, true);
 
 	for(auto& elem : defaultStrings) {
@@ -3889,6 +3974,8 @@ void Game::OnResize() {
 	btnPSAD->setImage(imageManager.tCover[0]);
 	btnPSDD->setImage(imageManager.tCover[0]);
 
+	if(stDeckCustomPacks)
+		stDeckCustomPacks->setRelativePosition(Resize(430, 137, 615, 157));
 	ShowCardInfo(showingcard, true);
 
 	tabSystem->setRelativePosition({ {}, tabSystem->getParent()->getAbsolutePosition().getSize() });

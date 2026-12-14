@@ -52,6 +52,9 @@ public:
 	bool ArchiveMatchReplay(const std::string& match_id, const std::string& replay_path, const std::string& profile_dir = ".");
 	bool ExtractReplayCards(const std::string& replay_path, std::vector<std::string>& out_cdbs, std::vector<std::string>& out_strings, std::vector<std::string>& out_scripts, std::vector<std::string>& out_pics, const std::string& profile_dir = ".");
 
+	bool IsVanillaLanOverrideAllowed(const std::string& profile_dir = ".") const;
+	std::string RunStudioCommandJson(const std::vector<std::string>& args, const std::string& profile_dir = ".", int timeout_ms = 5000);
+
 	std::atomic<bool> sync_complete{false};
 
 private:
@@ -63,6 +66,7 @@ private:
 	};
 
 	static std::string ResolvePythonPathParent(const std::string& studio_root);
+	static std::string ResolveBridgeLibraryPath(const std::string& studio_root);
 	static CommandOutput RunStudioCli(const std::vector<std::string>& args, const std::string& profile_dir, int timeout_ms = 120000);
 	bool IsServerProcessAliveLocked() const;
 	void CleanupServerLocked();

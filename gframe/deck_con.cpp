@@ -18,6 +18,39 @@
 
 namespace ygo {
 
+static void UpdateDeckCustomPacksBadge(const Deck& deck) {
+	if(!mainGame || !mainGame->stDeckCustomPacks)
+		return;
+	if(!mainGame->is_building || !gDataManager) {
+		mainGame->stDeckCustomPacks->setText(L"");
+		mainGame->stDeckCustomPacks->setVisible(false);
+		return;
+	}
+	std::vector<uint32_t> codes;
+	codes.reserve(deck.main.size() + deck.extra.size() + deck.side.size());
+	for(const auto* c : deck.main)
+		if(c) codes.push_back(c->code);
+	for(const auto* c : deck.extra)
+		if(c) codes.push_back(c->code);
+	for(const auto* c : deck.side)
+		if(c) codes.push_back(c->code);
+
+	const auto packs = gDataManager->DetectDeckCustomPacks(codes);
+	if(packs.empty()) {
+		mainGame->stDeckCustomPacks->setText(L"");
+		mainGame->stDeckCustomPacks->setVisible(false);
+		return;
+	}
+	std::string label = "Custom: ";
+	for(size_t i = 0; i < packs.size(); ++i) {
+		if(i > 0)
+			label += ", ";
+		label += packs[i];
+	}
+	mainGame->stDeckCustomPacks->setText(BufferIO::DecodeUTF8(label).data());
+	mainGame->stDeckCustomPacks->setVisible(true);
+}
+
 static int parse_filter(const wchar_t* pstr, uint32_t& type) {
 	if(*pstr == L'=') {
 		type = 1;
@@ -89,6 +122,7 @@ void DeckBuilder::Initialize(bool refresh) {
 	is_draging = false;
 	prev_deck = mainGame->cbDBDecks->getSelected();
 	prev_operation = 0;
+	UpdateDeckCustomPacksBadge(current_deck);
 	mainGame->SetMessageWindow();
 	mainGame->device->setEventReceiver(this);
 }
@@ -117,6 +151,10 @@ void DeckBuilder::Terminate(bool showmenu) {
 	mainGame->btnYdkeManage->setVisible(false);
 	mainGame->wYdkeManage->setVisible(false);
 	mainGame->wHandTest->setVisible(false);
+	if(mainGame->stDeckCustomPacks) {
+		mainGame->stDeckCustomPacks->setText(L"");
+		mainGame->stDeckCustomPacks->setVisible(false);
+	}
 	mainGame->device->setEventReceiver(&mainGame->menuHandler);
 	mainGame->wACMessage->setVisible(false);
 	mainGame->scrFilter->setVisible(false);
@@ -1452,6 +1490,7 @@ void DeckBuilder::ClearDeck() {
 	side_monster_count = 0;
 	side_spell_count = 0;
 	side_trap_count = 0;
+	UpdateDeckCustomPacksBadge(current_deck);
 }
 void DeckBuilder::RefreshLimitationStatus() {
 	main_and_extra_legend_count_monster = DeckManager::CountLegends(current_deck.main, TYPE_MONSTER) + DeckManager::CountLegends(current_deck.extra, TYPE_MONSTER);
@@ -1471,6 +1510,7 @@ void DeckBuilder::RefreshLimitationStatus() {
 	side_monster_count = DeckManager::TypeCount(current_deck.side, TYPE_MONSTER);
 	side_spell_count = DeckManager::TypeCount(current_deck.side, TYPE_SPELL);
 	side_trap_count = DeckManager::TypeCount(current_deck.side, TYPE_TRAP);
+	UpdateDeckCustomPacksBadge(current_deck);
 }
 void DeckBuilder::RefreshLimitationStatusOnRemoved(const CardDataC* card, DeckType location) {
 	switch(location) {
@@ -1522,6 +1562,7 @@ void DeckBuilder::RefreshLimitationStatusOnRemoved(const CardDataC* card, DeckTy
 			break;
 		}
 	}
+	UpdateDeckCustomPacksBadge(current_deck);
 }
 void DeckBuilder::RefreshLimitationStatusOnAdded(const CardDataC* card, DeckType location) {
 	switch(location) {
@@ -1573,6 +1614,7 @@ void DeckBuilder::RefreshLimitationStatusOnAdded(const CardDataC* card, DeckType
 			break;
 		}
 	}
+	UpdateDeckCustomPacksBadge(current_deck);
 }
 bool DeckBuilder::push_main(const CardDataC* pointer, int seq, bool forced) {
 	if(pointer->isRitualMonster()) {

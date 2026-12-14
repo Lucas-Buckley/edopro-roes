@@ -26,6 +26,7 @@ struct TrustPromptRequest {
 class MatchTrustUI {
 public:
 	static constexpr const char* PACK_SYNC_PREFIX = "[EDOPRO_PACK_SYNC:";
+	static constexpr const char* STUDIO_CAP_MSG = "[EDOPRO_STUDIO_CAP:v1]";
 
 	// Duel-room session lifecycle
 	static void BeginMatchSession();
@@ -34,9 +35,16 @@ public:
 	static void RequestMatchCleanup();
 	static void CleanupMatchSession();
 
+	// Room / peer capability tracking & Option 5A ready safeguard
+	static void SetRoomIsLanOrDirect(bool is_lan_or_direct);
+	static bool IsRoomLanOrDirect();
+	static bool IsOpponentStudioCapable();
+	static void ResetOpponentCapability();
+	static bool CheckCustomDeckReadyAllowed(std::string& out_block_reason, bool& out_is_lan_override_possible);
+
 	// Outbound / inbound pack sync messages
 	static std::vector<std::string> BuildOutboundSyncMessages();
-	static bool TryInterceptChatMessage(const std::string& sender_utf8, const std::string& msg_utf8);
+	static bool TryInterceptChatMessage(const std::string& sender_utf8, const std::string& msg_utf8, bool is_from_opponent = true);
 	static void EnqueueIncomingPackSync(const std::string& sender_utf8, const std::string& json_payload);
 
 	// Replay snapshot lifecycle (called on main thread)

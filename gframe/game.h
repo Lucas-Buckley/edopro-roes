@@ -154,6 +154,8 @@ struct info_panel_elements {
 	irr::gui::IGUIButton* btnExpandChat;
 	irr::gui::IGUITab* tabRepositories;
 	irr::gui::IGUIContextMenu* mTabRepositories;
+	irr::gui::IGUITab* tabMechanics;
+	irr::gui::IGUIStaticText* stMechanicsBody;
 	irr::gui::Panel* tabSystem;
 	SettingsPane tabSettings;
 	irr::gui::IGUIButton* btnTabShowSettings;
@@ -781,6 +783,8 @@ public:
 
 	// Custom Studio UI & creator attribution state
 	irr::gui::IGUIStaticText* stCreatorAttribution = nullptr;
+	irr::gui::IGUIStaticText* stMechanicsHint = nullptr;
+	irr::gui::IGUIStaticText* stDeckCustomPacks = nullptr;
 	irr::gui::IGUIButton* btnCustomStudio = nullptr;
 	irr::gui::IGUIStaticText* stStudioSyncStatus = nullptr;
 	bool studioSyncBannerVisible = false;

@@ -108,6 +108,7 @@ void DuelClient::JoinFromDiscord() {
 bool DuelClient::StartClient(const epro::Address& ip, uint16_t port, uint32_t gameid, bool create_game) {
 	if(connect_state)
 		return false;
+	MatchTrustUI::SetRoomIsLanOrDirect(!mainGame->isHostingOnline);
 	client_base = event_base_new();
 	if(!client_base)
 		return false;
@@ -359,7 +360,8 @@ void DuelClient::HandleSTOCPacketLanSync(std::vector<uint8_t>&& data) {
 			BufferIO::DecodeUTF16(pkt.client_name, name, 20);
 			wchar_t msg[256];
 			BufferIO::DecodeUTF16(pkt.msg, msg, 256);
-			if(MatchTrustUI::TryInterceptChatMessage(BufferIO::EncodeUTF8(name), BufferIO::EncodeUTF8(msg)))
+			const bool is_from_opponent = (pkt.type == STOC_Chat2::PTYPE_DUELIST && !pkt.is_team);
+			if(MatchTrustUI::TryInterceptChatMessage(BufferIO::EncodeUTF8(name), BufferIO::EncodeUTF8(msg), is_from_opponent))
 				return;
 			if(pkt.type == STOC_Chat2::PTYPE_DUELIST && (mainGame->dInfo.player_type >= 7 || !pkt.is_team) && mainGame->tabSettings.chkIgnoreOpponents->isChecked())
 				return;
@@ -1122,13 +1124,14 @@ void DuelClient::HandleSTOCPacketLanAsync(const std::vector<uint8_t>& data) {
 				else if(type == 1 && player >= 0 && static_cast<size_t>(player) < mainGame->dInfo.opponames.size())
 					sender_utf8 = BufferIO::EncodeUTF8(mainGame->dInfo.opponames[player]);
 			}
-			if(MatchTrustUI::TryInterceptChatMessage(sender_utf8, BufferIO::EncodeUTF8(msg)))
+			const bool is_from_opponent = ((type == 1 && mainGame->dInfo.isTeam1) || (type == 0 && !mainGame->dInfo.isTeam1));
+			if(MatchTrustUI::TryInterceptChatMessage(sender_utf8, BufferIO::EncodeUTF8(msg), is_from_opponent))
 				return;
-			if(((type == 1 && mainGame->dInfo.isTeam1) || (type == 0 && !mainGame->dInfo.isTeam1)) && mainGame->tabSettings.chkIgnoreOpponents->isChecked())
+			if(is_from_opponent && mainGame->tabSettings.chkIgnoreOpponents->isChecked())
 				return;
 		} else {
 			type = 2;
-			if(MatchTrustUI::TryInterceptChatMessage(sender_utf8, BufferIO::EncodeUTF8(msg)))
+			if(MatchTrustUI::TryInterceptChatMessage(sender_utf8, BufferIO::EncodeUTF8(msg), false))
 				return;
 			if(player == 8) { //system custom message.
 				if(mainGame->tabSettings.chkIgnoreOpponents->isChecked())
@@ -1202,11 +1205,15 @@ void DuelClient::HandleSTOCPacketLanAsync(const std::vector<uint8_t>& data) {
 		} else if(state == PLAYERCHANGE_LEAVE) {
 			mainGame->stHostPrepDuelist[pos]->setText(L"");
 			mainGame->chkHostPrepReady[pos]->setChecked(false);
+			if(!mainGame->dInfo.isInDuel && ((mainGame->dInfo.isTeam1 && pos >= mainGame->dInfo.team1) || (!mainGame->dInfo.isTeam1 && pos < mainGame->dInfo.team1)))
+				MatchTrustUI::ResetOpponentCapability();
 		} else if(state == PLAYERCHANGE_OBSERVE) {
 			watching++;
 			mainGame->stHostPrepDuelist[pos]->setText(L"");
 			mainGame->chkHostPrepReady[pos]->setChecked(false);
 			mainGame->stHostPrepOB->setText(epro::format(L"{} {}", gDataManager->GetSysString(1253), watching).data());
+			if(!mainGame->dInfo.isInDuel && ((mainGame->dInfo.isTeam1 && pos >= mainGame->dInfo.team1) || (!mainGame->dInfo.isTeam1 && pos < mainGame->dInfo.team1)))
+				MatchTrustUI::ResetOpponentCapability();
 		}
 		mainGame->btnHostPrepStart->setVisible(is_host);
 		mainGame->btnHostPrepStart->setEnabled(is_host && CheckReady());

@@ -85,6 +85,8 @@ std::mutex g_state_mutex;
 std::string g_active_match_id;
 std::atomic<bool> g_has_active_match_temp_packs{false};
 std::atomic<bool> g_pending_match_cleanup{false};
+std::atomic<bool> g_is_lan_or_direct_room{false};
+std::atomic<bool> g_opponent_studio_capable{false};
 std::string g_pending_cleanup_match_id;
 
 std::deque<IncomingSyncItem> g_incoming_sync_queue;
@@ -660,9 +662,74 @@ void MatchTrustUI::BeginMatchSession() {
 		}
 		g_active_match_id = GenerateMatchId();
 		g_has_active_match_temp_packs.store(false, std::memory_order_release);
+		g_opponent_studio_capable.store(false, std::memory_order_release);
 		g_incoming_sync_queue.clear();
 		g_processed_sync_keys.clear();
 	}
+}
+
+void MatchTrustUI::SetRoomIsLanOrDirect(bool is_lan_or_direct) {
+	g_is_lan_or_direct_room.store(is_lan_or_direct, std::memory_order_release);
+}
+
+bool MatchTrustUI::IsRoomLanOrDirect() {
+	return g_is_lan_or_direct_room.load(std::memory_order_acquire);
+}
+
+bool MatchTrustUI::IsOpponentStudioCapable() {
+	return g_opponent_studio_capable.load(std::memory_order_acquire);
+}
+
+void MatchTrustUI::ResetOpponentCapability() {
+	g_opponent_studio_capable.store(false, std::memory_order_release);
+}
+
+bool MatchTrustUI::CheckCustomDeckReadyAllowed(std::string& out_block_reason, bool& out_is_lan_override_possible) {
+	out_block_reason.clear();
+	out_is_lan_override_possible = false;
+
+	if(!mainGame || !gDataManager)
+		return true;
+
+	const auto& deck = mainGame->deckBuilder.GetCurrentDeck();
+	std::vector<uint32_t> codes;
+	codes.reserve(deck.main.size() + deck.extra.size() + deck.side.size());
+	for(const auto* c : deck.main)
+		if(c) codes.push_back(c->code);
+	for(const auto* c : deck.extra)
+		if(c) codes.push_back(c->code);
+	for(const auto* c : deck.side)
+		if(c) codes.push_back(c->code);
+
+	const std::vector<std::string> custom_packs = gDataManager->DetectDeckCustomPacks(codes);
+	if(custom_packs.empty())
+		return true;
+
+	std::string pack_list;
+	for(size_t i = 0; i < custom_packs.size(); ++i) {
+		if(i > 0)
+			pack_list += ", ";
+		pack_list += custom_packs[i];
+	}
+
+	if(!g_is_lan_or_direct_room.load(std::memory_order_acquire)) {
+		out_is_lan_override_possible = false;
+		out_block_reason = "This deck uses custom cards (" + pack_list +
+			"), which can't be played on standard public servers. Switch decks or Host a Room for Friends in Custom Card Studio.";
+		return false;
+	}
+
+	if(!g_opponent_studio_capable.load(std::memory_order_acquire)) {
+		const bool override_allowed = gStudioBridge && gStudioBridge->IsVanillaLanOverrideAllowed();
+		if(!override_allowed) {
+			out_is_lan_override_possible = true;
+			out_block_reason = "Your opponent doesn't appear to have EDOPro Custom Studio. Playing custom cards (" +
+				pack_list + ") against a vanilla client causes missing-card errors.";
+			return false;
+		}
+	}
+
+	return true;
 }
 
 std::string MatchTrustUI::GetActiveMatchId() {
@@ -680,6 +747,7 @@ void MatchTrustUI::RequestMatchCleanup() {
 		g_pending_cleanup_match_id = g_active_match_id;
 	g_active_match_id.clear();
 	g_has_active_match_temp_packs.store(false, std::memory_order_release);
+	g_opponent_studio_capable.store(false, std::memory_order_release);
 	g_incoming_sync_queue.clear();
 	g_processed_sync_keys.clear();
 	g_pending_match_cleanup.store(true, std::memory_order_release);
@@ -697,6 +765,7 @@ void MatchTrustUI::CleanupMatchSession() {
 			g_active_match_id.clear();
 		}
 		g_has_active_match_temp_packs.store(false, std::memory_order_release);
+		g_opponent_studio_capable.store(false, std::memory_order_release);
 		g_incoming_sync_queue.clear();
 		g_processed_sync_keys.clear();
 		g_pending_match_cleanup.store(false, std::memory_order_release);
@@ -732,6 +801,7 @@ void MatchTrustUI::CleanupMatchSession() {
 
 std::vector<std::string> MatchTrustUI::BuildOutboundSyncMessages() {
 	std::vector<std::string> messages;
+	messages.emplace_back(STUDIO_CAP_MSG);
 	std::unordered_set<std::string> seen_keys;
 
 	auto append_entry = [&](const std::string& pkey, const std::string& cid, const std::string& pname, const std::string& src) {
@@ -812,8 +882,13 @@ std::vector<std::string> MatchTrustUI::BuildOutboundSyncMessages() {
 	return messages;
 }
 
-bool MatchTrustUI::TryInterceptChatMessage(const std::string& sender_utf8, const std::string& msg_utf8) {
+bool MatchTrustUI::TryInterceptChatMessage(const std::string& sender_utf8, const std::string& msg_utf8, bool is_from_opponent) {
 	const std::string trimmed = TrimAscii(msg_utf8);
+	if(trimmed == STUDIO_CAP_MSG) {
+		if(is_from_opponent)
+			g_opponent_studio_capable.store(true, std::memory_order_release);
+		return true;
+	}
 	const size_t prefix_len = std::strlen(PACK_SYNC_PREFIX);
 	if(trimmed.size() <= prefix_len + 1)
 		return false;
