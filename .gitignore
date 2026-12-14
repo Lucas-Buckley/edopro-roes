@@ -48,3 +48,10 @@ premake5.exe
 bundled_font.cpp
 NotoSansJP-Regular.otf
 .wraplock
+
+# ROES expansion local/build artifacts
+roes/vendor/
+roes/build/
+roes/local/
+**/__pycache__/
+*.pyc

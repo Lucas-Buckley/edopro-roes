@@ -1,0 +1,49 @@
+{
+  "schema_version": 1,
+  "repositories": {
+    "ygopro-core": {
+      "repo": "edo9300/ygopro-core",
+      "commit": "e7f3e9b461c09c1aca63a291883bb33ac21d6f58",
+      "url": "https://github.com/edo9300/ygopro-core/archive/e7f3e9b461c09c1aca63a291883bb33ac21d6f58.tar.gz",
+      "sha256": "8fa04e59adb4872b0d365c78cf212e7dd06b35815d3b9fdad0c83dd205f36859",
+      "license": "AGPL-3.0-or-later (bundled MIT Fluorohydride notices preserved)"
+    },
+    "lua": {
+      "repo": "lua/lua",
+      "commit": "6e22fedb74cf0c9b6656e9fce8b7331db847c605",
+      "url": "https://github.com/lua/lua/archive/6e22fedb74cf0c9b6656e9fce8b7331db847c605.tar.gz",
+      "sha256": "3d7c84b8d255a831dab310c7fae723cf778fcac6ca0c6cfe46822b18f7db0af8",
+      "license": "MIT"
+    },
+    "CardScripts": {
+      "repo": "ProjectIgnis/CardScripts",
+      "commit": "35c181d29d86d0cb9b457069ba466c88dab3d20f",
+      "url": "https://github.com/ProjectIgnis/CardScripts/archive/35c181d29d86d0cb9b457069ba466c88dab3d20f.tar.gz",
+      "sha256": "a20165957f1f4694718a293db1d0476528502d1c5264b6462a3affb42e4d877d",
+      "license": "ProjectIgnis/CardScripts (upstream LICENSE/COPYING preserved)"
+    },
+    "BabelCDB": {
+      "repo": "ProjectIgnis/BabelCDB",
+      "commit": "59c0a67a6b774af3bd43e506d31ab6946c01124e",
+      "url": "https://github.com/ProjectIgnis/BabelCDB/archive/59c0a67a6b774af3bd43e506d31ab6946c01124e.tar.gz",
+      "sha256": "3ea7b899fcf14cf84f8779411c1f9bcfb0f60b244e1d94369439c93e0ac9b2c9",
+      "license": "ProjectIgnis/BabelCDB"
+    },
+    "Distribution": {
+      "repo": "ProjectIgnis/Distribution",
+      "commit": "20250428",
+      "url": "https://github.com/ProjectIgnis/Distribution/archive/refs/tags/20250428.tar.gz",
+      "sha256": "e87e693d89002f40560bb34b0c4349fcbe4894a1ed69319b2b2e5725398e81b2",
+      "license": "AGPL-3.0"
+    }
+  },
+  "edopro_client": {
+    "darwin": {
+      "release_tag": "41.0.2",
+      "asset_name": "ProjectIgnis-EDOPro-41.0.2-macOS-repacked.pkg",
+      "url": "https://github.com/ProjectIgnis/edopro-assets/releases/download/41.0.2/ProjectIgnis-EDOPro-41.0.2-macOS-repacked.pkg",
+      "sha256": "df79a686e2b01a1b6aff463aff8606cfe7d4ae49202bf18fe38e01de79e246b0",
+      "license": "AGPL-3.0-or-later"
+    }
+  }
+}
