@@ -3,7 +3,7 @@ ifeq ($(wildcard $(PYTHON)),)
 PYTHON := python3
 endif
 
-.PHONY: setup build test package install rollback
+.PHONY: setup build test package publish-pack install rollback
 
 setup:
 	$(PYTHON) tools/setup_deps.py setup
@@ -17,6 +17,9 @@ test:
 
 package: build
 	$(PYTHON) tools/package_expansion.py
+
+publish-pack: build
+	$(PYTHON) tools/pack_publish.py
 
 install:
 	$(PYTHON) tools/install_expansion.py install

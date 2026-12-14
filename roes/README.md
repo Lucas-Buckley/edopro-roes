@@ -20,6 +20,7 @@ Custom 9-card EDOPro expansion (`ROES-EN001` through `ROES-EN009`) with determin
 
 - [Card Text Reference](docs/card-text.md)
 - [Custom Rulings Guide](docs/rulings.md)
+- [Custom Card Packs & Friend Sharing Guide](docs/custom-packs.md)
 - [macOS Installation & Packaging Guide](docs/install-macos.md)
 
 ## Quick Start
@@ -28,9 +29,10 @@ Run commands from the `roes/` directory:
 
 ```bash
 cd roes
-make setup    # fetch pinned upstream ygopro-core, Lua, CardScripts, BabelCDB, and optional macOS client
-make build    # compile libocgcore, ocg_bridge, roes.cdb, strings.conf, and roes.lflist.conf
-make test     # run the full unit and real-engine duel test suite
-make package  # build deterministic build/dist/roes-expansion.tar.gz + .sha256
-make install  # install the expansion into local/edopro-dev/
+make setup         # fetch pinned upstream ygopro-core, Lua, CardScripts, BabelCDB, and optional macOS client
+make build         # compile libocgcore, ocg_bridge, roes.cdb, strings.conf, and roes.lflist.conf
+make test          # run the full unit and real-engine duel test suite
+make package       # build deterministic build/dist/roes-expansion.tar.gz + .sha256
+make publish-pack  # build EDOPro-native build/pack/ descriptor, directory, and tarball
+make install       # install the expansion into local/edopro-dev/
 ```

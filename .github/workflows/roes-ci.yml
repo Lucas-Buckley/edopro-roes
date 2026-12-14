@@ -48,6 +48,7 @@ jobs:
           python3.12 tools/setup_deps.py build
           python3.12 tools/build_cdb.py
           python3.12 tools/package_expansion.py
+          python3.12 tools/pack_publish.py
 
       - name: Run ROES unit and duel tests
         run: python3.12 -m unittest discover -s tests -p "test_*.py" -v
@@ -59,3 +60,6 @@ jobs:
           path: |
             roes/build/dist/roes-expansion.tar.gz
             roes/build/dist/roes-expansion.sha256
+            roes/build/pack/lucas-buckley__roes-pack.tar.gz
+            roes/build/pack/lucas-buckley__roes-pack.sha256
+            roes/build/pack/pack.json
