@@ -1,0 +1,108 @@
+name: Studio CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+    branches: [master]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: studio-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  platform-tests-linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: studio/web/package-lock.json
+
+      - name: Install native build dependencies for headless ocgcore
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake ninja-build libsqlite3-dev
+
+      - name: Cache pinned upstream dependencies
+        uses: actions/cache@v4
+        with:
+          path: roes/vendor
+          key: roes-vendor-${{ hashFiles('roes/deps/pins.json') }}
+
+      - name: Setup and build headless ocgcore bridge and ROES CDB
+        working-directory: roes
+        run: |
+          python3.12 tools/setup_deps.py setup --skip-client
+          python3.12 tools/setup_deps.py build
+          python3.12 tools/build_cdb.py
+          python3.12 tools/pack_publish.py
+
+      - name: Build Studio web frontend
+        working-directory: studio/web
+        run: |
+          npm ci
+          npm run build
+
+      - name: Run ROES unit and duel tests
+        working-directory: roes
+        run: python3.12 -m unittest discover -s tests -p "test_*.py" -v
+
+      - name: Run EDOPro Custom Studio test suite
+        run: python3.12 -m unittest discover -s studio/tests -p "test_*.py" -v
+
+  client-build-linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository with submodules
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install EDOPro Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            meson ninja-build pkg-config cmake \
+            libfreetype6-dev libgit2-dev libevent-dev nlohmann-json3-dev \
+            libcurl4-openssl-dev libsqlite3-dev libfmt-dev \
+            zlib1g-dev libbz2-dev libpng-dev libjpeg-dev \
+            libgl-dev libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev libxxf86vm-dev
+
+      - name: Configure and compile EDOPro Linux client
+        run: |
+          meson setup build-linux -Dbuildtype=release
+          ninja -C build-linux
+
+  client-build-macos:
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository with submodules
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install Homebrew dependencies
+        run: brew install meson pkgconf libgit2 libevent nlohmann-json freetype sqlite fmt curl libpng jpeg-turbo
+
+      - name: Configure and compile EDOPro macOS client with WKWebView Studio
+        run: |
+          export PKG_CONFIG_PATH="/opt/homebrew/lib/pkgconfig:/opt/homebrew/opt/libgit2/lib/pkgconfig:/opt/homebrew/opt/libevent/lib/pkgconfig:/opt/homebrew/opt/freetype/lib/pkgconfig:/opt/homebrew/opt/sqlite/lib/pkgconfig:/opt/homebrew/opt/curl/lib/pkgconfig:${PKG_CONFIG_PATH:-}"
+          meson setup build-macos -Dbuildtype=release -Dsound=miniaudio
+          ninja -C build-macos

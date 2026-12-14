@@ -1,6 +1,6 @@
-> **Fork notice — Rocks of the Eternal Shore (ROES)**
-> This repository forks `edo9300/edopro` to host and test a custom 9-card expansion (**ROES**) under [`roes/`](roes/README.md).
-> See [`FORK_CHANGES.md`](FORK_CHANGES.md) for a summary of everything added on top of upstream EDOPro.
+> **Fork notice — EDOPro Custom Studio & ROES**
+> This repository forks `edo9300/edopro` with **EDOPro Custom Studio** ([`studio/`](studio/README.md))—a built-in visual card/effect studio, startup pack auto-sync, match-scoped custom card trust & replay snapshots, and zero-upkeep room codes—alongside **Rocks of the Eternal Shore (ROES)** ([`roes/`](roes/README.md)) as the flagship custom card pack.
+> See [`FORK_CHANGES.md`](FORK_CHANGES.md) for a full summary of changes from upstream EDOPro.
 
 ---
 

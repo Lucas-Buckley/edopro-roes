@@ -1,19 +1,28 @@
 # Changes from Upstream `edo9300/edopro`
 
-This fork tracks upstream `edo9300/edopro` with the **Rocks of the Eternal Shore (ROES)** custom-card expansion, build/packaging tools, and an automated `ygopro-core` integration test suite added on top.
+This fork extends upstream `edo9300/edopro` with **EDOPro Custom Studio** (`studio/` + `gframe/` client integrations) and keeps **Rocks of the Eternal Shore (`roes/`)** as the built-in flagship custom card pack.
 
-## Upstream Code Unmodified
+## Summary of Differences from Upstream
 
-- The upstream C++ EDOPro client (`gframe/`, `sfAudio/`, `meson.build`, `premake5.lua`, configs, textures, sounds, and launcher files) is untouched so upstream merges stay clean and binary compatibility with standard EDOPro clients is preserved.
-- Card image `.png` assets and compiled binary databases (`roes.cdb`) are not committed to Git; `roes.cdb` is generated deterministically from `roes/data/roes_manifest.json` during build/CI, and card images can be imported locally via `roes/tools/import_art.py`.
+1. **`studio/` — EDOPro Custom Studio Platform**
+   - **`studio/core/`**: Pack Schema v2 & Mechanics/Block schemas (`schemas.py`), pure-Python RFC 8032 Ed25519 signing + Trust On First Use (TOFU) verification (`crypto_tofu.py`), deterministic creator namespace allocation (1,000-passcode blocks, setcode & counter blocks, `registry.py`), automatic custom race-bit/`!system`/Lua remapping with configurable conflict policy (`remapper.py`), unified pack + incremental artwork sync engine (`sync_engine.py`), match-scoped opponent pack sandbox (`match_cache.py`), and replay-local snapshot archiving (`replay_archive.py`).
+   - **`studio/compiler/`**: Hybrid Scratch + Blender-Node bidirectional YGOPro Lua compiler (`graph_model.py`, `blocks_builtin.py`, `lua_codegen.py`, `lua_parser.py`) and 1-click headless `ygopro-core` verifier (`verifier.py`).
+   - **`studio/publish/`**: Serverless GitHub OAuth Device Flow (`github_auth.py`), tag-less/release pack publishing (`github_release.py`), Friends-Only Private Art Vault (`art_vault.py`), and pure-stdlib `421x614` procedural card frame PNG renderer (`card_renderer.py`).
+   - **`studio/net/`**: Zero-upkeep UPnP/NAT-PMP port forwarding (`upnp.py`) and layered Tailscale/Cloudflare Quick-Tunnel/LAN room discovery + `EDOPRO-ROOM-...` invite codes (`room_host.py`).
+   - **`studio/cli.py` & `studio/server.py`**: Shared `StudioService`, loopback CSRF-guarded HTTP+JSON API, and comprehensive `--json`/human CLI.
+   - **`studio/web/`**: React + TypeScript + Vite Studio frontend (Custom Packs, Friends & Trust, Host/Join Room, Hybrid Visual+Lua Effect Editor, Card/Pack Creator, Mechanics Workshop, and GitHub Publisher).
+   - **`studio/tests/`**: End-to-end automated unit & integration tests covering namespaces, remapping, Ed25519 TOFU, visual<->Lua<->`ocgcore` verification, incremental artwork, match-temp/replays, server/CLI parity, and room codes.
 
-## Additions in This Fork
+2. **`gframe/` — Client Integrations**
+   - `studio_bridge.h` / `studio_bridge.cpp`: Asynchronous startup auto-sync, pack/replay/match-temp helpers, and local Studio server process management.
+   - `studio_webview.h` + `OSX/studio_webview_osx.mm` (`WKWebView`), `studio_webview_win.cpp`, `studio_webview_linux.cpp`: Native embedded Studio host opened via **Custom Card Studio** on the Main Menu.
+   - `match_trust_ui.h` / `match_trust_ui.cpp`: In-lobby custom-pack handshake, plain-English opponent trust modal, match-temp DB/script/pic isolation & post-match purge, and replay-local `.custom_cards.tar.gz` card loading.
+   - Minimal hooks in `game.{h,cpp}`, `menu_handler.{h,cpp}`, `event_handler.cpp`, `data_manager.{h,cpp}`, `image_manager.{h,cpp}`, `duelclient.cpp`, `replay_mode.cpp`, and `meson.build` adding live texture invalidation (`InvalidateCardTextures`), startup sync banners, and the clickable Card Info Creator/Subscribe row.
 
-- **`roes/` — Custom Card Expansion, Pack Sharing & Tooling**
-  - `roes/scripts/` — Lua implementations for all 9 custom cards (`c990400001.lua`–`c990400009.lua`) and shared mechanics libraries (`roes_constants.lua`, `roes_lib.lua`, `roes_mantle.lua`), covering custom *Seal*, *Transcendent*, *Undying*, *Ascension*, *Apocalyptic Mantle*, and *Plague Counter* rules.
-  - `roes/data/roes_manifest.json` & `roes/data/decks/` — Canonical card definitions, creator metadata, UI prompt strings, and validated sample `.ydk` playtest decks (`roes_playtest_3omen.ydk`, `roes_opponent_benchmark.ydk`).
-  - `roes/tools/` — Scripts to fetch pinned upstream dependencies (`setup_deps.py`), compile `roes.cdb` / `strings.conf` / `roes.lflist.conf` with Card Info creator/source attribution (`build_cdb.py`, `manifest_check.py`), manage cross-pack namespaces and collision checks (`pack_registry.py`), publish native EDOPro pack archives (`pack_publish.py`, `package_expansion.py`), serve private packs and card artwork over HTTP (`serve_pack.py`), manage Friend-ID pack subscriptions via `config/user_configs.json` (`pack_manager.py`), install/roll back safely on macOS (`install_expansion.py`), validate `.ydk` decks (`validate_deck.py`), import local artwork (`import_art.py`), and verify two isolated clients over loopback TCP (`dual_client_smoke.py`).
-  - `roes/driver/` & `roes/tests/` — Lightweight C++ bridge (`ocg_bridge.cpp`), Python duel runner (`duel_runner.py`), and `unittest` suites testing card mechanics, custom rulings, Card Info creator attribution, cross-pack collision detection, pack publishing/subscription/HTTP artwork serving, multi-creator dual-pack duels, and multi-client sync against real `ygopro-core`.
-  - `roes/docs/` — Card text reference ([card-text.md](roes/docs/card-text.md)), custom rulings guide ([rulings.md](roes/docs/rulings.md)), custom pack & friend sharing guide ([custom-packs.md](roes/docs/custom-packs.md)), and macOS setup instructions ([install-macos.md](roes/docs/install-macos.md)).
-- **`.github/workflows/roes-ci.yml`** — Linux CI workflow building headless `ocgcore`, compiling `roes.cdb`, packaging `roes-expansion.tar.gz` and the `lucas-buckley__roes` pack bundle, and running the full `roes/tests` suite on pushes and pull requests.
-- **`.gitignore` & `README.md`** — Ignores generated `roes/build/`, `roes/vendor/`, and `roes/local/` outputs and adds a top-level fork notice linking here.
+3. **`roes/` — Flagship Custom Expansion**
+   - 9-card custom archetype (`ROES-EN001`–`ROES-EN009`) with deterministic CDB builder (`build_cdb.py`), Card Info creator attribution, Pack v2 publisher (`pack_publish.py`), declarative mechanics (`roes/mechanics.json`), 4 publishable custom effect blocks (`roes/blocks/`), private artwork HTTP helper (`serve_pack.py`), legacy compatibility tools, and 67 `ygopro-core` automated tests.
+
+4. **CI & Release Workflows (`.github/workflows/`)**
+   - `roes-ci.yml`: Linux verification & artifact build for the ROES expansion.
+   - `studio-ci.yml`: Full Linux `roes/tests` + `studio/tests` + Vite frontend build + cross-platform C++ Meson build verification on both Ubuntu Linux and macOS.
+   - `release-pack.yml`: Tag-triggered GitHub Release workflow publishing `pack.json`, tarballs, and SHA-256 checksums.

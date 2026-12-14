@@ -1,0 +1,59 @@
+name: Release Custom Pack & Client
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: "Release tag to create or update"
+        required: true
+        default: "v1.0.0"
+
+permissions:
+  contents: write
+
+jobs:
+  build-release-assets:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake ninja-build libsqlite3-dev
+
+      - name: Build ROES pack bundle and release descriptor
+        working-directory: roes
+        run: |
+          python3.12 tools/setup_deps.py setup --skip-client
+          python3.12 tools/setup_deps.py build
+          python3.12 tools/build_cdb.py
+          python3.12 tools/package_expansion.py
+          python3.12 tools/pack_publish.py
+
+      - name: Publish assets to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ github.event.inputs.tag_name }}"
+          fi
+          gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1 || \
+            gh release create "$TAG" --repo "${{ github.repository }}" --title "EDOPro Custom Studio $TAG" --notes "Automated pack and expansion bundle release."
+          gh release upload "$TAG" --clobber --repo "${{ github.repository }}" \
+            roes/build/pack/pack.json \
+            roes/build/pack/lucas-buckley__roes-pack.tar.gz \
+            roes/build/pack/lucas-buckley__roes-pack.sha256 \
+            roes/build/dist/roes-expansion.tar.gz \
+            roes/build/dist/roes-expansion.sha256

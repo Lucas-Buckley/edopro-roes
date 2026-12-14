@@ -53,5 +53,11 @@ NotoSansJP-Regular.otf
 roes/vendor/
 roes/build/
 roes/local/
+
+# EDOPro Custom Studio local/build artifacts
+studio/build/
+studio/local/
+studio/web/node_modules/
+studio/web/dist/
 **/__pycache__/
 *.pyc
