@@ -67,14 +67,80 @@ def encode_level(card: dict[str, Any]) -> int:
     return lvl
 
 
-def format_desc(card: dict[str, Any]) -> str:
+def format_attribution_footer(card: dict[str, Any], creator: dict[str, Any] | None = None) -> str:
+    """Format a Card Info footer displaying the creator ID, pack ID, and source URL."""
+    base = dict(creator or {})
+    override = card.get("creator")
+    if isinstance(override, dict):
+        base.update({k: v for k, v in override.items() if v})
+
+    creator_id = (base.get("creator_id") or "").strip()
+    pack_id = (base.get("pack_id") or "").strip()
+    source_url = (base.get("source_url") or "").strip()
+
+    lines: list[str] = []
+    if creator_id:
+        header = f"[Creator: {creator_id}"
+        if pack_id:
+            header += f" | Pack: {pack_id}"
+        header += "]"
+        lines.append(header)
+    if source_url:
+        lines.append(f"[Source: {source_url}]")
+    return "\r\n".join(lines)
+
+
+def format_desc(card: dict[str, Any], creator: dict[str, Any] | None = None) -> str:
     label = card.get("custom_type_label")
     prefix = f"{label}\r\n" if label else ""
     if "pendulum_effect" in card and "monster_effect" in card:
         p = card["pendulum_effect"].replace("\n", "\r\n")
         m = card["monster_effect"].replace("\n", "\r\n")
-        return f"{prefix}[ Pendulum Effect ]\r\n{p}\r\n----------------------------------------\r\n[ Monster Effect ]\r\n{m}"
-    return prefix + card["effect_text"].replace("\n", "\r\n")
+        body = f"{prefix}[ Pendulum Effect ]\r\n{p}\r\n----------------------------------------\r\n[ Monster Effect ]\r\n{m}"
+    else:
+        body = prefix + card["effect_text"].replace("\n", "\r\n")
+    footer = format_attribution_footer(card, creator)
+    if footer:
+        return f"{body}\r\n\r\n{footer}"
+    return body
+
+
+def stamp_cdb_attribution(
+    cdb_path: Path,
+    creator_id: str,
+    pack_id: str | None = None,
+    source_url: str | None = None,
+) -> int:
+    """Append creator/source attribution to any unattributed card rows in an existing CDB."""
+    footer = format_attribution_footer(
+        {},
+        {
+            "creator_id": creator_id,
+            "pack_id": pack_id or "",
+            "source_url": source_url or "",
+        },
+    )
+    if not footer:
+        return 0
+
+    updated = 0
+    conn = sqlite3.connect(cdb_path)
+    try:
+        rows = conn.execute("SELECT id, desc FROM texts ORDER BY id").fetchall()
+        for cid, raw_desc in rows:
+            desc = raw_desc or ""
+            has_creator = "[Creator:" in desc
+            has_source = (not source_url) or ("[Source:" in desc)
+            if has_creator and has_source:
+                continue
+            new_desc = f"{desc}\r\n\r\n{footer}" if desc else footer
+            conn.execute("UPDATE texts SET desc = ? WHERE id = ?", (new_desc, cid))
+            updated += 1
+        if updated:
+            conn.commit()
+    finally:
+        conn.close()
+    return updated
 
 
 def build_cdb(manifest: dict[str, Any], out_cdb: Path) -> str:
@@ -88,6 +154,7 @@ def build_cdb(manifest: dict[str, Any], out_cdb: Path) -> str:
         conn.execute("PRAGMA page_size = 4096;")
         conn.executescript(SCHEMA_SQL)
 
+        creator = manifest.get("creator")
         cards = sorted(manifest["cards"], key=lambda c: int(c["passcode"]))
         for card in cards:
             conn.execute(
@@ -113,7 +180,7 @@ def build_cdb(manifest: dict[str, Any], out_cdb: Path) -> str:
                 "INSERT INTO texts (id, name, desc, str1, str2, str3, str4, str5, str6, str7, str8, "
                 "str9, str10, str11, str12, str13, str14, str15, str16) "
                 "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (int(card["passcode"]), card["name"], format_desc(card), *strs),
+                (int(card["passcode"]), card["name"], format_desc(card, creator), *strs),
             )
         conn.commit()
     finally:

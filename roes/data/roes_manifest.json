@@ -2,6 +2,13 @@
   "schema_version": 1,
   "set_title": "Rocks of the Eternal Shore",
   "set_code": "ROES",
+  "creator": {
+    "creator_id": "lucas-buckley",
+    "display_name": "Lucas Buckley",
+    "pack_id": "roes",
+    "pack_version": "1.0.0",
+    "source_url": "https://github.com/Lucas-Buckley/edopro-roes"
+  },
   "constants": {
     "setcode_apocalyptic": 3584,
     "setcode_apocalyptic_hex": "0x0e00",

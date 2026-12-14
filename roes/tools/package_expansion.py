@@ -49,6 +49,7 @@ def collect_bundle_entries(root: Path = ROOT) -> list[tuple[str, bytes]]:
     bundle_meta = {
         "schema_version": 1,
         "set_code": manifest["set_code"],
+        "creator": manifest.get("creator", {}),
         "compat_sha256": compat_digest,
         "files": file_hashes,
     }
