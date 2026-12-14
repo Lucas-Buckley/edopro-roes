@@ -82,7 +82,8 @@ jobs:
             libfreetype6-dev libgit2-dev libevent-dev nlohmann-json3-dev \
             libcurl4-openssl-dev libsqlite3-dev libfmt-dev \
             zlib1g-dev libbz2-dev libpng-dev libjpeg-dev \
-            libgl-dev libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev libxxf86vm-dev
+            libgl-dev libegl-dev libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev libxxf86vm-dev \
+            libwayland-dev libxkbcommon-dev
 
       - name: Configure and compile EDOPro Linux client
         run: |
@@ -99,6 +100,9 @@ jobs:
           submodules: recursive
 
       - name: Install Homebrew dependencies
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
         run: brew install meson pkgconf libgit2 libevent nlohmann-json freetype sqlite fmt curl libpng jpeg-turbo
 
       - name: Configure and compile EDOPro macOS client with WKWebView Studio
