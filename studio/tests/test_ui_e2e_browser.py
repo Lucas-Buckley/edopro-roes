@@ -1032,6 +1032,19 @@ class StudioBrowserE2ETests(unittest.TestCase):
                 "Pay 500 LP; draw 1 card.",
                 desc="Card Effect / PSCT",
             )
+            self.assertTrue(
+                bool(
+                    cdp.eval_js(
+                        "Array.from(document.querySelectorAll('label.field-label')).some("
+                        "l => (l.innerText || '').trim() === 'Monster Type')"
+                    )
+                ),
+                "Card Creator form should label monster types as 'Monster Type'",
+            )
+            self.assertFalse(
+                "Monster Race" in str(cdp.eval_js("document.body.innerText")),
+                "User-facing UI must not call monster types 'Monster Race'",
+            )
             swept_card_form = cdp.assert_all_visible_inputs_editable("Card Creator form")
             self.assertGreaterEqual(swept_card_form, 6)
 
@@ -1045,6 +1058,25 @@ class StudioBrowserE2ETests(unittest.TestCase):
                 "b => (b.innerText || '').includes('UI Chronos Dragon'))",
                 desc="UI Chronos Dragon created and listed",
             )
+
+            # Check Mechanics & Definitions tab separation and Monster Type terminology
+            cdp.click_element(
+                _find_button_by_text("Mechanics & Definitions"),
+                desc="Mechanics & Definitions tab",
+            )
+            cdp.wait_js(
+                "document.body.innerText.includes('Custom Monster Types (Bit') && "
+                "document.body.innerText.includes('Custom Keywords (Off-Card Rules)')",
+                desc="Mechanics & Definitions panel loaded",
+            )
+            mech_text = str(cdp.eval_js("document.body.innerText"))
+            self.assertIn("Custom Card Abilities & Sub-Properties", mech_text)
+            self.assertIn("Pack Definitions", mech_text)
+            self.assertIn("Custom Monster Types", mech_text)
+            self.assertNotIn("Monster Race", mech_text)
+            self.assertNotIn("Custom Monster Races", mech_text)
+            swept_mech = cdp.assert_all_visible_inputs_editable("Mechanics & Definitions panel")
+            self.assertGreaterEqual(swept_mech, 12)
 
             # Check Dual Auth UI inputs in Test & Publish tab
             cdp.click_element(

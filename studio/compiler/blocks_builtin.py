@@ -1916,7 +1916,7 @@ BUILTIN_BLOCKS: tuple[BlockDefinition, ...] = (
         ),
         defaults={"effect_code": "EFFECT_CHANGE_ATTRIBUTE", "value": "ATTRIBUTE_DARK", "target": "e:GetHandler()"},
         psct_template="it becomes {value} until the end of this turn",
-        description="Changes a monster's Attribute or Type (Race).",
+        description="Changes a monster's Attribute or Monster Type.",
     ),
     # --- Negation & Combat Actions ---
     _b(
@@ -2467,7 +2467,7 @@ BUILTIN_BLOCKS: tuple[BlockDefinition, ...] = (
             "combinator": "and",
         },
         psct_template="matching card",
-        description="Multi-clause Blender-style card filter combining type, attribute, race, archetype, level/ATK bounds, position, and boolean logic.",
+        description="Multi-clause Blender-style card filter combining card type, attribute, Monster Type, archetype, level/ATK bounds, position, and boolean logic.",
     ),
     _b(
         "filter_is_type",

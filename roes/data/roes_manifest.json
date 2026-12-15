@@ -48,13 +48,13 @@
       "category": 0,
       "functional_classes": [],
       "strings": [
-        "Prepare for Ascension (allow SHIP/Eson to seal this card)",
+        "Allow SHIP/Eson to seal this card this turn",
         "Add \"Apocalypse\" and/or \"SHIP\" to hand",
         "Add both \"Apocalypse\" and \"SHIP\"",
         "Add \"Apocalypse\" only",
         "Add \"SHIP\" only",
         "Special Summon \"Apocalypse\" from your hand?",
-        "Prepared for Ascension this turn"
+        "SHIP/Eson seal redirect active this turn"
       ],
       "effect_text": "Can only be in Attack Position.\n\nIf either Extra Deck contains a face-up \"Eson the Searcher\" (Quick Effect): You can apply this effect this turn while you control \"SHIP\". You can activate either card's effect that seals a monster, even if you do not control \"Apocalypse\", but must seal this card. If either effect seals this card, you can add this additional effect to it at resolution.\n\n\u25cf Also, after that, the player who added this effect can Special Summon 1 \"Apocalypse\" from their hand.\n\nIf this card is Normal or Special Summoned: You can add 1 \"Apocalypse\" from your Deck and/or 1 \"SHIP\" from your Deck, GY or banishment to your hand. You can only use each effect of \"En Sabah Nur\" once per turn."
     },

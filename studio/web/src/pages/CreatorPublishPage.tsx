@@ -387,7 +387,7 @@ export function CreatorPublishPage(props: {
           </h1>
           <p className="page-subtitle">
             Author custom Yu-Gi-Oh! cards, import drag-and-drop PNG/JPG art or
-            copyright-safe frames, define custom Races &amp; Mechanics, verify
+            copyright-safe frames, define custom Monster Types &amp; Mechanics, verify
             in <span className="mono">ocgcore</span>, and publish 1-click to
             GitHub Releases.
           </p>
@@ -509,7 +509,7 @@ export function CreatorPublishPage(props: {
                 onClick={() => setSubView("mechanics")}
               >
                 <Cpu size={14} />
-                <span>Custom Mechanics</span>
+                <span>Mechanics &amp; Definitions</span>
               </button>
               <button
                 type="button"

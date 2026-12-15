@@ -1280,7 +1280,7 @@ export function CardFormEditor({
                 </div>
 
                 <div className="field-group">
-                  <label className="field-label">Monster Race</label>
+                  <label className="field-label">Monster Type</label>
                   <select
                     className="select"
                     value={draft.race}
@@ -1449,7 +1449,7 @@ export function CardFormEditor({
                 }}
               >
                 <Sparkles size={14} color="var(--accent-amber)" />
-                <span>Custom Mechanics, Subtypes &amp; Setcodes</span>
+                <span>Custom Abilities, Subtypes &amp; Archetype Setcodes</span>
               </span>
               <span className="mono" style={{ fontSize: 11, color: "var(--text-muted)" }}>
                 Setcode: {formatSetcodeHex(draft.setcode)}

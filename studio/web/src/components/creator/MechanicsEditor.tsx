@@ -239,12 +239,14 @@ export function MechanicsEditor({
       onMechanicsSaved(res.mechanics);
       onToast(
         "success",
-        "Saved custom mechanics! Card editor dropdowns & pills updated."
+        "Saved mechanics & pack definitions! Card editor dropdowns & pills updated."
       );
     } catch (err) {
       onToast(
         "error",
-        err instanceof Error ? err.message : "Failed to save custom mechanics"
+        err instanceof Error
+          ? err.message
+          : "Failed to save mechanics & pack definitions"
       );
     } finally {
       setSaving(false);
@@ -304,7 +306,7 @@ export function MechanicsEditor({
   const addCustomRace = () => {
     const name = newRaceName.trim();
     if (!name) {
-      onToast("error", "Enter a custom Monster Race name (e.g. Celestial).");
+      onToast("error", "Enter a custom Monster Type name (e.g. Celestial).");
       return;
     }
     const info = raceBitToValues(effectiveRaceBit);
@@ -316,7 +318,7 @@ export function MechanicsEditor({
       value: info.value,
       summary:
         newRaceSummary.trim() ||
-        `Custom monster race (bit ${info.bit}, !system ${info.system_id} ${name}).`,
+        `Custom Monster Type (bit ${info.bit}, !system ${info.system_id} ${name}).`,
     };
     setDraft((prev) => ({
       ...prev,
@@ -434,11 +436,13 @@ export function MechanicsEditor({
           <Cpu size={17} color="var(--accent-cyan)" />
           <div>
             <div style={{ fontWeight: 600, fontSize: 14 }}>
-              Custom Mechanics Workshop
+              Mechanics &amp; Pack Definitions
             </div>
             <div style={{ fontSize: 12, color: "var(--text-secondary)" }}>
-              Define custom Types, Races (bit ≥ 30), Counters, Setcodes, and
-              Keywords. Saving immediately updates Card Editor fields.
+              Define off-card Custom Mechanics (keywords, abilities, and
+              sub-properties shown in Card Info&apos;s Mechanics tab) separately
+              from standard EDOPro Pack Definitions (Monster Types, Setcodes, and
+              Counters).
             </div>
           </div>
         </div>
@@ -459,17 +463,31 @@ export function MechanicsEditor({
             ) : (
               <Save size={14} />
             )}
-            <span>{saving ? "Saving..." : "Save Custom Mechanics"}</span>
+            <span>{saving ? "Saving..." : "Save Mechanics & Definitions"}</span>
           </button>
         </div>
       </div>
 
-      {/* 1. Custom Types & Subtypes */}
+      <div className="callout callout-cyan">
+        <BookOpen size={16} style={{ flexShrink: 0 }} />
+        <div style={{ fontSize: 12.5 }}>
+          <strong>Custom Mechanics (Off-Card Rules Only):</strong> Entries under{" "}
+          <em>Custom Card Abilities &amp; Sub-Properties</em> and{" "}
+          <em>Custom Keywords</em> appear in a card&apos;s in-game{" "}
+          <strong>Mechanics</strong> tab when referenced on that card and given an
+          off-card rule explanation.{" "}
+          <strong>Monster Types, Archetype Setcodes, and Counters</strong> live
+          below in <em>Pack Definitions</em> and are never shown as Custom
+          Mechanics.
+        </div>
+      </div>
+
+      {/* 1. Custom Abilities & Sub-Properties */}
       <section className="panel">
         <div className="panel-header">
           <h3 className="panel-title">
             <Sparkles size={16} color="var(--accent-amber)" />
-            <span>Custom Types &amp; Functional Classes</span>
+            <span>Custom Card Abilities &amp; Sub-Properties (Custom Mechanics)</span>
             <span className="badge">{draft.custom_types.length}</span>
           </h3>
         </div>
@@ -617,12 +635,149 @@ export function MechanicsEditor({
         </div>
       </section>
 
-      {/* 2. Custom Monster Races (bit >= 30) */}
+      {/* 2. Custom Keywords (Off-Card Rules) & Generated strings.conf Preview */}
+      <div className="grid-2">
+        <section className="panel">
+          <div className="panel-header">
+            <h3 className="panel-title">
+              <BookOpen size={16} color="var(--accent-cyan)" />
+              <span>Custom Keywords (Off-Card Rules)</span>
+              <span className="badge">{draft.keywords.length}</span>
+            </h3>
+          </div>
+
+          {draft.keywords.length > 0 ? (
+            <div className="list-stack" style={{ marginBottom: 12 }}>
+              {draft.keywords.map((item, idx) => (
+                <div key={`${String(item.name)}-${idx}`} className="list-row">
+                  <div style={{ flex: "1 1 200px" }}>
+                    <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                      <strong>{String(item.name || "")}</strong>
+                      {item.helper_call ? (
+                        <span className="badge mono">{String(item.helper_call)}</span>
+                      ) : null}
+                    </div>
+                    {item.summary ? (
+                      <div style={{ fontSize: 11.5, color: "var(--text-secondary)", marginTop: 3 }}>
+                        {String(item.summary)}
+                      </div>
+                    ) : null}
+                  </div>
+                  <button
+                    type="button"
+                    className="btn btn-danger btn-sm"
+                    onClick={() => removeItem("keywords", idx)}
+                  >
+                    <Trash2 size={13} />
+                  </button>
+                </div>
+              ))}
+            </div>
+          ) : null}
+
+          <div
+            style={{
+              display: "flex",
+              flexDirection: "column",
+              gap: 9,
+              padding: 12,
+              borderRadius: "var(--radius-md)",
+              background: "var(--bg-elevated)",
+              border: "1px solid var(--border-subtle)",
+            }}
+          >
+            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 8 }}>
+              <input
+                type="text"
+                className="input"
+                value={newKeywordName}
+                onChange={(e) => setNewKeywordName(e.target.value)}
+                placeholder="Keyword (e.g. Seal)"
+              />
+              <input
+                type="text"
+                className="input mono"
+                value={newKeywordHelper}
+                onChange={(e) => setNewKeywordHelper(e.target.value)}
+                placeholder="Helper .lua"
+              />
+              <input
+                type="text"
+                className="input mono"
+                value={newKeywordCall}
+                onChange={(e) => setNewKeywordCall(e.target.value)}
+                placeholder="Helper fn"
+              />
+            </div>
+            <div className="inline-form">
+              <input
+                type="text"
+                className="input input-grow"
+                value={newKeywordSummary}
+                onChange={(e) => setNewKeywordSummary(e.target.value)}
+                placeholder="Off-card rules text for this keyword..."
+              />
+              <button
+                type="button"
+                className="btn btn-cyan btn-sm"
+                onClick={addKeyword}
+              >
+                <Plus size={13} />
+                <span>Add Keyword</span>
+              </button>
+            </div>
+          </div>
+        </section>
+
+        <section className="panel" style={{ marginTop: 0 }}>
+          <div className="panel-header">
+            <h3 className="panel-title">
+              <Cpu size={16} color="var(--accent-emerald)" />
+              <span>Generated strings.conf Preview</span>
+            </h3>
+          </div>
+          <p style={{ marginTop: 0, fontSize: 12, color: "var(--text-secondary)" }}>
+            Automatically compiled into your pack&apos;s <span className="mono">strings.conf</span> on
+            Build, Local Refresh, and GitHub Release.
+          </p>
+          <pre
+            className="mono"
+            style={{
+              margin: 0,
+              padding: 12,
+              borderRadius: "var(--radius-sm)",
+              background: "var(--bg-input)",
+              border: "1px solid var(--border-subtle)",
+              fontSize: 12,
+              color: "var(--accent-cyan)",
+              minHeight: 110,
+              overflowX: "auto",
+            }}
+          >
+            {stringsConfPreview.length > 0
+              ? `# EDOPro Custom Studio generated strings\n${stringsConfPreview.join("\n")}`
+              : "# No custom Monster Types, setcodes, or counters defined yet."}
+          </pre>
+        </section>
+      </div>
+
+      <div style={{ marginTop: 4 }}>
+        <h2 style={{ margin: "0 0 4px", fontSize: 15, fontWeight: 600 }}>
+          Pack Definitions (strings.conf &amp; Card Editor Identifiers)
+        </h2>
+        <p style={{ margin: 0, fontSize: 12.5, color: "var(--text-secondary)" }}>
+          Standard Yu-Gi-Oh!/EDOPro identifiers used by cards and filters — these do
+          not define off-card rules and are not listed in the in-game Custom
+          Mechanics section.
+        </p>
+      </div>
+
+      {/* 3. Custom Monster Types (bit >= 30) */}
       <section className="panel">
         <div className="panel-header">
           <h3 className="panel-title">
             <Cpu size={16} color="var(--accent-cyan)" />
-            <span>Custom Monster Races (Bit ≥ 30)</span>
+            <span>Custom Monster Types (Bit ≥ 30)</span>
             <span className="badge">{draft.custom_races.length}</span>
           </h3>
           <span className="badge badge-cyan mono">
@@ -640,7 +795,7 @@ export function MechanicsEditor({
                 <div key={`${String(item.name)}-${idx}`} className="list-row">
                   <div style={{ flex: "1 1 320px" }}>
                     <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                      <strong>{String(item.name || "Custom Race")}</strong>
+                      <strong>{String(item.name || "Custom Monster Type")}</strong>
                       <span className="badge badge-cyan mono">Bit {bit}</span>
                       <span className="badge badge-emerald mono">
                         !system {sysId}
@@ -680,7 +835,7 @@ export function MechanicsEditor({
           }}
         >
           <div className="field-group">
-            <label className="field-label">Race Name</label>
+            <label className="field-label">Monster Type Name</label>
             <input
               type="text"
               className="input"
@@ -691,7 +846,7 @@ export function MechanicsEditor({
           </div>
           <div className="field-group">
             <label className="field-label">
-              Race Bit (30–52, auto {suggestedRaceBit})
+              Monster Type Bit (30–52, auto {suggestedRaceBit})
             </label>
             <input
               type="number"
@@ -712,14 +867,14 @@ export function MechanicsEditor({
             </div>
           </div>
           <div className="field-group" style={{ gridColumn: "1 / -1" }}>
-            <label className="field-label">Description (optional)</label>
+            <label className="field-label">Note (optional)</label>
             <div className="inline-form">
               <input
                 type="text"
                 className="input input-grow"
                 value={newRaceSummary}
                 onChange={(e) => setNewRaceSummary(e.target.value)}
-                placeholder={`Custom monster race (bit ${racePreview.bit}, !system ${racePreview.system_id})`}
+                placeholder={`Custom Monster Type (bit ${racePreview.bit}, !system ${racePreview.system_id})`}
               />
               <button
                 type="button"
@@ -727,21 +882,21 @@ export function MechanicsEditor({
                 onClick={addCustomRace}
               >
                 <Plus size={14} />
-                <span>Add Custom Race</span>
+                <span>Add Monster Type</span>
               </button>
             </div>
           </div>
         </div>
       </section>
 
-      {/* 3. Custom Setcodes & Counters side-by-side */}
+      {/* 4. Archetypes / Setcodes & Custom Counters side-by-side */}
       <div className="grid-2">
         {/* Custom Setcodes */}
         <section className="panel">
           <div className="panel-header">
             <h3 className="panel-title">
               <Tag size={16} color="var(--accent-amber)" />
-              <span>Custom Setcodes</span>
+              <span>Archetypes &amp; Setcodes</span>
               <span className="badge">{draft.custom_setcodes.length}</span>
             </h3>
             {setcodeBlock ? (
@@ -916,7 +1071,7 @@ export function MechanicsEditor({
                 className="input input-grow"
                 value={newCounterSummary}
                 onChange={(e) => setNewCounterSummary(e.target.value)}
-                placeholder="Describe counter behavior..."
+                placeholder="Optional counter note..."
               />
               <button
                 type="button"
@@ -928,132 +1083,6 @@ export function MechanicsEditor({
               </button>
             </div>
           </div>
-        </section>
-      </div>
-
-      {/* 4. Keywords & Generated strings.conf Preview */}
-      <div className="grid-2">
-        <section className="panel">
-          <div className="panel-header">
-            <h3 className="panel-title">
-              <BookOpen size={16} color="var(--accent-cyan)" />
-              <span>Custom Keywords</span>
-              <span className="badge">{draft.keywords.length}</span>
-            </h3>
-          </div>
-
-          {draft.keywords.length > 0 ? (
-            <div className="list-stack" style={{ marginBottom: 12 }}>
-              {draft.keywords.map((item, idx) => (
-                <div key={`${String(item.name)}-${idx}`} className="list-row">
-                  <div style={{ flex: "1 1 200px" }}>
-                    <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                      <strong>{String(item.name || "")}</strong>
-                      {item.helper_call ? (
-                        <span className="badge mono">{String(item.helper_call)}</span>
-                      ) : null}
-                    </div>
-                    {item.summary ? (
-                      <div style={{ fontSize: 11.5, color: "var(--text-secondary)", marginTop: 3 }}>
-                        {String(item.summary)}
-                      </div>
-                    ) : null}
-                  </div>
-                  <button
-                    type="button"
-                    className="btn btn-danger btn-sm"
-                    onClick={() => removeItem("keywords", idx)}
-                  >
-                    <Trash2 size={13} />
-                  </button>
-                </div>
-              ))}
-            </div>
-          ) : null}
-
-          <div
-            style={{
-              display: "flex",
-              flexDirection: "column",
-              gap: 9,
-              padding: 12,
-              borderRadius: "var(--radius-md)",
-              background: "var(--bg-elevated)",
-              border: "1px solid var(--border-subtle)",
-            }}
-          >
-            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 8 }}>
-              <input
-                type="text"
-                className="input"
-                value={newKeywordName}
-                onChange={(e) => setNewKeywordName(e.target.value)}
-                placeholder="Keyword (e.g. Seal)"
-              />
-              <input
-                type="text"
-                className="input mono"
-                value={newKeywordHelper}
-                onChange={(e) => setNewKeywordHelper(e.target.value)}
-                placeholder="Helper .lua"
-              />
-              <input
-                type="text"
-                className="input mono"
-                value={newKeywordCall}
-                onChange={(e) => setNewKeywordCall(e.target.value)}
-                placeholder="Helper fn"
-              />
-            </div>
-            <div className="inline-form">
-              <input
-                type="text"
-                className="input input-grow"
-                value={newKeywordSummary}
-                onChange={(e) => setNewKeywordSummary(e.target.value)}
-                placeholder="Keyword rules text..."
-              />
-              <button
-                type="button"
-                className="btn btn-cyan btn-sm"
-                onClick={addKeyword}
-              >
-                <Plus size={13} />
-                <span>Add Keyword</span>
-              </button>
-            </div>
-          </div>
-        </section>
-
-        <section className="panel" style={{ marginTop: 0 }}>
-          <div className="panel-header">
-            <h3 className="panel-title">
-              <Cpu size={16} color="var(--accent-emerald)" />
-              <span>Generated strings.conf Preview</span>
-            </h3>
-          </div>
-          <p style={{ marginTop: 0, fontSize: 12, color: "var(--text-secondary)" }}>
-            Automatically compiled into your pack&apos;s <span className="mono">strings.conf</span> on
-            Build, Local Refresh, and GitHub Release.
-          </p>
-          <pre
-            className="mono"
-            style={{
-              margin: 0,
-              padding: 12,
-              borderRadius: "var(--radius-sm)",
-              background: "var(--bg-input)",
-              border: "1px solid var(--border-subtle)",
-              fontSize: 12,
-              color: "var(--accent-cyan)",
-              minHeight: 110,
-              overflowX: "auto",
-            }}
-          >
-            {stringsConfPreview.length > 0
-              ? `# EDOPro Custom Studio generated strings\n${stringsConfPreview.join("\n")}`
-              : "# No custom races, setcodes, or counters defined yet."}
-          </pre>
         </section>
       </div>
     </div>

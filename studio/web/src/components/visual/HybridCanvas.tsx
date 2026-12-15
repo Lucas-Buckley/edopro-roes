@@ -226,7 +226,7 @@ const ATTRIBUTE_OPTIONS = [
 ];
 
 const RACE_OPTIONS = [
-  { value: "", label: "Any Type (Race)" },
+  { value: "", label: "Any Monster Type" },
   { value: "RACE_DRAGON", label: "Dragon" },
   { value: "RACE_SPELLCASTER", label: "Spellcaster" },
   { value: "RACE_WARRIOR", label: "Warrior" },
@@ -908,7 +908,7 @@ function FilterPipelineBuilder({
           </label>
 
           <label className="ve-filter-field">
-            <span>Race</span>
+            <span>Monster Type</span>
             <select
               className="ve-pill-select"
               value={fp.race || ""}

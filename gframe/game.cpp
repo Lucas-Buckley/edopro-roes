@@ -3077,7 +3077,7 @@ void Game::ShowCardInfo(uint32_t code, bool resize, imgType type) {
 				stMechanicsHint->setVisible(true);
 			}
 			if(stMechanicsBody) {
-				std::wstring body = epro::format(L"Custom Mechanics & Vocabulary ({})\n", BufferIO::DecodeUTF8(entries.front().pack_key));
+				std::wstring body = epro::format(L"Custom Mechanics ({})\n", BufferIO::DecodeUTF8(entries.front().pack_key));
 				for(const auto& entry : entries) {
 					body += L"\n[";
 					body += BufferIO::DecodeUTF8(entry.name);

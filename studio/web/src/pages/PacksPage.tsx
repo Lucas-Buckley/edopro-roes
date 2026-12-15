@@ -51,7 +51,7 @@ interface PacksPageProps {
 }
 
 const POLICY_OPTIONS: Array<{ value: ConflictPolicy; label: string }> = [
-  { value: "auto_remap", label: "Auto-Remap Custom Races [Recommended]" },
+  { value: "auto_remap", label: "Auto-Remap Custom Monster Types [Recommended]" },
   { value: "prefer_existing", label: "Prefer Existing" },
   { value: "prefer_incoming", label: "Prefer Incoming" },
   { value: "prompt", label: "Ask Every Time" },
@@ -581,7 +581,7 @@ export function PacksPage({
         notify(
           "success",
           packKey ? `No conflicts in ${packKey}` : "No pack conflicts detected",
-          "All custom races, setcodes, counters, and passcodes are clean."
+          "All custom Monster Types, setcodes, counters, and passcodes are clean."
         );
         return;
       }
@@ -710,7 +710,7 @@ export function PacksPage({
           </h1>
           <p className="page-subtitle">
             Subscribe to creators by GitHub handle, repository, or local pack.
-            Signatures, custom race remapping, and EDOPro profile sync are
+            Signatures, custom Monster Type remapping, and EDOPro profile sync are
             managed automatically.
           </p>
         </div>
@@ -984,7 +984,7 @@ export function PacksPage({
                   ))}
                 </select>
                 <span style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
-                  Controls how custom race bits, counters, and setcodes from
+                  Controls how custom Monster Type bits, counters, and setcodes from
                   multiple creators are reconciled during sync.
                 </span>
               </div>
@@ -1518,7 +1518,7 @@ export function PacksPage({
                         {conflictModal.report.remappable_conflicts.length}{" "}
                         remappable ID conflict(s)
                       </strong>{" "}
-                      (custom race bits, system IDs, setcodes, or counters).
+                      (custom Monster Type bits, system IDs, setcodes, or counters).
                     </div>
                   </div>
                 ) : null}

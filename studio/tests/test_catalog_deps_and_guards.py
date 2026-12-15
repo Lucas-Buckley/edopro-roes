@@ -1151,12 +1151,15 @@ class TestCatalogDepsAuthVocabAndGuards(unittest.TestCase):
 
         expected_names = {
             "Seal",
-            "Ascension",
             "Undying",
             "Transcendent",
             "Mantle",
+        }
+        excluded_names = {
+            "Ascension",
             "Celestial",
             "Plague Counter",
+            "Apocalyptic",
         }
         by_name: dict[str, list[dict[str, Any]]] = {}
         for entry in roes_vocab:
@@ -1167,6 +1170,42 @@ class TestCatalogDepsAuthVocabAndGuards(unittest.TestCase):
             for item in by_name[req_name]:
                 self.assertTrue(item["rule_text"], f"Empty rule_text for {req_name!r}")
                 self.assertEqual(item["source_pack"], "lucas-buckley/roes")
+
+        for banned_name in excluded_names:
+            self.assertNotIn(
+                banned_name,
+                by_name,
+                f"Non-mechanic/unreferenced entry {banned_name!r} should not be in extract_mechanics_vocab(roes)",
+            )
+
+        filtered_vocab = extract_mechanics_vocab(
+            {
+                "schema_version": 1,
+                "creator_id": "tester",
+                "pack_id": "semantics",
+                "custom_types": [
+                    {"name": "ValidAbility", "rule_text": "Off-card ability rule."},
+                    {"name": "MissingRule"},
+                ],
+                "custom_races": [
+                    {"name": "Celestial", "bit": 33, "rule_text": "Should still be ignored"},
+                ],
+                "custom_counters": [
+                    {"name": "Plague Counter", "hex": "0x1e00", "rule_text": "Card self-contained"},
+                ],
+                "custom_setcodes": [
+                    {"name": "Apocalyptic", "setcode": "0x0e00", "rule_text": "Archetype only"},
+                ],
+                "keywords": [
+                    {"name": "Seal", "summary": "Banish face-down and lock."},
+                    {"name": "BlankKeyword", "rule_text": "   "},
+                ],
+            }
+        )
+        self.assertEqual(
+            {item["name"] for item in filtered_vocab},
+            {"ValidAbility", "Seal"},
+        )
 
         with tempfile.TemporaryDirectory(prefix="studio_p2_14_vocab_") as tmp:
             root = Path(tmp)

@@ -297,11 +297,8 @@ def validate_block_descriptor(block: dict[str, Any]) -> list[str]:
     return errors
 
 
-_MECHANICS_SECTION_KINDS: dict[str, str] = {
+_MECHANICS_VOCAB_SECTION_KINDS: dict[str, str] = {
     "custom_types": "custom_type",
-    "custom_races": "custom_race",
-    "custom_counters": "custom_counter",
-    "custom_setcodes": "custom_setcode",
     "keywords": "keyword",
 }
 
@@ -335,14 +332,19 @@ def _validate_mechanics_entry_dict(item: dict[str, Any], loc: str) -> list[str]:
 
 
 def extract_mechanics_vocab(mech: dict[str, Any]) -> list[dict[str, Any]]:
-    """Return normalized {name, kind, trigger_terms, rule_text, source_pack} entries."""
+    """Return normalized {name, kind, trigger_terms, rule_text, source_pack} entries.
+
+    Only entries from ``custom_types`` and ``keywords`` that define non-empty
+    off-card rules (``rule_text`` or ``summary``) are included; standard
+    custom Monster Types, counters, and archetype setcodes are excluded.
+    """
     if not isinstance(mech, dict):
         return []
     cid = str(mech.get("creator_id") or "").strip()
     pid = str(mech.get("pack_id") or "").strip()
     default_source = f"{cid}/{pid}" if cid and pid else (pid or cid)
     vocab: list[dict[str, Any]] = []
-    for field, default_kind in _MECHANICS_SECTION_KINDS.items():
+    for field, default_kind in _MECHANICS_VOCAB_SECTION_KINDS.items():
         val = mech.get(field)
         items: list[Any]
         if isinstance(val, list):
@@ -359,6 +361,9 @@ def extract_mechanics_vocab(mech: dict[str, Any]) -> list[dict[str, Any]]:
                 name = str(item.get("name") or "").strip()
                 if not name:
                     continue
+                rule_text = str(item.get("rule_text") or item.get("summary") or "").strip()
+                if not rule_text:
+                    continue
                 raw_terms = item.get("trigger_terms")
                 if raw_terms is None:
                     raw_terms = item.get("match_terms")
@@ -366,7 +371,6 @@ def extract_mechanics_vocab(mech: dict[str, Any]) -> list[dict[str, Any]]:
                     terms = [str(t).strip() for t in raw_terms if isinstance(t, str) and t.strip()]
                 else:
                     terms = [name]
-                rule_text = str(item.get("rule_text") or item.get("summary") or "").strip()
                 kind = str(item.get("kind") or default_kind).strip()
                 source_pack = str(item.get("source_pack") or default_source).strip()
                 vocab.append(
@@ -376,17 +380,6 @@ def extract_mechanics_vocab(mech: dict[str, Any]) -> list[dict[str, Any]]:
                         "trigger_terms": terms or [name],
                         "rule_text": rule_text,
                         "source_pack": source_pack,
-                    }
-                )
-            elif isinstance(item, str) and item.strip():
-                name = item.strip()
-                vocab.append(
-                    {
-                        "name": name,
-                        "kind": default_kind,
-                        "trigger_terms": [name],
-                        "rule_text": "",
-                        "source_pack": default_source,
                     }
                 )
     return vocab

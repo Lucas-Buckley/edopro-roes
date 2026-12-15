@@ -33,8 +33,7 @@
       "rule_text": "Cannot be Normal Summoned/Set or Special Summoned. While face-up in the Extra Deck, it cannot leave the Extra Deck (cannot be returned to hand, shuffled into Deck, sent to GY, or banished), and at most 1 face-up copy of the same Transcendent card name can exist across both Extra Decks.",
       "match_terms": [
         "Transcendent",
-        "Pendulum / Transcendent / Effect",
-        "face-up Extra Deck"
+        "Pendulum / Transcendent / Effect"
       ]
     },
     {
@@ -64,12 +63,7 @@
       "system_id": 2503,
       "hex": "0x200000000",
       "value": 8589934592,
-      "summary": "Custom monster race (bit 33, !system 2503 Celestial).",
-      "rule_text": "Custom monster Type/Race (bit 33, !system 2503 Celestial) used by transcendent ROES entities such as \"Eson the Searcher\".",
-      "match_terms": [
-        "Celestial",
-        "Celestial / Pendulum / Transcendent"
-      ]
+      "summary": "Custom Monster Type (bit 33, !system 2503 Celestial)."
     }
   ],
   "custom_counters": [
@@ -78,12 +72,7 @@
       "counter": "0x1e00",
       "hex": "0x1e00",
       "value": 7680,
-      "summary": "Global counter (0x1e00 / 7680) placed by Apocalyptic Mantle of Pestilence; spreads on effect activation, carries over on material use, and destroys monsters with 5+ Plague Counters during the End Phase.",
-      "rule_text": "Global counter (0x1e00) placed by \"Apocalyptic Mantle of Pestilence\". When a monster with a Plague Counter activates its effect, immediately place 1 Plague Counter on it and its controller's adjacent face-up monsters. Summoned monsters inherit all Plague Counters from their materials. Once per End Phase, destroy all monsters with 5 or more Plague Counters.",
-      "match_terms": [
-        "Plague Counter",
-        "Plague Counters"
-      ]
+      "summary": "Global counter (0x1e00 / 7680) placed by Apocalyptic Mantle of Pestilence."
     }
   ],
   "custom_setcodes": [
@@ -91,44 +80,25 @@
       "name": "Apocalyptic",
       "setcode": "0x0e00",
       "value": 3584,
-      "summary": "Core ROES archetype setcode (0x0e00).",
-      "rule_text": "Core ROES archetype setcode (0x0e00) shared by \"Apocalyptic\" cards and Mantles.",
-      "match_terms": [
-        "Apocalyptic",
-        "\"Apocalyptic\""
-      ]
+      "summary": "Core ROES archetype setcode (0x0e00)."
     },
     {
       "name": "Mantle",
       "setcode": "0x0e01",
       "value": 3585,
-      "summary": "Equip Spell sub-property setcode for Apocalyptic Mantles (0x0e01).",
-      "rule_text": "Equip Spell sub-property setcode (0x0e01) identifying \"Apocalyptic\" Mantle Equip Spells.",
-      "match_terms": [
-        "Mantle",
-        "\"Apocalyptic\" Mantle",
-        "Equip Spell — Mantle"
-      ]
+      "summary": "Equip Spell sub-property setcode for Apocalyptic Mantles (0x0e01)."
     },
     {
       "name": "Undying",
       "setcode": "0x0e02",
       "value": 3586,
-      "summary": "Custom monster functional class setcode for Undying monsters (0x0e02).",
-      "rule_text": "Custom monster functional class setcode (0x0e02) identifying monsters with the Undying Standby Phase return mechanic.",
-      "match_terms": [
-        "Undying"
-      ]
+      "summary": "Custom monster functional class setcode for Undying monsters (0x0e02)."
     },
     {
       "name": "Transcendent",
       "setcode": "0x0e03",
       "value": 3587,
-      "summary": "Custom monster functional class setcode for Transcendent monsters (0x0e03).",
-      "rule_text": "Custom monster functional class setcode (0x0e03) identifying Extra Deck-locked Transcendent monsters.",
-      "match_terms": [
-        "Transcendent"
-      ]
+      "summary": "Custom monster functional class setcode for Transcendent monsters (0x0e03)."
     }
   ],
   "keywords": [
@@ -143,22 +113,6 @@
         "sealed",
         "Seals",
         "Seal"
-      ]
-    },
-    {
-      "name": "Ascension",
-      "helper_module": "roes_lib.lua",
-      "helper_calls": [
-        "ROES.PrepareNur",
-        "ROES.ResolveAscensions"
-      ],
-      "summary": "Quick Effect preparation of \"En Sabah Nur\" while controlling \"SHIP\", redirecting \"SHIP\" or \"Eson the Searcher\" Seal costs/requirements to \"En Sabah Nur\" even without \"Apocalypse\", and chaining an optional Special Summon of \"Apocalypse\" from the hand at resolution.",
-      "rule_text": "Quick Effect of \"En Sabah Nur\" while either Extra Deck contains a face-up \"Eson the Searcher\" and you control \"SHIP\": this turn while you control \"SHIP\", you can activate \"SHIP\" or \"Eson the Searcher\" effects that seal a monster even without controlling \"Apocalypse\", sealing \"En Sabah Nur\" instead, and optionally Special Summon 1 \"Apocalypse\" from your hand at resolution.",
-      "match_terms": [
-        "Ascension",
-        "En Sabah Nur",
-        "add this additional effect",
-        "Special Summon 1 \"Apocalypse\" from their hand"
       ]
     }
   ]
