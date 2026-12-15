@@ -1159,6 +1159,28 @@ class StudioBrowserE2ETests(unittest.TestCase):
             self.assertIn("Duel.PayLPCost", lua_val)
             self.assertIn("Duel.Draw", lua_val)
 
+            # Toggle + Pendulum on and back off to normal card effect PSCT
+            cdp.click_element(
+                _find_button_by_text("+ Pendulum"),
+                desc="+ Pendulum toggle button",
+            )
+            cdp.wait_js(
+                "(document.querySelector('textarea.ve-psct-textarea')?.value || '').includes('[ Pendulum Effect ]') && "
+                "(document.querySelector('textarea.ve-psct-textarea')?.value || '').includes('[ Monster Effect ]') && "
+                "Boolean(" + _find_button_by_text("Remove Pendulum") + ")",
+                desc="Pendulum PSCT scaffold inserted and Remove Pendulum shown",
+            )
+            cdp.click_element(
+                _find_button_by_text("Remove Pendulum"),
+                desc="Remove Pendulum toggle button",
+            )
+            cdp.wait_js(
+                "(document.querySelector('textarea.ve-psct-textarea')?.value || '').trim() === 'Pay 500 LP; draw 2 cards.' && "
+                "!(document.querySelector('textarea.ve-psct-textarea')?.value || '').includes('[ Pendulum Effect ]') && "
+                "Boolean(" + _find_button_by_text("+ Pendulum") + ")",
+                desc="Removed Pendulum section and restored normal card effect PSCT",
+            )
+
             prev_verify = sum(
                 1 for x in cdp.api_history
                 if x.get("phase") == "resp" and x.get("path") == "/api/cards/verify"

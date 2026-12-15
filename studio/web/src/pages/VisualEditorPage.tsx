@@ -2209,6 +2209,9 @@ export function VisualEditorPage({
             psctText={psctText}
             onChangePsct={(next) => {
               setPsctText(next);
+              if (!/\[\s*Pendulum Effect\s*\]/i.test(next)) {
+                setPendulumPsct("");
+              }
               setIsDirtyPsct(true);
             }}
             onParsePsct={handleParsePsct}
@@ -2242,6 +2245,9 @@ export function VisualEditorPage({
               psctText={psctText}
               onChangePsct={(next) => {
                 setPsctText(next);
+                if (!/\[\s*Pendulum Effect\s*\]/i.test(next)) {
+                  setPendulumPsct("");
+                }
                 setIsDirtyPsct(true);
               }}
               onParsePsct={handleParsePsct}

@@ -7,6 +7,7 @@ import {
   CheckCircle2,
   ClipboardCheck,
   Copy,
+  Minus,
   RefreshCw,
   Sparkles,
 } from "lucide-react";
@@ -149,6 +150,8 @@ export function PsctSplitPane({
   const debounceRef = useRef<number | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const backdropRef = useRef<HTMLDivElement | null>(null);
+  const prePendulumPsctRef = useRef<string | null>(null);
+  const lastPendulumBodyRef = useRef<string>("");
 
   useEffect(() => {
     if (!autoSync || !isDirtyPsct || !psctText.trim()) return;
@@ -171,9 +174,9 @@ export function PsctSplitPane({
 
   const hasPendulumSection = useMemo(
     () =>
-      Boolean(pendulumPsct.trim()) ||
-      /\[\s*Pendulum Effect\s*\]/i.test(psctText),
-    [pendulumPsct, psctText]
+      /\[\s*Pendulum Effect\s*\]/i.test(psctText) ||
+      (!isDirtyPsct && Boolean(pendulumPsct.trim())),
+    [isDirtyPsct, pendulumPsct, psctText]
   );
 
   const syncScroll = () => {
@@ -201,12 +204,62 @@ export function PsctSplitPane({
 
   const handleInsertPendulumScaffold = () => {
     if (/\[\s*Pendulum Effect\s*\]/i.test(psctText)) return;
+    prePendulumPsctRef.current = psctText;
+    const pendBody =
+      lastPendulumBodyRef.current.trim() ||
+      "Once per turn: You can draw 1 card.";
     const monBody = psctText.trim() || "Once per turn: You can draw 1 card.";
     const scaffold =
-      `[ Pendulum Effect ]\nOnce per turn: You can draw 1 card.\n` +
+      `[ Pendulum Effect ]\n${pendBody}\n` +
       `----------------------------------------\n` +
       `[ Monster Effect ]\n${monBody}`;
     onChangePsct(scaffold);
+  };
+
+  const handleRemovePendulumScaffold = () => {
+    const text = psctText;
+    const pendHeaderRe = /\[\s*Pendulum Effect\s*\][^\r\n]*(?:\r?\n)?/i;
+    const monHeaderRe = /\[\s*(?:Monster|Card) Effect\s*\][^\r\n]*(?:\r?\n)?/i;
+    const pendMatch = pendHeaderRe.exec(text);
+    const monMatch = monHeaderRe.exec(text);
+
+    if (pendMatch && monMatch && monMatch.index > pendMatch.index) {
+      const between = text
+        .slice(pendMatch.index + pendMatch[0].length, monMatch.index)
+        .replace(/^\s*-{3,}\s*$/gm, "")
+        .trim();
+      if (between) {
+        lastPendulumBodyRef.current = between;
+      }
+      const extractedMonster = text
+        .slice(monMatch.index + monMatch[0].length)
+        .trim();
+      const hadEmptyPre =
+        prePendulumPsctRef.current !== null &&
+        prePendulumPsctRef.current.trim() === "";
+      const nextText =
+        hadEmptyPre &&
+        extractedMonster === "Once per turn: You can draw 1 card."
+          ? ""
+          : extractedMonster;
+      prePendulumPsctRef.current = null;
+      onChangePsct(nextText);
+      return;
+    }
+
+    if (pendMatch) {
+      const stripped = text
+        .replace(pendHeaderRe, "")
+        .replace(/^\s*-{3,}\s*(?:\r?\n)?/gm, "")
+        .trim();
+      prePendulumPsctRef.current = null;
+      onChangePsct(stripped);
+      return;
+    }
+
+    const fallbackText = monsterPsct.trim() || text;
+    prePendulumPsctRef.current = null;
+    onChangePsct(fallbackText);
   };
 
   const focusSpanInTextarea = (hl: PsctFallbackHighlight, idx: number) => {
@@ -314,7 +367,17 @@ export function PsctSplitPane({
             </span>
           </button>
 
-          {!hasPendulumSection && (
+          {hasPendulumSection ? (
+            <button
+              type="button"
+              className="btn btn-sm btn-ghost"
+              onClick={handleRemovePendulumScaffold}
+              title="Remove [ Pendulum Effect ] section and switch back to normal card effect PSCT"
+            >
+              <Minus size={12} />
+              <span>Remove Pendulum</span>
+            </button>
+          ) : (
             <button
               type="button"
               className="btn btn-sm btn-ghost"
