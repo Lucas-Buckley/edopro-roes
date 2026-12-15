@@ -1181,6 +1181,115 @@ class StudioBrowserE2ETests(unittest.TestCase):
                 desc="Removed Pendulum section and restored normal card effect PSCT",
             )
 
+            # Verify PSCT editor is unclipped and genuinely scrollable via real mouseWheel
+            long_psct = "\n".join(
+                f"Line {i}: Once per turn, during your Main Phase: You can pay 500 LP; draw 1 card."
+                for i in range(1, 26)
+            )
+            cdp.eval_js(
+                "(() => {"
+                " const ta = document.querySelector('textarea.ve-psct-textarea');"
+                " const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set;"
+                f" setter.call(ta, {_js_str(long_psct)});"
+                " ta.dispatchEvent(new Event('input', { bubbles: true }));"
+                "})()"
+            )
+            cdp.wait_js(
+                "(document.querySelector('textarea.ve-psct-textarea')?.value || '').includes('Line 25')",
+                desc="long multi-line PSCT loaded into textarea",
+            )
+
+            def _assert_psct_wheel_scrolls(label: str) -> None:
+                cdp.eval_js(
+                    "(() => {"
+                    " const ta = document.querySelector('textarea.ve-psct-textarea');"
+                    " if (ta) { ta.scrollTop = 0; ta.dispatchEvent(new Event('scroll')); }"
+                    "})()"
+                )
+                metrics = cdp.eval_js(
+                    "(() => {"
+                    " const ta = document.querySelector('textarea.ve-psct-textarea');"
+                    " const pane = document.querySelector('.ve-psct-pane');"
+                    " const r = ta.getBoundingClientRect();"
+                    " const pr = pane.getBoundingClientRect();"
+                    " return {"
+                    "  x: Math.round(r.left + r.width / 2),"
+                    "  y: Math.round(r.top + Math.min(r.height, pr.bottom - r.top) / 2),"
+                    "  taRight: r.right, innerW: window.innerWidth,"
+                    "  visibleH: Math.min(r.bottom, pr.bottom) - r.top,"
+                    "  clientH: ta.clientHeight, scrollH: ta.scrollHeight"
+                    " };"
+                    "})()"
+                )
+                self.assertGreaterEqual(
+                    metrics["visibleH"],
+                    150,
+                    f"{label}: PSCT textarea is clipped vertically ({metrics})",
+                )
+                self.assertLessEqual(
+                    metrics["taRight"],
+                    metrics["innerW"] + 2,
+                    f"{label}: PSCT textarea overflowed viewport right edge ({metrics})",
+                )
+                self.assertGreater(
+                    metrics["scrollH"],
+                    metrics["clientH"],
+                    f"{label}: expected overflowing PSCT content ({metrics})",
+                )
+                cdp.send_cmd(
+                    "Input.dispatchMouseEvent",
+                    {
+                        "type": "mouseWheel",
+                        "x": int(metrics["x"]),
+                        "y": int(metrics["y"]),
+                        "deltaX": 0,
+                        "deltaY": 240,
+                    },
+                )
+                cdp.wait_js(
+                    "(() => {"
+                    " const ta = document.querySelector('textarea.ve-psct-textarea');"
+                    " const bd = document.querySelector('.ve-psct-backdrop');"
+                    " return ta && bd && ta.scrollTop > 0 && Math.abs(bd.scrollTop - ta.scrollTop) <= 1;"
+                    "})()",
+                    timeout=5.0,
+                    desc=f"{label}: real mouseWheel scrolls PSCT textarea and syncs backdrop",
+                )
+
+            _assert_psct_wheel_scrolls("3-Way @ 1440x960")
+            cdp.click_element(
+                "Array.from(document.querySelectorAll('.ve-view-switcher button')).find("
+                "b => (b.innerText || b.textContent || '').trim() === 'PSCT + Visual')",
+                desc="Switch to PSCT + Visual mode for scroll check",
+            )
+            cdp.wait_js(
+                "Boolean(document.querySelector('.ve-grid-psct_visual'))",
+                desc="PSCT + Visual mode active",
+            )
+            _assert_psct_wheel_scrolls("PSCT + Visual @ 1440x960")
+            cdp.click_element(
+                "Array.from(document.querySelectorAll('.ve-view-switcher button')).find("
+                "b => (b.innerText || b.textContent || '').trim() === '3-Way (PSCT + Visual + Lua)')",
+                desc="Switch back to 3-Way mode",
+            )
+            cdp.wait_js(
+                "Boolean(document.querySelector('.ve-grid-three_way'))",
+                desc="3-Way mode restored",
+            )
+            cdp.send_cmd(
+                "Emulation.setDeviceMetricsOverride",
+                {"width": 1280, "height": 720, "deviceScaleFactor": 1, "mobile": False},
+            )
+            try:
+                _assert_psct_wheel_scrolls("3-Way @ 1280x720")
+            finally:
+                cdp.send_cmd("Emulation.clearDeviceMetricsOverride")
+            cdp.type_into(
+                "document.querySelector('textarea.ve-psct-textarea')",
+                "Pay 500 LP; draw 2 cards.",
+                desc="Restore short PSCT before Verify",
+            )
+
             prev_verify = sum(
                 1 for x in cdp.api_history
                 if x.get("phase") == "resp" and x.get("path") == "/api/cards/verify"

@@ -436,7 +436,44 @@ int main(int argc, const char** argv) {
 
 		std::fprintf(stderr, "[DIAG] Found Studio input: %s\n", [[inputInfo description] UTF8String]);
 
-		// Check keyWindow ownership right after Studio opened.
+		// Re-activate if macOS desktop focus switched away during launch, then verify keyWindow ownership.
+		if(![NSApp isActive]) {
+			EnsureTestAppActive("keyWindow check");
+			[studioWindow makeKeyAndOrderFront:nil];
+			PumpForSeconds(0.1);
+		}
+		if(![NSApp isActive]) {
+			NSResponder* fr = [studioWindow firstResponder];
+			BOOL webViewResponder =
+			    fr != nil &&
+			    (fr == webView ||
+			     ([fr isKindOfClass:[NSView class]] && [(NSView*)fr isDescendantOf:webView]));
+			if(!webViewResponder) {
+				std::fprintf(stderr,
+				             "[FAIL] StudioHostWindow firstResponder is NOT WKWebView in non-interactive session: %s\n",
+				             [DescribeResponder(fr) UTF8String]);
+				return 17;
+			}
+			ygo::StudioWebView::Close();
+			PumpForSeconds(0.2);
+			if(ygo::StudioWebView::IsOpen()) {
+				std::fprintf(stderr, "[FAIL] StudioWebView::IsOpen() still true after Close()\n");
+				return 23;
+			}
+			if([[hostWindow childWindows] count] != 0) {
+				std::fprintf(stderr, "[FAIL] hostWindow still has %lu childWindows after Close()\n",
+				             (unsigned long)[[hostWindow childWindows] count]);
+				return 24;
+			}
+			if(![hostWindow isVisible]) {
+				std::fprintf(stderr, "[FAIL] hostWindow is not visible after Close()\n");
+				return 25;
+			}
+			std::fprintf(stderr,
+			             "[SKIP_INTERACTIVE] macOS WindowServer refused app activation (screen locked / loginwindow); "
+			             "non-interactive WKWebView host checks passed.\n");
+			return 42;
+		}
 		if([NSApp keyWindow] != studioWindow) {
 			std::fprintf(stderr,
 			             "[FAIL] [NSApp keyWindow] is NOT StudioHostWindow! keyWindow=%s studioWindow=%s hostWindow=%s\n",
@@ -784,6 +821,11 @@ class MacOSWebViewHostTests(unittest.TestCase):
             )
             diag_output = f"STDOUT:\n{run_res.stdout}\nSTDERR:\n{run_res.stderr}"
             print(diag_output, file=sys.stderr, flush=True)
+            if run_res.returncode == 42:
+                self.skipTest(
+                    "macOS WindowServer screen is locked (loginwindow); "
+                    "non-interactive WKWebView host checks passed"
+                )
             self.assertEqual(
                 run_res.returncode,
                 0,

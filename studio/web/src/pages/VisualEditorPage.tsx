@@ -2544,7 +2544,7 @@ const VISUAL_EDITOR_CSS = `
 }
 
 .ve-grid-three_way {
-  grid-template-columns: 248px minmax(400px, 1.25fr) minmax(350px, 1fr);
+  grid-template-columns: 220px minmax(320px, 1.25fr) minmax(300px, 1fr);
 }
 
 .ve-grid-psct_visual {
@@ -2570,6 +2570,7 @@ const VISUAL_EDITOR_CSS = `
 .ve-right-dual-stack .ve-lua-pane {
   position: static;
   max-height: none;
+  flex-shrink: 0;
 }
 
 /* Block Palette */
@@ -3802,14 +3803,28 @@ const VISUAL_EDITOR_CSS = `
 
 .ve-psct-editor-wrap {
   position: relative;
-  min-height: 175px;
-  max-height: 290px;
+  display: block;
+  height: 210px;
+  min-height: 160px;
+  max-height: 460px;
+  flex: 0 0 auto;
+  resize: vertical;
   background: #090d16;
   overflow: hidden;
 }
 
+.ve-grid-psct_visual .ve-psct-pane .ve-psct-editor-wrap {
+  flex: 1 1 240px;
+  height: auto;
+  min-height: 190px;
+  max-height: none;
+  resize: none;
+}
+
 .ve-psct-backdrop,
 .ve-psct-textarea {
+  box-sizing: border-box;
+  display: block;
   font-family: var(--font-sans);
   font-size: 12.5px;
   line-height: 1.55;
@@ -3818,11 +3833,10 @@ const VISUAL_EDITOR_CSS = `
   border: none;
   width: 100%;
   height: 100%;
-  min-height: 175px;
+  min-height: 0;
   white-space: pre-wrap;
   word-wrap: break-word;
   overflow-wrap: break-word;
-  overflow-y: auto;
   letter-spacing: normal;
 }
 
@@ -3830,6 +3844,7 @@ const VISUAL_EDITOR_CSS = `
   position: absolute;
   inset: 0;
   color: transparent;
+  overflow: hidden;
   pointer-events: none;
   z-index: 1;
 }
@@ -3847,7 +3862,11 @@ const VISUAL_EDITOR_CSS = `
   background: transparent;
   color: #f1f5f9;
   caret-color: #22d3ee;
-  resize: vertical;
+  overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+  resize: none;
   outline: none;
 }
 
@@ -3857,6 +3876,7 @@ const VISUAL_EDITOR_CSS = `
   padding: 8px 12px;
   display: flex;
   flex-direction: column;
+  flex-shrink: 0;
   gap: 7px;
   max-height: 190px;
   overflow-y: auto;
@@ -3982,6 +4002,7 @@ const VISUAL_EDITOR_CSS = `
   border-bottom: 1px solid var(--border-subtle);
   display: flex;
   flex-direction: column;
+  flex-shrink: 0;
   gap: 7px;
 }
 
@@ -4068,6 +4089,7 @@ const VISUAL_EDITOR_CSS = `
   resize: none;
   outline: none;
   overflow: auto;
+  overscroll-behavior: contain;
   white-space: pre;
   tab-size: 4;
 }

@@ -186,6 +186,10 @@ export function PsctSplitPane({
     }
   };
 
+  useEffect(() => {
+    syncScroll();
+  }, [psctText, fallbackHighlights]);
+
   const handleCopyClipboard = async () => {
     try {
       await navigator.clipboard.writeText(psctText);
