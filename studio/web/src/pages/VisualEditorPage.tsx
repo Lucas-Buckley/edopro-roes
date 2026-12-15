@@ -5,24 +5,30 @@ import {
   BookOpenText,
   CheckCircle2,
   Columns3,
+  CopyPlus,
   FileCode2,
   FlaskConical,
+  Library,
   Play,
   Plus,
   RefreshCw,
   Save,
   Sparkles,
+  X,
 } from "lucide-react";
 import {
   ApiError,
   studioApi,
   type BlockDescriptor,
   type CardRecord,
+  type OfficialCardInspection,
+  type OfficialCloneResponse,
   type PackSubscription,
   type WorkspacePackSummary,
 } from "../api/client";
 import { BlockPalette } from "../components/visual/BlockPalette";
 import { CustomBlockModal } from "../components/visual/CustomBlockModal";
+import { OfficialCardExplorerModal } from "../components/visual/OfficialCardExplorerModal";
 import {
   blockCanonicalId,
   buildDefaultStepFromBlock,
@@ -522,6 +528,37 @@ function findBlockDescriptor(
   );
 }
 
+function extractGeneratedPsctInfo(
+  generated: OfficialCardInspection["generated_psct"]
+): {
+  psctText: string;
+  pendulumPsct: string;
+  monsterPsct: string;
+  warnings: string[];
+} {
+  if (typeof generated === "string") {
+    return {
+      psctText: generated,
+      pendulumPsct: "",
+      monsterPsct: "",
+      warnings: [],
+    };
+  }
+  if (generated && typeof generated === "object") {
+    return {
+      psctText: typeof generated.psct_text === "string" ? generated.psct_text : "",
+      pendulumPsct:
+        typeof generated.pendulum_psct === "string" ? generated.pendulum_psct : "",
+      monsterPsct:
+        typeof generated.monster_psct === "string" ? generated.monster_psct : "",
+      warnings: Array.isArray(generated.warnings)
+        ? (generated.warnings as string[])
+        : [],
+    };
+  }
+  return { psctText: "", pendulumPsct: "", monsterPsct: "", warnings: [] };
+}
+
 export function VisualEditorPage({
   onToast,
   activeWorkspaceKey,
@@ -584,6 +621,11 @@ export function VisualEditorPage({
   const [verifyResult, setVerifyResult] =
     useState<VerificationResultState | null>(null);
   const [customModalOpen, setCustomModalOpen] = useState<boolean>(false);
+  const [officialExplorerOpen, setOfficialExplorerOpen] =
+    useState<boolean>(false);
+  const [inspectedOfficial, setInspectedOfficial] =
+    useState<OfficialCardInspection | null>(null);
+  const [cloningOfficial, setCloningOfficial] = useState<boolean>(false);
 
   const syncTimerRef = useRef<number | null>(null);
   const skipNextCompileRef = useRef<boolean>(false);
@@ -709,7 +751,10 @@ export function VisualEditorPage({
     if (!runCompile && !runPsct) return;
 
     if (syncTimerRef.current) window.clearTimeout(syncTimerRef.current);
-    const packArg = sourceMode === "workspace" ? selectedPackKey : undefined;
+    const packArg =
+      !inspectedOfficial && sourceMode === "workspace"
+        ? selectedPackKey
+        : undefined;
     const epoch = ++syncEpochRef.current;
 
     syncTimerRef.current = window.setTimeout(() => {
@@ -720,7 +765,9 @@ export function VisualEditorPage({
         void translateProgramToPsct(
           program,
           packArg,
-          activeCard,
+          inspectedOfficial
+            ? (inspectedOfficial.card as unknown as CardRecord)
+            : activeCard,
           undefined,
           epoch
         );
@@ -735,6 +782,7 @@ export function VisualEditorPage({
     sourceMode,
     selectedPackKey,
     activeCard,
+    inspectedOfficial,
     compileProgram,
     translateProgramToPsct,
   ]);
@@ -747,15 +795,20 @@ export function VisualEditorPage({
       const epoch = ++syncEpochRef.current;
       try {
         const packArg =
-          sourceMode === "workspace" ? selectedPackKey : undefined;
-        const cardHint = inferCardTypeHint(activeCard, program);
+          !inspectedOfficial && sourceMode === "workspace"
+            ? selectedPackKey
+            : undefined;
+        const cardForHint = inspectedOfficial
+          ? (inspectedOfficial.card as unknown as CardRecord)
+          : activeCard;
+        const cardHint = inferCardTypeHint(cardForHint, program);
         const res = await studioApi.visualFromPsct({
           psct: text,
           passcode: program.passcode,
           name: program.name,
           card_type_hint: cardHint,
           pack: packArg,
-          card: activeCard || undefined,
+          card: cardForHint || undefined,
         });
         if (epoch !== syncEpochRef.current) return;
 
@@ -811,6 +864,7 @@ export function VisualEditorPage({
     [
       activeCard,
       compileProgram,
+      inspectedOfficial,
       program,
       selectedPackKey,
       sourceMode,
@@ -825,7 +879,9 @@ export function VisualEditorPage({
       const epoch = ++syncEpochRef.current;
       try {
         const packArg =
-          sourceMode === "workspace" ? selectedPackKey : undefined;
+          !inspectedOfficial && sourceMode === "workspace"
+            ? selectedPackKey
+            : undefined;
         const res = await studioApi.visualParse(luaText, {
           passcode: program.passcode,
           name: program.name,
@@ -854,7 +910,9 @@ export function VisualEditorPage({
         await translateProgramToPsct(
           nextProg,
           packArg,
-          activeCard,
+          inspectedOfficial
+            ? (inspectedOfficial.card as unknown as CardRecord)
+            : activeCard,
           undefined,
           epoch
         );
@@ -874,6 +932,7 @@ export function VisualEditorPage({
     },
     [
       activeCard,
+      inspectedOfficial,
       program.name,
       program.passcode,
       selectedPackKey,
@@ -1447,7 +1506,12 @@ export function VisualEditorPage({
 
   const handleCopyPsctToCard = useCallback(
     async (text: string) => {
-      if (sourceMode === "workspace" && selectedPackKey && activeCard) {
+      if (
+        !inspectedOfficial &&
+        sourceMode === "workspace" &&
+        selectedPackKey &&
+        activeCard
+      ) {
         try {
           await studioApi.updateCard(selectedPackKey, activeCard.passcode, {
             effect_text: text,
@@ -1480,19 +1544,22 @@ export function VisualEditorPage({
         "Copied PSCT text (select a Workspace Pack card to save directly into Card Form)"
       );
     },
-    [activeCard, selectedPackKey, sourceMode, toast]
+    [activeCard, inspectedOfficial, selectedPackKey, sourceMode, toast]
   );
 
   const handleVerifyInEngine = async () => {
     setVerifying(true);
     setVerifyResult(null);
     try {
-      const cardPayload: Partial<CardRecord> = activeCard
+      const targetCard = inspectedOfficial
+        ? (inspectedOfficial.card as unknown as CardRecord)
+        : activeCard;
+      const cardPayload: Partial<CardRecord> = targetCard
         ? {
-            ...activeCard,
+            ...targetCard,
             passcode: program.passcode,
             name: program.name,
-            effect_text: psctText || activeCard.effect_text || "",
+            effect_text: psctText || targetCard.effect_text || "",
           }
         : {
             passcode: program.passcode || 990999001,
@@ -1507,7 +1574,10 @@ export function VisualEditorPage({
           };
 
       const res = await studioApi.verifyCard({
-        pack: sourceMode === "workspace" ? selectedPackKey : undefined,
+        pack:
+          !inspectedOfficial && sourceMode === "workspace"
+            ? selectedPackKey
+            : undefined,
         passcode: program.passcode,
         card: cardPayload,
         lua_source: luaSource || undefined,
@@ -1564,10 +1634,17 @@ export function VisualEditorPage({
   };
 
   const handleSaveToWorkspace = async () => {
-    if (sourceMode !== "workspace" || !selectedPackKey || !activeCard) {
+    if (
+      inspectedOfficial ||
+      sourceMode !== "workspace" ||
+      !selectedPackKey ||
+      !activeCard
+    ) {
       toast(
         "info",
-        "Select a Workspace Pack card to save directly, or create one in Card Creator."
+        inspectedOfficial
+          ? "Official examples are read-only. Clone this card into your pack to save edits."
+          : "Select a Workspace Pack card to save directly, or create one in Card Creator."
       );
       return;
     }
@@ -1608,6 +1685,7 @@ export function VisualEditorPage({
 
   const handleQuickTestCard = () => {
     const preset = TEST_PRESETS[0];
+    setInspectedOfficial(null);
     setSourceMode("preset");
     setSelectedPresetId(preset.id);
     setActiveCard(null);
@@ -1619,8 +1697,147 @@ export function VisualEditorPage({
     toast("info", "Loaded quick test visual program");
   };
 
+  const handleInspectOfficial = useCallback(
+    (inspection: OfficialCardInspection) => {
+      syncEpochRef.current += 1;
+      setInspectedOfficial(inspection);
+      setVerifyResult(null);
+
+      const norm = normalizeLoadedProgram(
+        inspection.program,
+        inspection.card.passcode,
+        inspection.card.name
+      );
+      const genInfo = extractGeneratedPsctInfo(inspection.generated_psct);
+      const officialPsct = (
+        inspection.card.desc ||
+        inspection.card.effect_text ||
+        genInfo.psctText ||
+        ""
+      ).trim();
+
+      skipNextCompileRef.current = true;
+      skipNextPsctSyncRef.current = true;
+      setProgram(norm);
+      setLuaSource(inspection.lua_source || "");
+      setPsctText(officialPsct);
+      setPendulumPsct(genInfo.pendulumPsct);
+      setMonsterPsct(genInfo.monsterPsct);
+      setPsctWarnings(genInfo.warnings);
+      setFallbackHighlights(
+        collectProgramFallbackHighlights(norm, officialPsct)
+      );
+      setCoverageRatio(
+        inspection.coverage
+          ? inspection.coverage.visual_coverage_pct / 100
+          : null
+      );
+      setDerivedBlocks([]);
+      setSyntaxErrors([]);
+      setIsDirtyLua(false);
+      setIsDirtyPsct(false);
+      setActiveTarget({ effectIndex: 0, lane: "operations" });
+      toast(
+        "info",
+        `Inspecting official card: ${inspection.card.name} (${inspection.card.passcode})`
+      );
+    },
+    [toast]
+  );
+
+  const handleExitOfficialExample = useCallback(() => {
+    setInspectedOfficial(null);
+    setVerifyResult(null);
+    if (sourceMode === "workspace" && selectedPackKey) {
+      void selectPackSource("workspace", selectedPackKey, selectedPasscode);
+    } else if (sourceMode === "subscribed" && selectedPackKey) {
+      void selectPackSource("subscribed", selectedPackKey, selectedPasscode);
+    } else {
+      const found =
+        TEST_PRESETS.find((p) => p.id === selectedPresetId) || TEST_PRESETS[0];
+      setActiveCard(null);
+      setFallbackHighlights([]);
+      setCoverageRatio(1);
+      setProgram(found.program);
+      setActiveTarget({ effectIndex: 0, lane: "operations" });
+    }
+  }, [
+    selectPackSource,
+    selectedPackKey,
+    selectedPasscode,
+    selectedPresetId,
+    sourceMode,
+  ]);
+
+  const handleOfficialCloned = useCallback(
+    async (cloneRes: OfficialCloneResponse) => {
+      setInspectedOfficial(null);
+      setOfficialExplorerOpen(false);
+      try {
+        const wsRes = await studioApi.listWorkspace();
+        setWorkspacePacks(wsRes.packs || []);
+      } catch {
+        // Non-fatal if pack list refresh fails; still select cloned card
+      }
+      await selectPackSource(
+        "workspace",
+        cloneRes.workspace_key,
+        cloneRes.passcode
+      );
+      toast(
+        "success",
+        `Cloned "${cloneRes.card.name}" (${cloneRes.passcode}) into ${cloneRes.workspace_key}`
+      );
+    },
+    [selectPackSource, toast]
+  );
+
+  const quickCloneTargetPack = useMemo(() => {
+    if (sourceMode === "workspace" && selectedPackKey) return selectedPackKey;
+    if (
+      activeWorkspaceKey &&
+      workspacePacks.some((wp) => wp.pack_key === activeWorkspaceKey)
+    ) {
+      return activeWorkspaceKey;
+    }
+    return workspacePacks[0]?.pack_key || "";
+  }, [activeWorkspaceKey, selectedPackKey, sourceMode, workspacePacks]);
+
+  const handleQuickCloneFromBanner = useCallback(async () => {
+    if (!inspectedOfficial) return;
+    if (!quickCloneTargetPack) {
+      setOfficialExplorerOpen(true);
+      toast(
+        "info",
+        "Create a Workspace Pack in Creator & Publish first to clone cards into it."
+      );
+      return;
+    }
+    setCloningOfficial(true);
+    try {
+      const res = await studioApi.cloneOfficialCard({
+        passcode: inspectedOfficial.card.passcode,
+        workspace_key: quickCloneTargetPack,
+      });
+      await handleOfficialCloned(res);
+    } catch (err) {
+      const msg =
+        err instanceof ApiError
+          ? err.message
+          : err instanceof Error
+          ? err.message
+          : "Failed to clone official card";
+      toast("error", msg);
+    } finally {
+      setCloningOfficial(false);
+    }
+  }, [handleOfficialCloned, inspectedOfficial, quickCloneTargetPack, toast]);
+
   const canSaveWorkspace =
-    sourceMode === "workspace" && Boolean(selectedPackKey) && Boolean(activeCard);
+    !inspectedOfficial &&
+    sourceMode === "workspace" &&
+    Boolean(selectedPackKey) &&
+    Boolean(activeCard);
 
   const selectedSourceValue = useMemo(() => {
     if (sourceMode === "workspace") return `ws:${selectedPackKey}`;
@@ -1685,6 +1902,7 @@ export function VisualEditorPage({
             value={selectedSourceValue}
             onChange={(e) => {
               const val = e.target.value;
+              setInspectedOfficial(null);
               if (val.startsWith("ws:")) {
                 void selectPackSource("workspace", val.slice(3));
               } else if (val.startsWith("sub:")) {
@@ -1742,6 +1960,7 @@ export function VisualEditorPage({
               onChange={(e) => {
                 const code = Number(e.target.value);
                 if (code) {
+                  setInspectedOfficial(null);
                   void loadCardFromPack(
                     sourceMode,
                     selectedPackKey,
@@ -1762,6 +1981,16 @@ export function VisualEditorPage({
               )}
             </select>
           )}
+
+          <button
+            type="button"
+            className="btn btn-sm btn-cyan"
+            onClick={() => setOfficialExplorerOpen(true)}
+            title="Browse official EDOPro cards, inspect visual block graphs, or clone into your pack"
+          >
+            <Library size={13} />
+            <span>Browse Official Cards</span>
+          </button>
 
           <button
             type="button"
@@ -1815,6 +2044,79 @@ export function VisualEditorPage({
         </div>
       </header>
 
+      {/* Official Example Banner (Read-Only / Learn by Example Mode) */}
+      {inspectedOfficial && (
+        <div className="ve-official-banner">
+          <div className="ve-official-banner-left">
+            <span className="badge badge-cyan">
+              <Library size={12} />
+              <span>Official Example</span>
+            </span>
+            <strong className="ve-official-banner-name">
+              {inspectedOfficial.card.name}
+            </strong>
+            <span className="badge mono">
+              id: {inspectedOfficial.card.passcode}
+            </span>
+            {inspectedOfficial.coverage.is_fully_visual ? (
+              <span className="badge badge-emerald">
+                <CheckCircle2 size={12} />
+                <span>100% Visual Blocks</span>
+              </span>
+            ) : !inspectedOfficial.has_script &&
+              inspectedOfficial.coverage.total_steps === 0 ? (
+              <span className="badge">Normal / No Script</span>
+            ) : (
+              <span className="badge badge-amber">
+                <AlertTriangle size={12} />
+                <span>
+                  {inspectedOfficial.coverage.visual_coverage_pct}% Visual
+                  Blocks
+                  {inspectedOfficial.coverage.raw_lua_count > 0
+                    ? ` · ${inspectedOfficial.coverage.raw_lua_count} raw Lua`
+                    : ""}
+                </span>
+              </span>
+            )}
+          </div>
+
+          <div className="ve-official-banner-actions">
+            <button
+              type="button"
+              className="btn btn-sm btn-primary"
+              disabled={cloningOfficial}
+              onClick={() => void handleQuickCloneFromBanner()}
+              title={
+                quickCloneTargetPack
+                  ? `Clone into ${quickCloneTargetPack} and switch to editing`
+                  : "Open Official Card Explorer to choose a pack"
+              }
+            >
+              {cloningOfficial ? (
+                <RefreshCw size={13} className="spin" />
+              ) : (
+                <CopyPlus size={13} />
+              )}
+              <span>
+                {cloningOfficial
+                  ? "Cloning..."
+                  : quickCloneTargetPack
+                  ? `Clone into ${quickCloneTargetPack}`
+                  : "Clone into My Pack"}
+              </span>
+            </button>
+            <button
+              type="button"
+              className="btn btn-sm btn-ghost"
+              onClick={handleExitOfficialExample}
+            >
+              <X size={13} />
+              <span>Exit Example</span>
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Active Card Info + Verification Status Strip */}
       <div className="ve-status-strip">
         <div className="ve-card-meta-pill">
@@ -1829,7 +2131,11 @@ export function VisualEditorPage({
             aria-label="Card Name"
           />
           <span className="badge mono">id: {program.passcode}</span>
-          {sourceMode === "workspace" ? (
+          {inspectedOfficial ? (
+            <span className="badge badge-cyan">
+              Official Example (Read-Only)
+            </span>
+          ) : sourceMode === "workspace" ? (
             <span className="badge badge-emerald">
               Workspace: {selectedPackKey}
             </span>
@@ -1991,6 +2297,20 @@ export function VisualEditorPage({
         }}
         onToast={toast}
       />
+
+      <OfficialCardExplorerModal
+        open={officialExplorerOpen}
+        workspacePacks={workspacePacks}
+        activeWorkspaceKey={
+          sourceMode === "workspace" && selectedPackKey
+            ? selectedPackKey
+            : activeWorkspaceKey
+        }
+        onClose={() => setOfficialExplorerOpen(false)}
+        onInspect={handleInspectOfficial}
+        onCloned={handleOfficialCloned}
+        onToast={toast}
+      />
     </div>
   );
 }
@@ -2089,6 +2409,43 @@ const VISUAL_EDITOR_CSS = `
 
 .ve-btn-verify:hover:not(:disabled) {
   background: rgba(16, 185, 129, 0.24);
+}
+
+.ve-official-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 14px;
+  background: linear-gradient(
+    90deg,
+    rgba(34, 211, 238, 0.1),
+    rgba(16, 185, 129, 0.06) 55%,
+    var(--bg-elevated)
+  );
+  border: 1px solid var(--accent-cyan-border);
+  border-radius: var(--radius-md);
+}
+
+.ve-official-banner-left {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.ve-official-banner-name {
+  font-size: 13.5px;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.ve-official-banner-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
 }
 
 .ve-status-strip {

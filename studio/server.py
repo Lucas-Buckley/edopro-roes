@@ -35,6 +35,11 @@ from studio.core.match_cache import (
     promote_match_pack_to_permanent,
     purge_match_temp,
 )
+from studio.core.official_cards import (
+    clone_official_card_to_workspace as _clone_official_card_to_workspace,
+    inspect_official_card as _inspect_official_card,
+    search_official_cards as _search_official_cards,
+)
 from studio.core.paths import (
     DEFAULT_PROFILE,
     LOCAL_WORKSPACE_REL,
@@ -2211,6 +2216,68 @@ class StudioService:
         return {"ok": True, "room": decode_room_code(code)}
 
     # ------------------------------------------------------------------
+    # Official Card Explorer & Corpus Benchmark
+    # ------------------------------------------------------------------
+
+    def search_official_cards(
+        self,
+        query: str = "",
+        card_type: str = "",
+        attribute: int = 0,
+        race: int = 0,
+        limit: int = 30,
+        offset: int = 0,
+        staples_only: bool = False,
+    ) -> dict[str, Any]:
+        return _search_official_cards(
+            query=query,
+            card_type=card_type,
+            attribute=attribute,
+            race=race,
+            limit=limit,
+            offset=offset,
+            staples_only=staples_only,
+            profile_root=self.profile,
+        )
+
+    def inspect_official_card(self, passcode: int | str) -> dict[str, Any]:
+        return _inspect_official_card(passcode, profile_root=self.profile)
+
+    def clone_official_card(
+        self,
+        passcode: int | str,
+        workspace_key: str,
+        new_name: str | None = None,
+    ) -> dict[str, Any]:
+        return _clone_official_card_to_workspace(
+            passcode,
+            workspace_key,
+            new_name=new_name,
+            profile_root=self.profile,
+        )
+
+    def official_benchmark(
+        self,
+        limit: int = 0,
+        staples_only: bool = False,
+        verify_ocgcore: bool = False,
+        *,
+        scripts_dir: Path | str | None = None,
+    ) -> dict[str, Any]:
+        try:
+            from studio.compiler.corpus_benchmark import run_corpus_benchmark
+        except ImportError as exc:
+            raise NotImplementedError(
+                "Corpus benchmark module (studio.compiler.corpus_benchmark) is not available"
+            ) from exc
+        return run_corpus_benchmark(
+            scripts_dir=scripts_dir,
+            limit=limit,
+            staples_only=staples_only,
+            verify_ocgcore=verify_ocgcore,
+        )
+
+    # ------------------------------------------------------------------
     # Safe Art Preview Lookup
     # ------------------------------------------------------------------
 
@@ -2531,6 +2598,26 @@ class StudioRequestHandler(http.server.BaseHTTPRequestHandler):
         vals = query.get(key)
         return vals[0] if vals else default
 
+    @classmethod
+    def _q_int(
+        cls,
+        query: dict[str, list[str]],
+        key: str,
+        default: int,
+        *,
+        allow_hex: bool = False,
+    ) -> int:
+        raw = cls._q1(query, key)
+        if raw is None or not raw.strip():
+            return default
+        text = raw.strip()
+        try:
+            if allow_hex and text.lower().startswith(("0x", "-0x")):
+                return int(text, 16)
+            return int(text, 10)
+        except ValueError as exc:
+            raise ValueError(f"Invalid integer for {key}: {raw!r}") from exc
+
     def _dispatch_get(self, path: str, query: dict[str, list[str]]) -> None:
         svc = self.server.service
 
@@ -2659,6 +2746,82 @@ class StudioRequestHandler(http.server.BaseHTTPRequestHandler):
 
         if path == "/api/mechanics":
             self._send_json(200, svc.mechanics_list(self._q1(query, "pack")))
+            return
+
+        if path == "/api/official/search":
+            q = self._q1(query, "q")
+            if q is None:
+                q = self._q1(query, "query") or ""
+            card_type = self._q1(query, "type")
+            if card_type is None:
+                card_type = self._q1(query, "card_type") or ""
+            attribute = self._q_int(query, "attribute", 0, allow_hex=True)
+            race = self._q_int(query, "race", 0, allow_hex=True)
+            limit = max(1, min(self._q_int(query, "limit", 30), 100))
+            offset = max(0, self._q_int(query, "offset", 0))
+            staples_only = (self._q1(query, "staples_only") or "").strip().lower() in (
+                "1",
+                "true",
+                "yes",
+            )
+            self._send_json(
+                200,
+                svc.search_official_cards(
+                    query=q,
+                    card_type=card_type,
+                    attribute=attribute,
+                    race=race,
+                    limit=limit,
+                    offset=offset,
+                    staples_only=staples_only,
+                ),
+            )
+            return
+
+        if path.startswith("/api/official/card/"):
+            code_str = urllib.parse.unquote(path[len("/api/official/card/") :]).strip()
+            if not code_str or "/" in code_str:
+                raise ValueError(f"Invalid official card passcode: {code_str!r}")
+            try:
+                passcode = int(code_str, 10)
+            except ValueError as exc:
+                raise ValueError(f"Invalid official card passcode: {code_str!r}") from exc
+            if passcode <= 0:
+                raise ValueError(f"Invalid official card passcode: {code_str!r}")
+            res = svc.inspect_official_card(passcode)
+            if not res.get("ok"):
+                self._send_json(
+                    404,
+                    {
+                        "ok": False,
+                        "error": "not_found",
+                        "message": str(res.get("message") or f"Official card {passcode} not found"),
+                    },
+                )
+                return
+            self._send_json(200, res)
+            return
+
+        if path == "/api/official/benchmark":
+            limit = max(0, self._q_int(query, "limit", 0))
+            raw_staples = self._q1(query, "staples_only")
+            if raw_staples is None or not raw_staples.strip():
+                staples_only = limit == 0
+            else:
+                staples_only = raw_staples.strip().lower() in ("1", "true", "yes")
+            verify_ocgcore = (self._q1(query, "verify_ocgcore") or "").strip().lower() in (
+                "1",
+                "true",
+                "yes",
+            )
+            self._send_json(
+                200,
+                svc.official_benchmark(
+                    limit=limit,
+                    staples_only=staples_only,
+                    verify_ocgcore=verify_ocgcore,
+                ),
+            )
             return
 
         if path == "/api/publish/auth":
@@ -3143,6 +3306,24 @@ class StudioRequestHandler(http.server.BaseHTTPRequestHandler):
                 k: v for k, v in body.items() if k not in ("pack", "pack_key")
             }
             self._send_json(200, svc.mechanics_save(pack_ref, mech))
+            return
+
+        if path == "/api/official/clone" and method == "POST":
+            raw_code = body.get("passcode")
+            passcode = _parse_int_or_hex(raw_code)
+            if passcode is None or passcode <= 0:
+                raise ValueError(f"Invalid official card passcode: {raw_code!r}")
+            workspace_key = str(
+                body.get("workspace_key") or body.get("pack_key") or body.get("pack") or ""
+            ).strip()
+            if not workspace_key:
+                raise ValueError("workspace_key is required")
+            raw_new_name = body.get("new_name")
+            new_name = None if raw_new_name is None else str(raw_new_name)
+            self._send_json(
+                200,
+                svc.clone_official_card(passcode, workspace_key, new_name=new_name),
+            )
             return
 
         if path == "/api/publish/auth/start" and method == "POST":

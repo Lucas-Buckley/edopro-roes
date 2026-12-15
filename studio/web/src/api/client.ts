@@ -251,6 +251,78 @@ export interface VisualFromPsctResponse {
   [key: string]: unknown;
 }
 
+export interface OfficialCardSummary {
+  passcode: number;
+  ot?: number;
+  alias?: number;
+  setcode?: number;
+  type: number;
+  atk: number;
+  def: number;
+  level: number;
+  lscale?: number | null;
+  rscale?: number | null;
+  race: number;
+  attribute: number;
+  category?: number;
+  name: string;
+  desc: string;
+  effect_text: string;
+  has_script: boolean;
+  is_staple?: boolean;
+  staple_title?: string;
+  strings?: string[];
+}
+
+export interface OfficialCardCoverage {
+  total_steps: number;
+  preset_steps: number;
+  raw_lua_count: number;
+  custom_cond_count: number;
+  psct_fallback_count: number;
+  is_fully_visual: boolean;
+  visual_coverage_pct: number;
+}
+
+export interface OfficialGeneratedPsct {
+  ok?: boolean;
+  psct_text?: string;
+  pendulum_psct?: string;
+  monster_psct?: string;
+  warnings?: string[];
+  blocks_rendered?: number;
+}
+
+export interface OfficialCardInspection {
+  ok: boolean;
+  card: OfficialCardSummary;
+  has_script: boolean;
+  script_path: string | null;
+  lua_source: string;
+  program: Record<string, unknown>;
+  generated_psct: string | OfficialGeneratedPsct;
+  coverage: OfficialCardCoverage;
+}
+
+export interface OfficialSearchResponse {
+  ok: boolean;
+  available: boolean;
+  cdb_path: string | null;
+  total: number;
+  limit: number;
+  offset: number;
+  items: OfficialCardSummary[];
+  staples: OfficialCardSummary[];
+}
+
+export interface OfficialCloneResponse {
+  ok: boolean;
+  workspace_key: string;
+  passcode: number;
+  card: CardRecord;
+  coverage: OfficialCardCoverage;
+}
+
 export interface StudioStatus {
   ok: boolean;
   profile: string;
@@ -1174,6 +1246,47 @@ export const studioApi = {
       "/api/visual/from-psct",
       payload
     ),
+
+  // Official Card Explorer (Learn by Example)
+  searchOfficialCards: (
+    params: {
+      query?: string;
+      card_type?: string;
+      limit?: number;
+      offset?: number;
+      staples_only?: boolean;
+    } = {}
+  ) =>
+    requestJson<OfficialSearchResponse>(
+      "GET",
+      `/api/official/search${buildQuery({
+        q: params.query?.trim() || undefined,
+        type:
+          params.card_type && params.card_type !== "all"
+            ? params.card_type
+            : undefined,
+        limit: params.limit,
+        offset: params.offset,
+        staples_only: params.staples_only ? 1 : undefined,
+      })}`
+    ),
+
+  inspectOfficialCard: (passcode: number) =>
+    requestJson<OfficialCardInspection>(
+      "GET",
+      `/api/official/card/${encodeURIComponent(String(passcode))}`
+    ),
+
+  cloneOfficialCard: (payload: {
+    passcode: number;
+    workspace_key: string;
+    new_name?: string;
+  }) =>
+    requestJson<OfficialCloneResponse>("POST", "/api/official/clone", {
+      passcode: payload.passcode,
+      workspace_key: payload.workspace_key,
+      ...(payload.new_name?.trim() ? { new_name: payload.new_name.trim() } : {}),
+    }),
 
   listMechanics: (packRef?: string) =>
     requestJson<{

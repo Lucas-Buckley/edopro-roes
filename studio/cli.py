@@ -487,6 +487,31 @@ def _build_parser() -> argparse.ArgumentParser:
     p_rdec = sp_room.add_parser("decode", parents=[common], help="Decode an EDOPRO-ROOM- invite code")
     p_rdec.add_argument("code")
 
+    # official
+    p_off = sub.add_parser("official", parents=[common], help="Search, inspect, clone, and benchmark official EDOPro cards")
+    sp_off = p_off.add_subparsers(dest="official_cmd", required=True)
+    p_off_search = sp_off.add_parser("search", parents=[common], help="Search official cards.cdb")
+    p_off_search.add_argument("--query", default="", help="Search query (name, text, or passcode)")
+    p_off_search.add_argument("--type", dest="card_type", default="", help="Card type filter (e.g. monster, spell, trap)")
+    p_off_search.add_argument("--attribute", type=int, default=0, help="Attribute bitmask filter")
+    p_off_search.add_argument("--race", type=int, default=0, help="Race/Type bitmask filter")
+    p_off_search.add_argument("--staples-only", action="store_true", help="Return curated staple showcase cards only")
+    p_off_search.add_argument("--limit", type=int, default=30, help="Maximum results to return")
+    p_off_search.add_argument("--offset", type=int, default=0, help="Result offset")
+
+    p_off_insp = sp_off.add_parser("inspect", parents=[common], help="Inspect an official card and its visual coverage")
+    p_off_insp.add_argument("passcode", help="Official card passcode")
+
+    p_off_clone = sp_off.add_parser("clone", parents=[common], help="Clone an official card into a workspace pack")
+    p_off_clone.add_argument("passcode", help="Official card passcode to clone")
+    p_off_clone.add_argument("--workspace", required=True, help="Target workspace pack (<creator_id>/<pack_id>)")
+    p_off_clone.add_argument("--name", default=None, help="Optional cloned card name")
+
+    p_off_bench = sp_off.add_parser("benchmark", parents=[common], help="Run visual parser/compiler corpus benchmark")
+    p_off_bench.add_argument("--limit", type=int, default=0, help="Limit number of scripts to benchmark (0 = all)")
+    p_off_bench.add_argument("--staples-only", action="store_true", help="Benchmark curated staple showcase cards only")
+    p_off_bench.add_argument("--verify-ocgcore", action="store_true", help="Verify round-tripped Lua in ygopro-core")
+
     return parser
 
 
@@ -818,6 +843,35 @@ def _dispatch(service: StudioService, args: argparse.Namespace) -> dict[str, Any
             return service.room_status(probe_port=args.probe_port)
         if rc == "decode":
             return service.room_decode(args.code)
+
+    if cmd == "official":
+        oc = args.official_cmd
+        if oc == "search":
+            return service.search_official_cards(
+                query=args.query,
+                card_type=args.card_type,
+                attribute=args.attribute,
+                race=args.race,
+                limit=args.limit,
+                offset=args.offset,
+                staples_only=args.staples_only,
+            )
+        if oc == "inspect":
+            code = _parse_int_or_hex(args.passcode)
+            if code is None or code <= 0:
+                raise ValueError(f"Invalid passcode: {args.passcode!r}")
+            return service.inspect_official_card(code)
+        if oc == "clone":
+            code = _parse_int_or_hex(args.passcode)
+            if code is None or code <= 0:
+                raise ValueError(f"Invalid passcode: {args.passcode!r}")
+            return service.clone_official_card(code, args.workspace, new_name=args.name)
+        if oc == "benchmark":
+            return service.official_benchmark(
+                limit=args.limit,
+                staples_only=args.staples_only,
+                verify_ocgcore=args.verify_ocgcore,
+            )
 
     raise ValueError(f"Unsupported command: {cmd!r}")
 
