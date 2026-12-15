@@ -507,7 +507,11 @@ export function buildDefaultStepFromBlock(
       { prompt_idx: 1, label: "Option 1", steps: [] },
       { prompt_idx: 2, label: "Option 2", steps: [] },
     ];
-  } else if (sid === "for_each_matching") {
+  } else if (
+    sid === "for_each_matching" ||
+    sid === "loop_for_each_card" ||
+    sid === "loop_numeric"
+  ) {
     step.steps = [];
   } else if (sid === "psct_conjunction") {
     step.first_steps = [];
@@ -573,8 +577,8 @@ function getStepListAt(
         step.branches?.next_steps ||
         step.branches?.next ||
         [];
-    } else if (slot === "body") {
-      list = step.steps || step.branches?.body || [];
+    } else if (slot === "body" || slot === "steps") {
+      list = step.steps || step.branches?.steps || step.branches?.body || [];
     } else if (slot.startsWith("opt:")) {
       const optIdx = Number(slot.slice(4));
       list = step.options?.[optIdx]?.steps || [];
@@ -631,8 +635,12 @@ export function updateStepListAt(
         target.branches?.next ??
         [];
       nextStep.next_steps = applyRecursive(cur, rest);
-    } else if (slot === "body") {
-      const cur = target.steps ?? target.branches?.body ?? [];
+    } else if (slot === "body" || slot === "steps") {
+      const cur =
+        target.steps ??
+        target.branches?.steps ??
+        target.branches?.body ??
+        [];
       nextStep.steps = applyRecursive(cur, rest);
     } else if (slot.startsWith("opt:")) {
       const optIdx = Number(slot.slice(4));
@@ -672,6 +680,11 @@ function makeUniqueNodeId(eff: VisualEffectGraph, prefix: string): string {
       if (s.first_steps) scan(s.first_steps);
       if (s.next_steps) scan(s.next_steps);
       if (s.steps) scan(s.steps);
+      if (s.branches) {
+        Object.values(s.branches).forEach((b) => {
+          if (Array.isArray(b)) scan(b);
+        });
+      }
       if (s.options) s.options.forEach((o) => scan(o.steps || []));
     }
   };
@@ -2436,6 +2449,137 @@ export function HybridCanvas({
                   </div>
                   <div className="ve-param-row">
                     {inputSpecs.map((spec) => (
+                      <div key={spec.name} className="ve-param-pill">
+                        <span className="ve-param-key">{spec.name}:</span>
+                        {renderParamInput(
+                          spec,
+                          step.params?.[spec.name] ?? spec.default,
+                          (v) => updateStepParam(spec.name, v)
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                  <div className="ve-loop-body">
+                    {renderStepList(
+                      effectIndex,
+                      eff,
+                      lane,
+                      bodySteps,
+                      [...branchPath, idx, "body"],
+                      depth + 1
+                    )}
+                  </div>
+                </div>
+              </React.Fragment>
+            );
+          }
+
+          // 4b. Structured Card Iterator / Numeric Loops
+          if (
+            isShortId(step.block_id, "loop_for_each_card") ||
+            isShortId(step.block_id, "loop_numeric")
+          ) {
+            const isCardLoop = isShortId(step.block_id, "loop_for_each_card");
+            const bodySteps =
+              step.steps ?? step.branches?.steps ?? step.branches?.body ?? [];
+            const varName = String(
+              step.params?.var_name ?? (isCardLoop ? "tc" : "i")
+            );
+            const loopTitle = isCardLoop
+              ? `For each ${varName} in ${String(
+                  step.params?.iter_expr ?? "aux.Next(g)"
+                )}`
+              : `For ${varName} = ${String(
+                  step.params?.start_expr ?? "1"
+                )} to ${String(step.params?.end_expr ?? "1")}`;
+            const fallbackLoopInputs: BlockInputSpec[] = isCardLoop
+              ? [
+                  { name: "var_name", type: "string", default: "tc" },
+                  {
+                    name: "iter_expr",
+                    type: "lua_expr",
+                    default: "aux.Next(g)",
+                  },
+                ]
+              : [
+                  { name: "var_name", type: "string", default: "i" },
+                  { name: "start_expr", type: "int_expr", default: "1" },
+                  { name: "end_expr", type: "int_expr", default: "1" },
+                  { name: "step_expr", type: "int_expr", default: "1" },
+                ];
+            const loopInputs =
+              inputSpecs.length > 0 ? inputSpecs : fallbackLoopInputs;
+
+            return (
+              <React.Fragment key={`${idx}-${step.block_id}`}>
+                {renderConjunctionDivider()}
+                <div className="ve-branch-node ve-branch-loop">
+                  <div className="ve-block-head">
+                    <div className="ve-block-title-row">
+                      <Repeat size={14} color="var(--accent-emerald)" />
+                      <span className="ve-block-name">{loopTitle}</span>
+                      <span className="badge badge-emerald">
+                        {isCardLoop ? "Card Loop" : "Numeric Loop"}
+                      </span>
+                    </div>
+                    <div className="ve-block-actions">
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-ghost"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onSelectTarget({
+                            effectIndex,
+                            lane,
+                            branchPath: [...branchPath, idx, "body"],
+                          });
+                        }}
+                      >
+                        <Plus size={11} />
+                        <span>Target Loop Body</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="ve-icon-btn"
+                        title="Move Up"
+                        disabled={idx === 0}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          moveStep(-1);
+                        }}
+                      >
+                        <ArrowUp size={12} />
+                      </button>
+                      <button
+                        type="button"
+                        className="ve-icon-btn"
+                        title="Move Down"
+                        disabled={idx === steps.length - 1}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          moveStep(1);
+                        }}
+                      >
+                        <ArrowDown size={12} />
+                      </button>
+                      <button
+                        type="button"
+                        className="ve-icon-btn ve-icon-danger"
+                        title="Remove Loop"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          deleteStep();
+                        }}
+                      >
+                        <Trash2 size={12} />
+                      </button>
+                    </div>
+                  </div>
+                  <div
+                    className="ve-param-row"
+                    onClick={(e) => e.stopPropagation()}
+                  >
+                    {loopInputs.map((spec) => (
                       <div key={spec.name} className="ve-param-pill">
                         <span className="ve-param-key">{spec.name}:</span>
                         {renderParamInput(

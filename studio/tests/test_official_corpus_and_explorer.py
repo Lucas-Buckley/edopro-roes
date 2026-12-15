@@ -138,20 +138,45 @@ class OfficialCorpusAndExplorerTests(unittest.TestCase):
             f"Expected official scripts directory at {official_scripts_dir}",
         )
 
-        report = run_corpus_benchmark(scripts_dir=official_scripts_dir, limit=300)
+        report = run_corpus_benchmark(scripts_dir=official_scripts_dir, limit=500)
         self.assertTrue(report["ok"])
-        self.assertEqual(report["total_scripts"], 300)
+        self.assertEqual(report["total_scripts"], 500)
         self.assertEqual(report["parse_errors"], 0)
-        self.assertEqual(report["parsed_ok"], 300)
+        self.assertEqual(report["parsed_ok"], 500)
         self.assertGreater(report["zero_raw_lua_scripts"], 0)
+        self.assertGreaterEqual(report["zero_raw_lua_pct"], 90.0)
+        self.assertGreaterEqual(report["step_visual_pct"], 95.0)
 
         serialized = json.dumps(report)
         round_tripped = json.loads(serialized)
-        self.assertEqual(round_tripped["total_scripts"], 300)
-        self.assertEqual(round_tripped["parsed_ok"], 300)
+        self.assertEqual(round_tripped["total_scripts"], 500)
+        self.assertEqual(round_tripped["parsed_ok"], 500)
         self.assertEqual(round_tripped["parse_errors"], 0)
-        self.assertIn("step_visual_pct", round_tripped)
-        self.assertIn("zero_raw_lua_pct", round_tripped)
+        self.assertGreaterEqual(round_tripped["zero_raw_lua_pct"], 90.0)
+        self.assertGreaterEqual(round_tripped["step_visual_pct"], 95.0)
+
+    def test_stratified_lifted_official_cards_compile_and_verify_in_ocgcore(self) -> None:
+        official_scripts_dir = (ROES_ROOT / "vendor" / "CardScripts" / "official").resolve()
+        self.assertTrue(
+            official_scripts_dir.is_dir(),
+            f"Expected official scripts directory at {official_scripts_dir}",
+        )
+
+        report = run_corpus_benchmark(
+            scripts_dir=official_scripts_dir,
+            limit=500,
+            verify_sample=50,
+        )
+        self.assertEqual(report["total_scripts"], 500)
+        self.assertEqual(report["parse_errors"], 0)
+        self.assertEqual(report["sample_ocgcore_tested"], 50)
+        self.assertEqual(
+            report["sample_ocgcore_failed"],
+            0,
+            f"ocgcore sample verification failures: {report['sample_ocgcore_failures']}",
+        )
+        self.assertEqual(report["sample_ocgcore_passed"], 50)
+        self.assertTrue(report["ok"])
 
     def test_official_card_search_inspect_and_clone(self) -> None:
         # Search by name
