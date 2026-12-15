@@ -40,6 +40,21 @@ export function App() {
     []
   );
 
+  const handleToast = useCallback(
+    (kind: "success" | "error" | "info", msg: string) => {
+      notify(kind, msg);
+    },
+    [notify]
+  );
+
+  const handleOpenVisualEditor = useCallback(
+    (workspaceKey: string, passcode: number) => {
+      setVisualTarget({ workspaceKey, passcode });
+      setActiveTab("visual");
+    },
+    []
+  );
+
   const refreshStatus = useCallback(async () => {
     try {
       const nextStatus = await studioApi.getStatus();
@@ -134,18 +149,15 @@ export function App() {
 
         {activeTab === "visual" && (
           <VisualEditorPage
-            onToast={(kind, msg) => notify(kind, msg)}
+            onToast={handleToast}
             activeWorkspaceKey={visualTarget.workspaceKey}
             activePasscode={visualTarget.passcode}
           />
         )}
         {activeTab === "creator" && (
           <CreatorPublishPage
-            onToast={(kind, msg) => notify(kind, msg)}
-            onOpenVisualEditor={(workspaceKey, passcode) => {
-              setVisualTarget({ workspaceKey, passcode });
-              setActiveTab("visual");
-            }}
+            onToast={handleToast}
+            onOpenVisualEditor={handleOpenVisualEditor}
           />
         )}
       </main>

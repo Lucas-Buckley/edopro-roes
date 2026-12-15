@@ -631,12 +631,14 @@ export function VisualEditorPage({
   const skipNextCompileRef = useRef<boolean>(false);
   const skipNextPsctSyncRef = useRef<boolean>(false);
   const syncEpochRef = useRef<number>(0);
+  const onToastRef = useRef(onToast);
+  onToastRef.current = onToast;
 
   const toast = useCallback(
     (kind: "success" | "error" | "info", msg: string) => {
-      onToast?.(kind, msg);
+      onToastRef.current?.(kind, msg);
     },
-    [onToast]
+    []
   );
 
   const loadBlocks = useCallback(
@@ -965,8 +967,10 @@ export function VisualEditorPage({
         }
         if (epoch !== syncEpochRef.current) return;
 
-        setActiveCard(card);
-        if (!card) return;
+        if (!card) {
+          setActiveCard(null);
+          return;
+        }
         setSelectedPasscode(card.passcode);
 
         const packArg = mode === "workspace" ? packKey : undefined;
@@ -981,6 +985,7 @@ export function VisualEditorPage({
             typeof card.lua_source === "string" && Boolean(card.lua_source.trim());
           skipNextCompileRef.current = hasLua;
           skipNextPsctSyncRef.current = true;
+          setActiveCard(card);
           setProgram(norm);
           setActiveTarget({ effectIndex: 0, lane: "operations" });
           if (hasLua && card.lua_source) {
@@ -1013,6 +1018,7 @@ export function VisualEditorPage({
           );
           skipNextCompileRef.current = true;
           skipNextPsctSyncRef.current = true;
+          setActiveCard(card);
           setProgram(norm);
           setLuaSource(card.lua_source);
           setSyntaxErrors(parsed.syntax_errors || []);
@@ -1049,6 +1055,7 @@ export function VisualEditorPage({
             []) as PsctFallbackHighlight[];
           skipNextPsctSyncRef.current = true;
           skipNextCompileRef.current = true;
+          setActiveCard(card);
           setProgram(norm);
           setPsctText(card.effect_text);
           setFallbackHighlights(hls);
@@ -1061,6 +1068,9 @@ export function VisualEditorPage({
           setActiveTarget({ effectIndex: 0, lane: "operations" });
           await compileProgram(norm, packArg, epoch);
         } else {
+          skipNextPsctSyncRef.current = true;
+          skipNextCompileRef.current = true;
+          setActiveCard(card);
           setFallbackHighlights([]);
           setCoverageRatio(1);
           setProgram(createEmptyProgram(card.passcode, card.name));
@@ -1659,6 +1669,8 @@ export function VisualEditorPage({
         },
         luaSource
       );
+      skipNextCompileRef.current = true;
+      skipNextPsctSyncRef.current = true;
       setActiveCard((prev) =>
         prev
           ? {

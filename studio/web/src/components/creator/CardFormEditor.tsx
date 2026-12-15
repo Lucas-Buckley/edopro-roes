@@ -376,11 +376,42 @@ export function CardFormEditor({
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [setcodeHexInput, setSetcodeHexInput] = useState("0x0000");
+  const [numericInputs, setNumericInputs] = useState<
+    Partial<Record<"level" | "atk" | "def" | "lscale" | "rscale", string>>
+  >({});
 
   const selectedCard = useMemo(
     () => cards.find((c) => c.passcode === selectedPasscode) ?? null,
     [cards, selectedPasscode]
   );
+
+  const handleNumericChange = (
+    field: "level" | "atk" | "def" | "lscale" | "rscale",
+    raw: string
+  ) => {
+    setNumericInputs((prev) => ({ ...prev, [field]: raw }));
+    if (raw.trim() !== "") {
+      const parsed = Number(raw);
+      if (Number.isFinite(parsed)) {
+        setDraft((p) => ({ ...p, [field]: parsed }));
+      }
+    }
+  };
+
+  const handleNumericBlur = (
+    field: "level" | "atk" | "def" | "lscale" | "rscale"
+  ) => {
+    setNumericInputs((prev) => {
+      if (!(field in prev)) return prev;
+      const raw = (prev[field] ?? "").trim();
+      const next = { ...prev };
+      delete next[field];
+      if (raw === "") {
+        setDraft((p) => ({ ...p, [field]: 0 }));
+      }
+      return next;
+    });
+  };
 
   // Sync draft when selected card or pack changes
   useEffect(() => {
@@ -389,6 +420,7 @@ export function CardFormEditor({
     if (selectedCard) {
       const next = cardToDraft(selectedCard);
       setDraft(next);
+      setNumericInputs({});
       setSetcodeHexInput(formatSetcodeHex(next.setcode));
     } else if (cards.length > 0) {
       onSelectPasscode(cards[0].passcode);
@@ -396,6 +428,7 @@ export function CardFormEditor({
       const nextCode = computeNextFreePasscode([], passcodeBlock);
       const empty = createEmptyDraft(nextCode, 1, setCodePrefix);
       setDraft(empty);
+      setNumericInputs({});
       setSetcodeHexInput("0x0000");
       setIsNewDraft(true);
     }
@@ -1295,13 +1328,9 @@ export function CardFormEditor({
                     min={0}
                     max={13}
                     className="input mono"
-                    value={draft.level}
-                    onChange={(e) =>
-                      setDraft((p) => ({
-                        ...p,
-                        level: Number(e.target.value || 0),
-                      }))
-                    }
+                    value={numericInputs.level ?? String(draft.level)}
+                    onChange={(e) => handleNumericChange("level", e.target.value)}
+                    onBlur={() => handleNumericBlur("level")}
                   />
                 </div>
 
@@ -1310,13 +1339,9 @@ export function CardFormEditor({
                   <input
                     type="number"
                     className="input mono"
-                    value={draft.atk}
-                    onChange={(e) =>
-                      setDraft((p) => ({
-                        ...p,
-                        atk: Number(e.target.value || 0),
-                      }))
-                    }
+                    value={numericInputs.atk ?? String(draft.atk)}
+                    onChange={(e) => handleNumericChange("atk", e.target.value)}
+                    onBlur={() => handleNumericBlur("atk")}
                   />
                 </div>
 
@@ -1326,13 +1351,9 @@ export function CardFormEditor({
                     <input
                       type="number"
                       className="input mono"
-                      value={draft.def}
-                      onChange={(e) =>
-                        setDraft((p) => ({
-                          ...p,
-                          def: Number(e.target.value || 0),
-                        }))
-                      }
+                      value={numericInputs.def ?? String(draft.def)}
+                      onChange={(e) => handleNumericChange("def", e.target.value)}
+                      onBlur={() => handleNumericBlur("def")}
                     />
                   </div>
                 ) : (
@@ -1356,13 +1377,11 @@ export function CardFormEditor({
                         min={0}
                         max={13}
                         className="input mono"
-                        value={draft.lscale}
+                        value={numericInputs.lscale ?? String(draft.lscale)}
                         onChange={(e) =>
-                          setDraft((p) => ({
-                            ...p,
-                            lscale: Number(e.target.value || 0),
-                          }))
+                          handleNumericChange("lscale", e.target.value)
                         }
+                        onBlur={() => handleNumericBlur("lscale")}
                       />
                     </div>
                     <div className="field-group">
@@ -1372,13 +1391,11 @@ export function CardFormEditor({
                         min={0}
                         max={13}
                         className="input mono"
-                        value={draft.rscale}
+                        value={numericInputs.rscale ?? String(draft.rscale)}
                         onChange={(e) =>
-                          setDraft((p) => ({
-                            ...p,
-                            rscale: Number(e.target.value || 0),
-                          }))
+                          handleNumericChange("rscale", e.target.value)
                         }
+                        onBlur={() => handleNumericBlur("rscale")}
                       />
                     </div>
                   </>

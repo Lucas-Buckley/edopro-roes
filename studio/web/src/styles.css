@@ -759,6 +759,7 @@ textarea {
   max-width: 420px;
   width: calc(100% - 40px);
   z-index: 80;
+  pointer-events: none;
 }
 
 .toast-item {
@@ -771,6 +772,11 @@ textarea {
   background: var(--bg-elevated);
   border: 1px solid var(--border-strong);
   box-shadow: var(--shadow-lg);
+  pointer-events: none;
+}
+
+.toast-item button {
+  pointer-events: auto;
 }
 
 .toast-item.toast-success {
