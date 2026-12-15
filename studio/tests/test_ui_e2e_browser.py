@@ -1622,6 +1622,9 @@ class StudioBrowserE2ETests(unittest.TestCase):
                 "Boolean(document.querySelector('#join-room-code-input'))",
                 desc="Play & Host Room page loaded",
             )
+            room_page_text = str(cdp.eval_js("document.body.innerText"))
+            self.assertIn("Joining Network Requirements", room_page_text)
+            self.assertIn("never need UPnP", room_page_text)
             swept_room = cdp.assert_all_visible_inputs_editable("Play & Host Room page")
             self.assertGreaterEqual(swept_room, 6)
 
@@ -1647,8 +1650,29 @@ class StudioBrowserE2ETests(unittest.TestCase):
             )
             cdp.wait_js(
                 "document.body.innerText.includes('LIVE ROOM') && "
-                "document.body.innerText.includes('EDOPRO-ROOM-')",
-                desc="Hosted room live with EDOPRO-ROOM invite code",
+                "document.body.innerText.includes('EDOPRO-ROOM-') && "
+                "document.body.innerText.includes('Friends joining need:')",
+                desc="Hosted room live with EDOPRO-ROOM invite code and joiner requirement summary",
+            )
+            live_code = str(
+                cdp.eval_js(
+                    "Array.from(document.querySelectorAll('.code-box span')).map(s => (s.innerText || '').trim()).find(t => t.startsWith('EDOPRO-ROOM-')) || ''"
+                )
+            )
+            self.assertTrue(live_code.startswith("EDOPRO-ROOM-"))
+            cdp.type_into(
+                "document.querySelector('#join-room-code-input')",
+                live_code,
+                desc="Paste live EDOPRO-ROOM invite code into Join input",
+            )
+            cdp.click_element(
+                _find_button_by_text("Inspect Room Code"),
+                desc="Inspect Room Code button",
+            )
+            cdp.wait_js(
+                "document.body.innerText.includes('Sync & Prepare to Join') && "
+                "document.body.innerText.includes('UI Test Room')",
+                desc="Decoded room displays dynamic joiner transport guidance",
             )
             cdp.click_element(
                 _find_button_by_text("Stop Hosting"),

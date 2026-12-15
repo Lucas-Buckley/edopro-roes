@@ -27,11 +27,82 @@ import {
 } from "../api/client";
 import type { ToastKind } from "../components/ToastBanner";
 
-interface PlayRoomPageProps {
+export interface PlayRoomPageProps {
   status: StudioStatus | null;
   onRefreshStatus: () => Promise<void>;
   onRoomActiveChange: (active: boolean) => void;
   notify: (kind: ToastKind, title: string, message?: string) => void;
+}
+
+interface JoinTransportGuidance {
+  tone: "emerald" | "cyan" | "amber";
+  title: string;
+  detail: string;
+  hostSideSummary: string;
+}
+
+function getJoinTransportGuidance(
+  transportHint: string | undefined,
+  host: string,
+  port: number,
+  env: { tailscaleAvailable: boolean; cloudflaredAvailable: boolean }
+): JoinTransportGuidance {
+  const hint = (transportHint || "direct").toLowerCase();
+  if (hint === "upnp" || hint === "nat-pmp") {
+    return {
+      tone: "emerald",
+      title: "No extra network setup required to join",
+      detail:
+        "Standard outbound internet works — you do not need UPnP, port forwarding, or Tailscale.",
+      hostSideSummary: "No extra network setup (normal internet works)",
+    };
+  }
+  if (hint === "tailscale") {
+    return {
+      tone: env.tailscaleAvailable ? "cyan" : "amber",
+      title: env.tailscaleAvailable
+        ? "Tailscale required (detected on your device)"
+        : "Tailscale required to join this room",
+      detail: env.tailscaleAvailable
+        ? "Ensure your Tailscale client is signed into the host's Tailnet (or shared node) before joining."
+        : "Both players must be on the same Tailscale Tailnet. Tailscale was not detected locally on this device.",
+      hostSideSummary: "Must be connected to your Tailscale Tailnet",
+    };
+  }
+  if (hint === "cloudflared") {
+    return {
+      tone: env.cloudflaredAvailable ? "cyan" : "amber",
+      title: env.cloudflaredAvailable
+        ? "Cloudflare TCP client required (cloudflared detected)"
+        : "Cloudflare TCP client (cloudflared) required",
+      detail: `EDOPro uses raw TCP: run \`cloudflared access tcp --hostname ${host} --url 127.0.0.1:${port}\`, then connect EDOPro to 127.0.0.1:${port}.`,
+      hostSideSummary: `Need \`cloudflared access tcp\` for raw TCP (tunnel: ${host})`,
+    };
+  }
+  if (hint === "lan") {
+    return {
+      tone: "amber",
+      title: "Same local network (LAN) required",
+      detail:
+        "You must be on the same local Wi-Fi / router (or LAN VPN) as the host.",
+      hostSideSummary: "Must be on the same local Wi-Fi / LAN",
+    };
+  }
+  if (hint === "loopback") {
+    return {
+      tone: "amber",
+      title: "Same machine only (localhost)",
+      detail: "127.0.0.1 is only reachable from the host's own computer.",
+      hostSideSummary: "This machine only (127.0.0.1)",
+    };
+  }
+  return {
+    tone: "cyan",
+    title: "Direct host connection",
+    detail:
+      "Requires standard outbound internet access (no UPnP or port forwarding on your side) if the host is public, or shared LAN/VPN if private.",
+    hostSideSummary: "Direct access to the listed host & port",
+  };
 }
 
 export function PlayRoomPage({
@@ -226,11 +297,16 @@ export function PlayRoomPage({
 
   const handleJoinCodeChange = (val: string) => {
     setJoinCodeInput(val);
-    if (val.trim().startsWith("EDOPRO-ROOM-") && val.trim().length > 24) {
-      void decodeCode(val);
-    } else if (!val.trim()) {
+    if (!val.trim()) {
       setDecodedRoom(null);
       setJoinReady(false);
+    }
+  };
+
+  const handleJoinCodePaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+    const pasted = e.clipboardData.getData("text");
+    if (pasted.trim().startsWith("EDOPRO-ROOM-") && pasted.trim().length > 24) {
+      void decodeCode(pasted);
     }
   };
 
@@ -364,6 +440,23 @@ export function PlayRoomPage({
   const upnpMapped = Boolean(discovery?.upnp?.ok);
   const tailscaleAvailable = Boolean(discovery?.tailscale?.available);
   const activeKeys = selectedPackKeys ?? subscribedPacks.map((p) => p.pack_key);
+
+  const liveHostJoinGuidance = roomStatus?.primary_endpoint
+    ? getJoinTransportGuidance(
+        roomStatus.primary_endpoint.transport_hint,
+        roomStatus.primary_endpoint.host,
+        roomStatus.primary_endpoint.port,
+        { tailscaleAvailable, cloudflaredAvailable }
+      )
+    : null;
+  const decodedJoinGuidance = decodedRoom
+    ? getJoinTransportGuidance(
+        decodedRoom.transport_hint,
+        decodedRoom.host,
+        decodedRoom.port,
+        { tailscaleAvailable, cloudflaredAvailable }
+      )
+    : null;
 
   return (
     <div>
@@ -557,6 +650,20 @@ export function PlayRoomPage({
                 ({roomStatus.primary_endpoint?.label}) •{" "}
                 {roomStatus.required_packs.length} required pack(s)
               </div>
+              {liveHostJoinGuidance ? (
+                <div
+                  style={{
+                    fontSize: 12,
+                    color: "var(--text-secondary)",
+                    marginTop: 4,
+                  }}
+                >
+                  Friends joining need:{" "}
+                  <strong style={{ color: "var(--text-primary)" }}>
+                    {liveHostJoinGuidance.hostSideSummary}
+                  </strong>
+                </div>
+              ) : null}
             </div>
           ) : null}
 
@@ -749,11 +856,55 @@ export function PlayRoomPage({
             </h2>
           </div>
 
-          <p style={{ margin: "0 0 12px", fontSize: 12.5, color: "var(--text-secondary)" }}>
+          <p style={{ margin: "0 0 10px", fontSize: 12.5, color: "var(--text-secondary)" }}>
             Paste your friend&apos;s <span className="mono">EDOPRO-ROOM-</span>{" "}
             invite code to inspect their endpoint, trust status, and required
             custom packs before syncing.
           </p>
+
+          <div
+            style={{
+              background: "var(--bg-input)",
+              border: "1px solid var(--border-subtle)",
+              borderRadius: "var(--radius-md)",
+              padding: "10px 12px",
+              marginBottom: 14,
+              fontSize: 12,
+              color: "var(--text-secondary)",
+            }}
+          >
+            <div
+              className="field-label"
+              style={{ color: "var(--text-primary)", marginBottom: 4 }}
+            >
+              Joining Network Requirements
+            </div>
+            <div style={{ marginBottom: 4 }}>
+              Joining is simpler than hosting — you{" "}
+              <strong style={{ color: "var(--text-primary)" }}>
+                never need UPnP or router port forwarding
+              </strong>
+              . Requirements depend only on how the host exposes their room:
+            </div>
+            <ul style={{ margin: 0, paddingLeft: 16, lineHeight: 1.55 }}>
+              <li>
+                <strong>UPnP / Public Host:</strong> Normal outbound internet
+                only (no extra setup).
+              </li>
+              <li>
+                <strong>Tailscale:</strong> Must be signed into the host&apos;s
+                Tailscale Tailnet.
+              </li>
+              <li>
+                <strong>LAN:</strong> Must be on the same local Wi-Fi / LAN.
+              </li>
+              <li>
+                <strong>Cloudflare Tunnel:</strong> Requires{" "}
+                <span className="mono">cloudflared access tcp</span> for raw
+                EDOPro TCP.
+              </li>
+            </ul>
+          </div>
 
           <form
             onSubmit={(e) => {
@@ -771,6 +922,7 @@ export function PlayRoomPage({
                 style={{ fontSize: 12, minHeight: 74 }}
                 value={joinCodeInput}
                 onChange={(e) => handleJoinCodeChange(e.target.value)}
+                onPaste={handleJoinCodePaste}
                 placeholder="Paste EDOPRO-ROOM-... invite code here"
               />
             </div>
@@ -861,6 +1013,23 @@ export function PlayRoomPage({
                     <span>{copiedHostAddr ? "Copied" : "Copy Address"}</span>
                   </button>
                 </div>
+
+                {decodedJoinGuidance ? (
+                  <div
+                    className={`callout callout-${decodedJoinGuidance.tone}`}
+                    style={{ marginBottom: decodedRoom.host_creator_id ? 10 : 0 }}
+                  >
+                    <Network size={15} style={{ flexShrink: 0, marginTop: 2 }} />
+                    <div style={{ fontSize: 12 }}>
+                      <div>
+                        <strong>{decodedJoinGuidance.title}</strong>
+                      </div>
+                      <div style={{ marginTop: 2 }}>
+                        {decodedJoinGuidance.detail}
+                      </div>
+                    </div>
+                  </div>
+                ) : null}
 
                 {decodedRoom.host_creator_id ? (
                   <div
