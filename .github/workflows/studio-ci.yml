@@ -123,26 +123,26 @@ jobs:
         with:
           submodules: recursive
 
-      - name: Set up MSYS2 MinGW-w64 toolchain and dependencies
+      - name: Set up MSYS2 UCRT64 toolchain and dependencies
         uses: msys2/setup-msys2@v2
         with:
-          msystem: MINGW64
+          msystem: UCRT64
           update: true
           install: >-
-            mingw-w64-x86_64-gcc
-            mingw-w64-x86_64-meson
-            mingw-w64-x86_64-ninja
-            mingw-w64-x86_64-pkgconf
-            mingw-w64-x86_64-cmake
-            mingw-w64-x86_64-freetype
-            mingw-w64-x86_64-libgit2
-            mingw-w64-x86_64-libevent
-            mingw-w64-x86_64-nlohmann-json
-            mingw-w64-x86_64-fmt
-            mingw-w64-x86_64-curl
-            mingw-w64-x86_64-sqlite3
-            mingw-w64-x86_64-libpng
-            mingw-w64-x86_64-libjpeg-turbo
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-meson
+            mingw-w64-ucrt-x86_64-ninja
+            mingw-w64-ucrt-x86_64-pkgconf
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-freetype
+            mingw-w64-ucrt-x86_64-libgit2
+            mingw-w64-ucrt-x86_64-libevent
+            mingw-w64-ucrt-x86_64-nlohmann-json
+            mingw-w64-ucrt-x86_64-fmt
+            mingw-w64-ucrt-x86_64-curl
+            mingw-w64-ucrt-x86_64-sqlite3
+            mingw-w64-ucrt-x86_64-libpng
+            mingw-w64-ucrt-x86_64-libjpeg-turbo
 
       - name: Configure and compile EDOPro Windows client
         run: |
