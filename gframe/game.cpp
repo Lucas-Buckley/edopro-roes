@@ -651,7 +651,7 @@ void Game::Initialize() {
 	btnDeleteDeck = AlignElementWithParent(env->addButton(Scale(225, 95, 290, 120), wDeckEdit, BUTTON_DELETE_DECK, gDataManager->GetSysString(1308).data()));
 	defaultStrings.emplace_back(btnDeleteDeck, 1308);
 	{
-		auto deckCustom = irr::gui::CGUICustomText::addCustomText(L"", false, env, nullptr, -1, Scale(430, 137, 615, 157));
+		auto deckCustom = irr::gui::CGUICustomText::addCustomText(L"", false, env, env->getRootGUIElement(), -1, Scale(430, 137, 615, 157));
 		deckCustom->setTextAlignment(irr::gui::EGUIA_CENTER, irr::gui::EGUIA_CENTER);
 		deckCustom->setTextAutoScrolling(irr::gui::CGUICustomText::LEFT_TO_RIGHT_BOUNCING, 0, 1.0f, 0, 120, 300);
 		deckCustom->setOverrideColor(irr::video::SColor(255, 240, 195, 70));

@@ -42,6 +42,8 @@ CGUICustomText::CGUICustomText(const wchar_t* text, bool border, IGUIEnvironment
 
 CGUICustomText* CGUICustomText::addCustomText(const wchar_t* text, bool border, IGUIEnvironment* environment,
 											  IGUIElement* parent, s32 id, const core::rect<s32>& rectangle, bool background) {
+	if(!parent && environment)
+		parent = environment->getRootGUIElement();
 	CGUICustomText* obj = new CGUICustomText(text, border, environment, parent, id, rectangle, background);
 	obj->drop();
 	return obj;
