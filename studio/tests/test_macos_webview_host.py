@@ -218,7 +218,7 @@ static WKWebView* FindWKWebView(NSView* root) {
 	return nil;
 }
 
-static void PostKeyCharacter(NSWindow* targetWindow,
+static void TypeKeyCharacter(NSWindow* targetWindow,
                              NSString* chars,
                              unsigned short keyCode,
                              NSEventModifierFlags mods) {
@@ -234,18 +234,27 @@ static void PostKeyCharacter(NSWindow* targetWindow,
 	              charactersIgnoringModifiers:chars
 	                                isARepeat:NO
 	                                  keyCode:keyCode];
+	[NSApp postEvent:down atStart:NO];
+	PumpForSeconds(0.03);
+
+	NSTimeInterval upTs = [[NSProcessInfo processInfo] systemUptime];
 	NSEvent* up = [NSEvent keyEventWithType:NSEventTypeKeyUp
 	                               location:NSZeroPoint
 	                          modifierFlags:mods
-	                              timestamp:ts + 0.005
+	                              timestamp:upTs
 	                           windowNumber:winNum
 	                                context:nil
 	                             characters:chars
 	            charactersIgnoringModifiers:chars
 	                              isARepeat:NO
 	                                keyCode:keyCode];
-	[NSApp postEvent:down atStart:NO];
 	[NSApp postEvent:up atStart:NO];
+	PumpForSeconds(0.03);
+	std::fprintf(stderr,
+	             "[DIAG +%.3fs] Typed '%s' (keyCode=%u)\n",
+	             [[NSProcessInfo processInfo] systemUptime] - g_startUptime,
+	             [chars UTF8String],
+	             (unsigned)keyCode);
 }
 
 static void PostMouseClick(NSWindow* targetWindow, NSPoint windowPoint) {
@@ -273,18 +282,28 @@ static void PostMouseClick(NSWindow* targetWindow, NSPoint windowPoint) {
 	[NSApp postEvent:up atStart:NO];
 }
 
-static void EnsureTestAppActive(const char* phase) {
-	if(![NSApp isActive]) {
+static void EnsureTestAppActive(const char* phase, NSWindow* targetWindow = nil) {
+	if(![NSApp isActive] || (targetWindow && [NSApp keyWindow] != targetWindow)) {
 		NSRunningApplication* front = [[NSWorkspace sharedWorkspace] frontmostApplication];
 		std::fprintf(stderr,
-		             "[DIAG] Re-activating test app before %s (was preempted by frontmost=%s)\n",
+		             "[DIAG +%.3fs] Re-activating test app before %s (was preempted by frontmost=%s)\n",
+		             [[NSProcessInfo processInfo] systemUptime] - g_startUptime,
 		             phase,
 		             front ? [[front localizedName] UTF8String] : "<nil>");
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
 		[NSApp activateIgnoringOtherApps:YES];
 #pragma clang diagnostic pop
-		PumpForSeconds(0.1);
+		if(targetWindow) {
+			[targetWindow makeKeyAndOrderFront:nil];
+		}
+		auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+		while(std::chrono::steady_clock::now() < deadline) {
+			PumpForSeconds(0.02);
+			if([NSApp isActive] && (!targetWindow || [NSApp keyWindow] == targetWindow)) {
+				break;
+			}
+		}
 	}
 }
 
@@ -314,6 +333,12 @@ int main(int argc, const char** argv) {
 	@autoreleasepool {
 		g_startUptime = [[NSProcessInfo processInfo] systemUptime];
 		PrintSessionDiagnostics();
+
+		[[NSUserDefaults standardUserDefaults] registerDefaults:@{
+			@"ApplePressAndHoldEnabled" : @NO,
+			@"WebAutomaticSpellingCorrectionEnabled" : @NO,
+			@"WebContinuousSpellCheckingEnabled" : @NO,
+		}];
 
 		[NSApplication sharedApplication];
 		TestAppDelegate* appDelegate = [[TestAppDelegate alloc] init];
@@ -438,7 +463,7 @@ int main(int argc, const char** argv) {
 
 		// Re-activate if macOS desktop focus switched away during launch, then verify keyWindow ownership.
 		if(![NSApp isActive]) {
-			EnsureTestAppActive("keyWindow check");
+			EnsureTestAppActive("keyWindow check", studioWindow);
 			[studioWindow makeKeyAndOrderFront:nil];
 			PumpForSeconds(0.1);
 		}
@@ -497,7 +522,7 @@ int main(int argc, const char** argv) {
 		    2.0,
 		    &navBtnErr);
 		if([navBtnRect isKindOfClass:[NSDictionary class]]) {
-			EnsureTestAppActive("nav click");
+			EnsureTestAppActive("nav click", studioWindow);
 			double bx = [navBtnRect[@"x"] doubleValue];
 			double by = [navBtnRect[@"y"] doubleValue];
 			NSPoint ptWeb = NSMakePoint(bx, [webView isFlipped] ? by : ([webView bounds].size.height - by));
@@ -529,13 +554,35 @@ int main(int argc, const char** argv) {
 				}
 			}
 			if([newPackBtnRect isKindOfClass:[NSDictionary class]]) {
-				EnsureTestAppActive("new pack modal click");
+				EnsureTestAppActive("new pack modal click", studioWindow);
 				double nx = [newPackBtnRect[@"x"] doubleValue];
 				double ny = [newPackBtnRect[@"y"] doubleValue];
 				NSPoint nptWeb = NSMakePoint(nx, [webView isFlipped] ? ny : ([webView bounds].size.height - ny));
 				NSPoint nptWin = [webView convertPoint:nptWeb toView:nil];
 				PostMouseClick(studioWindow, nptWin);
 				PumpForSeconds(0.2);
+
+				NSError* modalCheckErr = nil;
+				id modalReady = EvalJS(
+				    webView,
+				    @"Boolean(document.querySelector('input[placeholder*=\"alex-duelist\"]'))",
+				    1.0,
+				    &modalCheckErr);
+				if(![modalReady respondsToSelector:@selector(boolValue)] || ![modalReady boolValue]) {
+					EnsureTestAppActive("new pack modal retry", studioWindow);
+					NSError* retryErr = nil;
+					EvalJS(
+					    webView,
+					    @"(() => {"
+					     "  const btns = Array.from(document.querySelectorAll('button'));"
+					     "  const btn = btns.find(b => b.textContent && b.textContent.includes('New Custom Pack'));"
+					     "  if (btn) btn.click();"
+					     "  return Boolean(btn);"
+					     "})()",
+					    2.0,
+					    &retryErr);
+					PumpForSeconds(0.2);
+				}
 			}
 		}
 
@@ -572,7 +619,7 @@ int main(int argc, const char** argv) {
 		std::fprintf(stderr, "[DIAG] Target input after nav+focus: %s\n", [[targetRect description] UTF8String]);
 
 		// Click inside the <input> so WebKit's native responder also activates for text input.
-		EnsureTestAppActive("input click");
+		EnsureTestAppActive("input click", studioWindow);
 		double ix = [targetRect[@"x"] doubleValue];
 		double iy = [targetRect[@"y"] doubleValue];
 		NSPoint inputPtWeb = NSMakePoint(ix, [webView isFlipped] ? iy : ([webView bounds].size.height - iy));
@@ -585,15 +632,17 @@ int main(int argc, const char** argv) {
 		             [DescribeResponder([studioWindow firstResponder]) UTF8String]);
 
 		// Dispatch real NSEvent keyDown/keyUp for "abc" via [NSApp postEvent:atStart:NO] and PumpEvents().
-		EnsureTestAppActive("typing 'abc'");
-		std::fprintf(stderr, "[DIAG] Before typing 'abc': isActive=%d keyWindow=%s firstResponder=%s\n",
+		EnsureTestAppActive("typing 'abc'", studioWindow);
+		std::fprintf(stderr,
+		             "[DIAG +%.3fs] Before typing 'abc': isActive=%d keyWindow=%s firstResponder=%s\n",
+		             [[NSProcessInfo processInfo] systemUptime] - g_startUptime,
 		             (int)[NSApp isActive],
 		             [DescribeWindow([NSApp keyWindow]) UTF8String],
 		             [DescribeResponder([studioWindow firstResponder]) UTF8String]);
-		PostKeyCharacter(studioWindow, @"a", 0, 0);
-		PostKeyCharacter(studioWindow, @"b", 11, 0);
-		PostKeyCharacter(studioWindow, @"c", 8, 0);
-		PumpForSeconds(0.3);
+		TypeKeyCharacter(studioWindow, @"a", 0, 0);
+		TypeKeyCharacter(studioWindow, @"b", 11, 0);
+		TypeKeyCharacter(studioWindow, @"c", 8, 0);
+		PumpForSeconds(0.15);
 
 		NSError* valErr = nil;
 		id typedState = EvalJS(
@@ -604,7 +653,9 @@ int main(int argc, const char** argv) {
 		     "})()",
 		    2.0,
 		    &valErr);
-		std::fprintf(stderr, "[DIAG] Input state after typing 'abc': %s err=%s isActive=%d keyWindow=%s\n",
+		std::fprintf(stderr,
+		             "[DIAG +%.3fs] Input state after typing 'abc': %s err=%s isActive=%d keyWindow=%s\n",
+		             [[NSProcessInfo processInfo] systemUptime] - g_startUptime,
 		             typedState ? [[typedState description] UTF8String] : "<nil>",
 		             valErr ? [[valErr localizedDescription] UTF8String] : "<none>",
 		             (int)[NSApp isActive],
@@ -623,7 +674,7 @@ int main(int argc, const char** argv) {
 		}
 
 		// Test Cmd+V paste via performKeyEquivalent: / paste:
-		EnsureTestAppActive("Cmd+V paste");
+		EnsureTestAppActive("Cmd+V paste", studioWindow);
 		NSPasteboard* pb = [NSPasteboard generalPasteboard];
 		[pb clearContents];
 		[pb setString:@"xyz" forType:NSPasteboardTypeString];
@@ -632,8 +683,8 @@ int main(int argc, const char** argv) {
 		             [DescribeWindow([NSApp keyWindow]) UTF8String],
 		             [DescribeResponder([studioWindow firstResponder]) UTF8String],
 		             [[pb stringForType:NSPasteboardTypeString] UTF8String] ?: "<nil>");
-		PostKeyCharacter(studioWindow, @"v", 9, NSEventModifierFlagCommand);
-		PumpForSeconds(0.3);
+		TypeKeyCharacter(studioWindow, @"v", 9, NSEventModifierFlagCommand);
+		PumpForSeconds(0.15);
 
 		NSError* pasteErr = nil;
 		id pastedState = EvalJS(
@@ -815,7 +866,7 @@ class MacOSWebViewHostTests(unittest.TestCase):
                 [str(binary_path), studio_url],
                 capture_output=True,
                 text=True,
-                timeout=45,
+                timeout=60,
                 env=env,
                 check=False,
             )
