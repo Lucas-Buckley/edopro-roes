@@ -5,6 +5,16 @@ on:
     branches: [master]
   pull_request:
     branches: [master]
+  workflow_dispatch:
+    inputs:
+      run_client_builds:
+        description: "Run Linux/Windows C++ client builds"
+        default: true
+        type: boolean
+      run_macos_build:
+        description: "Run macOS C++ client build and WKWebView test"
+        default: true
+        type: boolean
 
 permissions:
   contents: read
@@ -14,6 +24,62 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  changes:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      client_cpp: ${{ steps.filter.outputs.client_cpp }}
+      macos_client: ${{ steps.filter.outputs.macos_client }}
+    steps:
+      - name: Checkout repository history for diff
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Detect changed components
+        id: filter
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "client_cpp=${{ inputs.run_client_builds }}" >> "$GITHUB_OUTPUT"
+            echo "macos_client=${{ inputs.run_macos_build }}" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          CLIENT_CPP=false
+          MACOS_CLIENT=false
+          FILES=""
+
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            BASE_SHA="${{ github.event.pull_request.base.sha }}"
+            if [ -n "$BASE_SHA" ] && git cat-file -e "$BASE_SHA^{commit}" 2>/dev/null; then
+              FILES=$(git diff --name-only "$BASE_SHA...${{ github.sha }}")
+            else
+              CLIENT_CPP=true
+              MACOS_CLIENT=true
+            fi
+          else
+            BEFORE="${{ github.event.before }}"
+            if [ -n "$BEFORE" ] && [ "$BEFORE" != "0000000000000000000000000000000000000000" ] && git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+              FILES=$(git diff --name-only "$BEFORE..${{ github.sha }}")
+            else
+              CLIENT_CPP=true
+              MACOS_CLIENT=true
+            fi
+          fi
+
+          if [ "$CLIENT_CPP" = "false" ] && [ -n "$FILES" ]; then
+            if echo "$FILES" | grep -Eq '^(gframe/|ocgcore/|subprojects/|meson\.build$|meson_options\.txt$|meson\.options$|\.gitmodules$|\.github/workflows/studio-ci\.yml$)'; then
+              CLIENT_CPP=true
+              MACOS_CLIENT=true
+            elif echo "$FILES" | grep -Eq '^studio/tests/test_macos_webview_host\.py$'; then
+              MACOS_CLIENT=true
+            fi
+          fi
+
+          echo "client_cpp=$CLIENT_CPP" >> "$GITHUB_OUTPUT"
+          echo "macos_client=$MACOS_CLIENT" >> "$GITHUB_OUTPUT"
+          echo "Detected client_cpp=$CLIENT_CPP macos_client=$MACOS_CLIENT"
+
   platform-tests-linux:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -68,6 +134,8 @@ jobs:
         run: python3.12 -m unittest discover -s studio/tests -p "test_*.py" -v
 
   client-build-linux:
+    needs: changes
+    if: needs.changes.outputs.client_cpp == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -80,19 +148,42 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            meson ninja-build pkg-config cmake \
+            ccache meson ninja-build pkg-config cmake \
             libfreetype6-dev libgit2-dev libevent-dev nlohmann-json3-dev \
             libcurl4-openssl-dev libsqlite3-dev libfmt-dev \
             zlib1g-dev libbz2-dev libpng-dev libjpeg-dev \
             libgl-dev libegl-dev libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev libxxf86vm-dev \
             libwayland-dev libxkbcommon-dev
 
+      - name: Cache ccache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/ccache
+          key: ccache-linux-${{ hashFiles('meson.build', 'gframe/meson.build', 'subprojects/**') }}-${{ github.run_id }}
+          restore-keys: |
+            ccache-linux-${{ hashFiles('meson.build', 'gframe/meson.build', 'subprojects/**') }}-
+            ccache-linux-
+
       - name: Configure and compile EDOPro Linux client
+        env:
+          CCACHE_DIR: ${{ runner.temp }}/ccache
+          CCACHE_MAXSIZE: 500M
+          CCACHE_COMPRESS: "1"
         run: |
+          ccache --zero-stats
           meson setup build-linux -Dbuildtype=release
           ninja -C build-linux
+          ccache --show-stats
 
+  # Hosted macos-latest arm64 runners frequently hit 15m queue cancellations under
+  # capacity constraints. Local Apple Silicon development, PR checks touching
+  # C++/Objective-C++ or the native WKWebView test, manual dispatch, and
+  # release-pack.yml cover macOS without stalling every direct push to master.
   client-build-macos:
+    needs: changes
+    if: >-
+      (github.event_name == 'workflow_dispatch' && inputs.run_macos_build) ||
+      (github.event_name == 'pull_request' && needs.changes.outputs.macos_client == 'true')
     runs-on: macos-latest
     timeout-minutes: 30
     steps:
@@ -117,13 +208,28 @@ jobs:
         env:
           HOMEBREW_NO_AUTO_UPDATE: "1"
           HOMEBREW_NO_INSTALL_CLEANUP: "1"
-        run: brew install meson pkgconf libgit2 libevent nlohmann-json freetype sqlite fmt curl libpng jpeg-turbo
+        run: brew install ccache meson pkgconf libgit2 libevent nlohmann-json freetype sqlite fmt curl libpng jpeg-turbo
+
+      - name: Cache ccache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/ccache
+          key: ccache-macos-${{ hashFiles('meson.build', 'gframe/meson.build', 'subprojects/**') }}-${{ github.run_id }}
+          restore-keys: |
+            ccache-macos-${{ hashFiles('meson.build', 'gframe/meson.build', 'subprojects/**') }}-
+            ccache-macos-
 
       - name: Configure and compile EDOPro macOS client with WKWebView Studio
+        env:
+          CCACHE_DIR: ${{ runner.temp }}/ccache
+          CCACHE_MAXSIZE: 500M
+          CCACHE_COMPRESS: "1"
         run: |
           export PKG_CONFIG_PATH="/opt/homebrew/lib/pkgconfig:/opt/homebrew/opt/libgit2/lib/pkgconfig:/opt/homebrew/opt/libevent/lib/pkgconfig:/opt/homebrew/opt/freetype/lib/pkgconfig:/opt/homebrew/opt/sqlite/lib/pkgconfig:/opt/homebrew/opt/curl/lib/pkgconfig:${PKG_CONFIG_PATH:-}"
+          ccache --zero-stats
           meson setup build-macos -Dbuildtype=release -Dsound=miniaudio
           ninja -C build-macos
+          ccache --show-stats
 
       - name: Build Studio frontend & run native macOS WKWebView input/isolation test
         run: |
@@ -131,6 +237,8 @@ jobs:
           python3 -m unittest studio/tests/test_macos_webview_host.py -v
 
   client-build-windows:
+    needs: changes
+    if: needs.changes.outputs.client_cpp == 'true'
     runs-on: windows-2022
     timeout-minutes: 30
     defaults:
@@ -148,6 +256,7 @@ jobs:
           msystem: UCRT64
           update: true
           install: >-
+            mingw-w64-ucrt-x86_64-ccache
             mingw-w64-ucrt-x86_64-gcc
             mingw-w64-ucrt-x86_64-meson
             mingw-w64-ucrt-x86_64-ninja
@@ -163,7 +272,21 @@ jobs:
             mingw-w64-ucrt-x86_64-libpng
             mingw-w64-ucrt-x86_64-libjpeg-turbo
 
+      - name: Cache ccache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/ccache
+          key: ccache-win-ucrt64-${{ hashFiles('meson.build', 'gframe/meson.build', 'subprojects/**') }}-${{ github.run_id }}
+          restore-keys: |
+            ccache-win-ucrt64-${{ hashFiles('meson.build', 'gframe/meson.build', 'subprojects/**') }}-
+            ccache-win-ucrt64-
+
       - name: Configure and compile EDOPro Windows client
         run: |
+          export CCACHE_DIR="$(cygpath -u "$RUNNER_TEMP")/ccache"
+          export CCACHE_MAXSIZE=500M
+          export CCACHE_COMPRESS=1
+          ccache --zero-stats
           meson setup build-win -Dbuildtype=release
           ninja -C build-win
+          ccache --show-stats
