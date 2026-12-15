@@ -996,6 +996,45 @@ def _parse_condition_clause(
             )
             continue
 
+        if re.fullmatch(
+            r"when\s+a\s+card\s+or\s+effect\s+is\s+activated\s+that\s+includes\s+adding\s+a\s+card\s+from\s+the\s+deck\s+to\s+the\s+hand,\s*special\s+summoning\s+from\s+the\s+deck,\s*or\s+sending\s+a\s+card\s+from\s+the\s+deck\s+to\s+the\s+gy",
+            cl_low,
+        ):
+            if not is_spell_trap:
+                category = "quick"
+            event_code = "EVENT_CHAINING"
+            conditions.append({"block_id": "builtin:cond_chain_includes_deck_action", "params": {"opponent_only": False}})
+            continue
+
+        if re.fullmatch(
+            r"when\s+your\s+opponent\s+activates\s+a\s+card\s+or\s+effect\s+that\s+targets\s+a\s+card\(s\)\s+you\s+control",
+            cl_low,
+        ):
+            if not is_spell_trap:
+                category = "quick"
+            event_code = "EVENT_CHAINING"
+            conditions.append({"block_id": "builtin:cond_chain_targets_your_field", "params": {"opponent_only": True}})
+            continue
+
+        if re.fullmatch(
+            r"when\s+a\s+card\s+or\s+effect\s+is\s+activated\s+that\s+would\s+destroy\s+a\s+card\(s\)\s+on\s+the\s+field",
+            cl_low,
+        ):
+            if not is_spell_trap:
+                category = "quick"
+            event_code = "EVENT_CHAINING"
+            conditions.append({"block_id": "builtin:cond_chain_destroys_card_on_field", "params": {}})
+            continue
+
+        if re.fullmatch(
+            r"when\s+this\s+card\s+is\s+targeted\s+for\s+an\s+attack\s+while\s+it\s+has\s+no\s+xyz\s+materials",
+            cl_low,
+        ):
+            category = "trigger_f"
+            event_code = "EVENT_BE_BATTLE_TARGET"
+            conditions.append({"block_id": "builtin:cond_attack_target_self_no_overlay", "params": {}})
+            continue
+
         if re.fullmatch(r"when\s+a\s+card\s+or\s+effect\s+is\s+activated", cl_low):
             if not is_spell_trap:
                 category = "quick"
@@ -1037,6 +1076,11 @@ def _parse_condition_clause(
             category = "trigger_o"
             event_code = "EVENT_DESTROYED"
             continue
+        if re.fullmatch(r"(?:if|when)\s+this\s+card\s+is\s+sent\s+from\s+the\s+field\s+to\s+the\s+gy", cl_low):
+            category = "trigger_o"
+            event_code = "EVENT_TO_GRAVE"
+            conditions.append({"block_id": "builtin:cond_left_field_to_gy", "params": {}})
+            continue
         if re.fullmatch(r"(?:if|when)\s+this\s+card\s+is\s+sent\s+to\s+the\s+gy", cl_low):
             category = "trigger_o"
             event_code = "EVENT_TO_GRAVE"
@@ -1070,12 +1114,15 @@ def _parse_condition_clause(
         if m_main:
             who = (m_main.group(1) or "the").strip()
             player = "1-tp" if "opponent" in who else ("tp" if who == "your" else "both")
-            conditions.append(
-                {
-                    "block_id": "builtin:cond_phase_main",
-                    "params": {"player": player, "psct_phrase": cl.text},
-                }
-            )
+            if player == "1-tp":
+                conditions.append({"block_id": "builtin:cond_opponent_main_phase", "params": {}})
+            else:
+                conditions.append(
+                    {
+                        "block_id": "builtin:cond_phase_main",
+                        "params": {"player": player, "psct_phrase": cl.text},
+                    }
+                )
             if player == "1-tp" and not has_quick and not is_spell_trap:
                 category = "quick"
                 event_code = "EVENT_FREE_CHAIN"
@@ -1103,6 +1150,9 @@ def _parse_condition_clause(
             continue
 
         # Control conditions
+        if re.fullmatch(r"(?:if|while)\s+you\s+control\s+no\s+cards", cl_low):
+            conditions.append({"block_id": "builtin:cond_control_no_cards", "params": {}})
+            continue
         if re.fullmatch(r"(?:if|while)\s+you\s+control\s+no\s+monsters", cl_low):
             conditions.append({"block_id": "builtin:cond_control_no_monsters", "params": {}})
             continue
@@ -1189,13 +1239,17 @@ def _parse_condition_clause(
 def _split_outside_quotes_commas(span: _Span) -> list[_Span]:
     """Split on `,` outside quotes, keeping `, OR a Spell/Trap Card is activated` intact."""
     raw = span.text
-    # Keep Solemn Judgment's single compound clause intact
+    # Keep Solemn Judgment's & Ash Blossom's single compound clauses intact
     if re.fullmatch(
         r"\s*when\s+a\s+monster\(s\)\s+would\s+be\s+summoned,\s*or\s+a\s+spell/trap\s+card\s+is\s+activated\s*",
         raw,
         re.IGNORECASE,
     ) or re.fullmatch(
         r"\s*when\s+a\s+spell/trap\s+card,\s*or\s+monster\s+effect,\s*is\s+activated\s*",
+        raw,
+        re.IGNORECASE,
+    ) or re.fullmatch(
+        r"\s*when\s+a\s+card\s+or\s+effect\s+is\s+activated\s+that\s+includes\s+adding\s+a\s+card\s+from\s+the\s+deck\s+to\s+the\s+hand,\s*special\s+summoning\s+from\s+the\s+deck,\s*or\s+sending\s+a\s+card\s+from\s+the\s+deck\s+to\s+the\s+gy\s*",
         raw,
         re.IGNORECASE,
     ):
@@ -1310,6 +1364,17 @@ def _parse_cost_or_target_clause(
         )
 
     # Discard
+    if re.fullmatch(r"discard\s+this\s+card", low):
+        return "costs", {"block_id": "builtin:cost_discard_self", "params": {}}, None
+
+    if re.fullmatch(r"send\s+this\s+card\s+(?:from\s+your\s+hand\s+or\s+field\s+)?to\s+the\s+gy", low):
+        return "costs", {"block_id": "builtin:cost_send_self_to_gy", "params": {}}, None
+
+    m_trib_lnk = re.fullmatch(r"tribute\s+(\d+|one|two|three)\s+monsters?\s+this\s+card\s+points\s+to", low)
+    if m_trib_lnk:
+        cnt = _parse_int_token(m_trib_lnk.group(1)) or 1
+        return "costs", {"block_id": "builtin:cost_tribute_linked_monster", "params": {"count": cnt, "filter_expr": "aux.TRUE"}}, None
+
     m_disc = re.fullmatch(r"discard\s+(\d+|one|two|three)\s+cards?", low)
     if m_disc:
         cnt = _parse_int_token(m_disc.group(1)) or 1
@@ -1652,6 +1717,21 @@ def _parse_operation_clause(
             None,
         )
 
+    if re.fullmatch(r"negate\s+that\s+effect", low):
+        return _with_conj({"block_id": "builtin:act_negate_chain_effect", "params": {}}), extra_targets, None
+
+    if re.fullmatch(r"negate\s+(?:its|that\s+target's|their)\s+effects?\s+until\s+the\s+end\s+of\s+this\s+turn", low):
+        return (
+            _with_conj(
+                {
+                    "block_id": "builtin:act_negate_target_monster_effects",
+                    "params": {"target": "tc", "reset": "RESETS_STANDARD_PHASE_END", "negate_column_st": False},
+                }
+            ),
+            extra_targets,
+            None,
+        )
+
     if re.fullmatch(r"negate\s+(?:its|that\s+target's|their)\s+effects?", low):
         return (
             _with_conj({"block_id": "builtin:act_negate_effect", "params": {"target": "tc"}}),
@@ -1953,6 +2033,20 @@ def _parse_operation_clause(
                 None,
             )
 
+    if re.fullmatch(r"(?:place|return)\s+this\s+card\s+(?:on|to)\s+(?:the\s+)?top\s+of\s+(?:your|its\s+owner's)\s+deck", low):
+        return _with_conj({"block_id": "builtin:act_return_self_to_deck_top", "params": {}}), extra_targets, None
+
+    m_maxx = re.fullmatch(
+        r"each\s+time\s+your\s+opponent\s+special\s+summons\s+a\s+monster\(s\)\s+this\s+turn,\s*immediately\s+draw\s+(\d+)\s+cards?",
+        low,
+    )
+    if m_maxx:
+        return (
+            _with_conj({"block_id": "builtin:act_draw_on_opponent_spsummon", "params": {"count": int(m_maxx.group(1))}}),
+            extra_targets,
+            None,
+        )
+
     m_shuf = re.match(r"^shuffle\s+(.+?)\s+into\s+the\s+deck$", text, re.IGNORECASE)
     if m_shuf:
         pf = _parse_card_filter_phrase(m_shuf.group(1))
@@ -2133,6 +2227,38 @@ def _parse_continuous_or_procedure(
 
     if re.fullmatch(r"you\s+take\s+no\s+battle\s+damage\s+from\s+battles\s+involving\s+this\s+card", low):
         return "continuous", [{"block_id": "builtin:mod_battle_damage_zero", "params": {}}], []
+
+    m_atk_lnk = re.fullmatch(r"gains\s+(\d+)\s+atk\s+for\s+each\s+monster\s+this\s+card\s+points\s+to", low)
+    if m_atk_lnk:
+        return (
+            "continuous",
+            [{"block_id": "builtin:cont_atk_per_linked_monster", "params": {"per_monster": int(m_atk_lnk.group(1)), "filter_expr": "Card.IsMonster"}}],
+            [],
+        )
+
+    m_eq_atk = re.fullmatch(r"(?:the\s+)?equipped\s+monster\s+gains\s+(\d+)\s+atk", low)
+    if m_eq_atk:
+        return (
+            "continuous",
+            [{"block_id": "builtin:mod_atk_gain_per_count", "params": {"scope": "EFFECT_TYPE_EQUIP", "code": "EFFECT_UPDATE_ATTACK", "per_unit": int(m_eq_atk.group(1)), "count_expr": "1", "range": "LOCATION_SZONE"}}],
+            [],
+        )
+
+    if re.fullmatch(r"if\s+you\s+control\s+no\s+cards,\s*you\s+can\s+activate\s+this\s+card\s+from\s+your\s+hand", low):
+        return (
+            "continuous",
+            [{"block_id": "builtin:cont_trap_act_in_hand", "params": {"condition_expr": "Duel.GetFieldGroupCount(e:GetHandlerPlayer(),LOCATION_ONFIELD,0)==0"}}],
+            [],
+        )
+
+    if re.fullmatch(r"equip\s+only\s+to\s+a\s+matching\s+monster", low):
+        return "custom", [{"block_id": "builtin:proc_equip_spell", "params": {"player": "PLAYER_ALL", "filter_expr": "nil", "extra_args": ""}}], []
+
+    if re.fullmatch(
+        r"fusion\s+summon\s+1\s+fusion\s+monster\s+from\s+your\s+extra\s+deck,\s*using\s+monsters\s+from\s+your\s+hand\s+or\s+field\s+as\s+fusion\s+material",
+        low,
+    ):
+        return "custom", [{"block_id": "builtin:proc_fusion_spell_eff", "params": {}}], []
 
     m_atk_gain = re.fullmatch(r"gains\s+(\d+)\s+atk\s+for\s+each\s+(.+)", low)
     if m_atk_gain:
@@ -2611,6 +2737,29 @@ def _render_condition_step(
     if bid in ("builtin:cond_chain_is_monster_spell_trap", "cond_chain_is_monster_spell_trap"):
         return "when a Spell/Trap Card, or monster effect, is activated"
 
+    if bid in ("builtin:cond_control_no_cards", "cond_control_no_cards"):
+        return "if you control no cards"
+
+    if bid in ("builtin:cond_opponent_main_phase", "cond_opponent_main_phase"):
+        return "during your opponent's Main Phase"
+
+    if bid in ("builtin:cond_left_field_to_gy", "cond_left_field_to_gy"):
+        return "if this card is sent from the field to the GY"
+
+    if bid in ("builtin:cond_attack_target_self_no_overlay", "cond_attack_target_self_no_overlay"):
+        return "when this card is targeted for an attack while it has no Xyz Materials"
+
+    if bid in ("builtin:cond_chain_targets_your_field", "cond_chain_targets_your_field"):
+        if params.get("opponent_only", True):
+            return "when your opponent activates a card or effect that targets a card(s) you control"
+        return "when a card or effect is activated that targets a card(s) you control"
+
+    if bid in ("builtin:cond_chain_destroys_card_on_field", "cond_chain_destroys_card_on_field"):
+        return "when a card or effect is activated that would destroy a card(s) on the field"
+
+    if bid in ("builtin:cond_chain_includes_deck_action", "cond_chain_includes_deck_action"):
+        return "when a card or effect is activated that includes adding a card from the Deck to the hand, Special Summoning from the Deck, or sending a card from the Deck to the GY"
+
     blk = registry.get(bid)
     if blk and blk.psct_template:
         merged = {**blk.defaults, **params}
@@ -2680,6 +2829,13 @@ def _render_cost_step(
     if bid in ("builtin:cost_send_field_to_gy", "cost_send_field_to_gy"):
         cnt = int(params.get("count", 1))
         return f"send {cnt} {_plural(cnt, 'card')} you control to the GY"
+    if bid in ("builtin:cost_discard_self", "cost_discard_self"):
+        return "discard this card"
+    if bid in ("builtin:cost_send_self_to_gy", "cost_send_self_to_gy"):
+        return "send this card from your hand or field to the GY"
+    if bid in ("builtin:cost_tribute_linked_monster", "cost_tribute_linked_monster"):
+        cnt = int(params.get("count", 1))
+        return f"Tribute {cnt} {_plural(cnt, 'monster')} this card points to"
 
     blk = registry.get(bid)
     if blk and blk.psct_template:
@@ -2845,6 +3001,77 @@ def _render_operation_step(
     if bid in ("builtin:act_negate_effect", "act_negate_effect"):
         return "negate its effects"
 
+    if bid in ("builtin:act_negate_chain_effect", "act_negate_chain_effect"):
+        return "negate that effect"
+
+    if bid in ("builtin:act_negate_target_monster_effects", "act_negate_target_monster_effects"):
+        base = "negate that target's effects until the end of this turn"
+        if params.get("negate_column_st"):
+            return f"{base}, then if this card was Set before activation and is on the field at resolution, negate other Spell/Trap effects in this column until the end of this turn"
+        return base
+
+    if bid in ("builtin:act_draw_on_opponent_spsummon", "act_draw_on_opponent_spsummon"):
+        cnt = int(params.get("count", 1))
+        return f"each time your opponent Special Summons a monster(s) this turn, immediately draw {cnt} {_plural(cnt, 'card')}"
+
+    if bid in ("builtin:act_spsummon_tethered", "act_spsummon_tethered"):
+        pos = str(params.get("position", "POS_FACEUP_ATTACK"))
+        pos_txt = "Defense Position" if "DEFENSE" in pos else "Attack Position"
+        return f"Special Summon that target in {pos_txt}"
+
+    if bid in ("builtin:act_spsummon_from_hand_or_deck_negated", "act_spsummon_from_hand_or_deck_negated"):
+        if isinstance(params.get("filter_pipeline"), dict):
+            fp = FilterPipelineSpec.from_dict(params["filter_pipeline"])
+            if not fp.location:
+                fp.location = str(params.get("location", "LOCATION_HAND|LOCATION_DECK"))
+            phrase = _render_filter_phrase(fp, count=1, location_prep="from")
+        else:
+            phrase = "1 matching monster from your hand or Deck"
+        suf = ", also it cannot be used as Synchro Material" if params.get("cannot_be_synchro_material", True) else ""
+        return f"Special Summon {phrase}, but negate its effects{suf}"
+
+    if bid in ("builtin:act_return_self_to_deck_top", "act_return_self_to_deck_top"):
+        return "place this card on top of your Deck"
+
+    if bid in ("builtin:act_register_end_phase_revive_self", "act_register_end_phase_revive_self"):
+        return "during the End Phase, if this card is in the GY because it was Tributed this turn: Special Summon it"
+
+    if bid in ("builtin:cont_trap_act_in_hand", "cont_trap_act_in_hand"):
+        ce = str(params.get("condition_expr", ""))
+        if "LOCATION_ONFIELD,0)==0" in ce.replace(" ", ""):
+            return "If you control no cards, you can activate this card from your hand."
+        return "You can activate this card from your hand."
+
+    if bid in ("builtin:cont_atk_per_linked_monster", "cont_atk_per_linked_monster"):
+        per_m = int(params.get("per_monster", 500))
+        return f"Gains {per_m} ATK for each monster this card points to."
+
+    if bid in ("builtin:proc_link_official", "proc_link_official"):
+        min_c = int(params.get("min_count", 2))
+        flt = str(params.get("filter_expr", ""))
+        noun = "Effect Monsters" if "TYPE_EFFECT" in flt else "monsters"
+        return f"{min_c}+ {noun}"
+
+    if bid in ("builtin:proc_fusion_mix", "proc_fusion_mix"):
+        cnt = int(params.get("count", 3) or 0)
+        mats = str(params.get("materials_expr", "CARD_BLUEEYES_W_DRAGON"))
+        if mats == "CARD_BLUEEYES_W_DRAGON":
+            mats = '"Blue-Eyes White Dragon"'
+        if cnt > 0:
+            return f"{cnt}x {mats} Fusion Materials"
+        return f"Fusion Materials: {mats}"
+
+    if bid in ("builtin:mod_atk_gain_per_count", "mod_atk_gain_per_count"):
+        per_unit = int(params.get("per_unit", 300))
+        if params.get("scope") == "EFFECT_TYPE_EQUIP":
+            return f"The equipped monster gains {per_unit} ATK."
+        if isinstance(params.get("filter_pipeline"), dict):
+            fp = FilterPipelineSpec.from_dict(params["filter_pipeline"])
+            phrase = _render_filter_phrase(fp, count=1, location_prep="on")
+            phrase = re.sub(r"^1\s+", "", phrase)
+            return f"Gains {per_unit} ATK for each {phrase}."
+        return f"Gains {per_unit} ATK for each matching card."
+
     if bid in ("builtin:act_negate_attack", "act_negate_attack"):
         return "negate the attack"
 
@@ -2874,7 +3101,7 @@ def _render_operation_step(
         cnt = int(params.get("count", 1))
         return f"Special Summon {cnt} {_plural(cnt, 'Token')}"
 
-    if bid in ("builtin:mod_atk_gain_per_count", "mod_atk_gain_per_count"):
+    if bid in ("builtin:mod_atk_gain_per_count_legacy_unused",):
         per_unit = int(params.get("per_unit", 300))
         if isinstance(params.get("filter_pipeline"), dict):
             fp = FilterPipelineSpec.from_dict(params["filter_pipeline"])
@@ -3161,6 +3388,9 @@ def blocks_to_psct(
         "warnings": warnings,
         "blocks_rendered": blocks_rendered,
     }
+
+
+program_to_psct = blocks_to_psct
 
 
 # ---------------------------------------------------------------------------

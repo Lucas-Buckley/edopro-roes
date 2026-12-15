@@ -37,7 +37,13 @@ _ACTION_CATEGORIES: dict[str, tuple[str, ...]] = {
     "builtin:act_summon_token": ("CATEGORY_SPECIAL_SUMMON", "CATEGORY_TOKEN"),
     "builtin:act_negate_activation_and_destroy": ("CATEGORY_NEGATE",),
     "builtin:act_negate_effect": ("CATEGORY_DISABLE",),
+    "builtin:act_negate_chain_effect": ("CATEGORY_DISABLE",),
+    "builtin:act_negate_target_monster_effects": ("CATEGORY_DISABLE",),
     "builtin:act_negate_summon": ("CATEGORY_DISABLE_SUMMON",),
+    "builtin:act_draw_on_opponent_spsummon": ("CATEGORY_DRAW",),
+    "builtin:act_spsummon_tethered": ("CATEGORY_SPECIAL_SUMMON",),
+    "builtin:act_spsummon_from_hand_or_deck_negated": ("CATEGORY_SPECIAL_SUMMON",),
+    "builtin:act_return_self_to_deck_top": ("CATEGORY_TODECK",),
     "builtin:act_modify_atk_def": ("CATEGORY_ATKCHANGE", "CATEGORY_DEFCHANGE"),
     "builtin:act_set_atk_def": ("CATEGORY_ATKCHANGE",),
     "builtin:act_double_atk": ("CATEGORY_ATKCHANGE",),
@@ -60,11 +66,20 @@ _TARGET_ALL_BLOCKS = frozenset({"builtin:target_all_matching"})
 _STANDALONE_PROC_BLOCKS = frozenset(
     {
         "builtin:proc_fusion_summon",
+        "builtin:proc_fusion_spell_eff",
+        "builtin:proc_fusion_mix",
         "builtin:proc_ritual_summon",
+        "builtin:proc_ritual_spell_eff",
         "builtin:proc_synchro_tuner",
+        "builtin:proc_synchro_official",
         "builtin:proc_xyz_attach",
+        "builtin:proc_xyz_official",
         "builtin:proc_link_summon",
+        "builtin:proc_link_official",
         "builtin:proc_pendulum_scales",
+        "builtin:proc_pendulum_enable",
+        "builtin:proc_equip_spell",
+        "builtin:proc_persistent_tether",
         "builtin:proc_must_spsummon",
         "builtin:attack_pos_only",
     }
@@ -82,6 +97,8 @@ _MODIFIER_EFFECT_BLOCKS = frozenset(
         "builtin:mod_cannot_use_material",
         "builtin:mod_atk_gain_per_count",
         "builtin:mod_battle_damage_zero",
+        "builtin:cont_trap_act_in_hand",
+        "builtin:cont_atk_per_linked_monster",
         "builtin:floodgate_negate_field_effects",
         "builtin:floodgate_macro_banish",
         "builtin:floodgate_cannot_activate_in_gy",
@@ -216,13 +233,21 @@ def _resolve_block(
     return None
 
 
+def _comma_prefix(raw: str) -> str:
+    s = str(raw or "").strip()
+    if not s:
+        return ""
+    return s if s.startswith(",") else f",{s}"
+
+
 class _FilterEmitter:
     """Compiles FilterPipelineSpec dicts and c-expressions into numbered `s.filter_N` Lua functions."""
 
     def __init__(self, existing_names: set[str] | None = None) -> None:
         self._counter = 0
-        self._by_sig: dict[tuple[str, bool], str] = {}
+        self._by_sig: dict[tuple[str, bool, bool], str] = {}
         self.needs_tp: dict[str, bool] = {}
+        self.needs_e: dict[str, bool] = {}
         self.funcs: list[str] = []
         self._existing = set(existing_names or ())
 
@@ -234,22 +259,42 @@ class _FilterEmitter:
                 self._existing.add(short)
                 return f"s.{short}"
 
-    def register_expr(self, expr: str, *, uses_tp: bool = False) -> str:
+    def register_expr(self, expr: str, *, uses_tp: bool = False, uses_e: bool = False) -> str:
         expr_clean = expr.strip() or "true"
-        key = (expr_clean, uses_tp)
+        key = (expr_clean, uses_tp, uses_e)
         if key in self._by_sig:
             return self._by_sig[key]
         fn_name = self._next_name()
         self._by_sig[key] = fn_name
         self.needs_tp[fn_name] = uses_tp
-        sig_args = "c,tp" if uses_tp else "c"
+        self.needs_e[fn_name] = uses_e
+        if uses_e and uses_tp:
+            sig_args = "c,e,tp"
+        elif uses_e:
+            sig_args = "c,e"
+        elif uses_tp:
+            sig_args = "c,tp"
+        else:
+            sig_args = "c"
         self.funcs.append(f"function {fn_name}({sig_args})\n\treturn {expr_clean}\nend")
         return fn_name
+
+    def extra_args(self, fn_name: str, helper_sig_args: dict[str, str] | None = None) -> str:
+        if fn_name in self.needs_tp or fn_name in self.needs_e:
+            parts: list[str] = []
+            if self.needs_e.get(fn_name):
+                parts.append("e")
+            if self.needs_tp.get(fn_name):
+                parts.append("tp")
+            return "," + ",".join(parts) if parts else ""
+        if helper_sig_args and fn_name in helper_sig_args:
+            return helper_sig_args[fn_name]
+        return ""
 
     def compile_pipeline(self, spec: dict[str, Any]) -> str:
         needs_tp = [False]
         expr = _compile_filter_pipeline_expr(spec, needs_tp)
-        return self.register_expr(expr, uses_tp=needs_tp[0])
+        return self.register_expr(expr, uses_tp=needs_tp[0], uses_e=False)
 
     def resolve_filter_ref(
         self,
@@ -271,12 +316,13 @@ class _FilterEmitter:
         fexpr = str(params.get("filter_expr") or "").strip()
         if not fexpr:
             return default, False
-        if fexpr in self.needs_tp:
-            return fexpr, self.needs_tp[fexpr]
+        if fexpr in self.needs_tp or fexpr in self.needs_e:
+            return fexpr, self.needs_tp.get(fexpr, False)
         if _FN_REF_RE.match(fexpr):
             return fexpr, False
         uses_tp = bool(re.search(r"\btp\b", fexpr))
-        fn = self.register_expr(fexpr, uses_tp=uses_tp)
+        uses_e = bool(re.search(r"\be\b", fexpr))
+        fn = self.register_expr(fexpr, uses_tp=uses_tp, uses_e=uses_e)
         return fn, uses_tp
 
 
@@ -970,6 +1016,11 @@ def _emit_step_lines(
         ]
 
     if bid == "builtin:act_destroy_targets":
+        if params.get("target") == "e:GetHandler()" or params.get("target_ref") == "this card":
+            return [
+                "local c=e:GetHandler()",
+                "if c:IsRelateToEffect(e) then Duel.Destroy(c,REASON_EFFECT) end",
+            ]
         if has_targets:
             return [
                 "local tg=Duel.GetTargetCards(e)",
@@ -984,8 +1035,8 @@ def _emit_step_lines(
         ls = params.get("location_self", "0")
         lo = params.get("location_opp", "LOCATION_ONFIELD")
         cnt = params.get("count", 1)
-        flt, takes_tp = filter_emitter.resolve_filter_ref(params, default="aux.TRUE")
-        extra = ",tp" if takes_tp else ""
+        flt, _ = filter_emitter.resolve_filter_ref(params, default="aux.TRUE")
+        extra = filter_emitter.extra_args(flt)
         if params.get("all_matching") or cnt == 0:
             return [
                 f"local g=Duel.GetMatchingGroup({flt},tp,{ls},{lo},nil{extra})",
@@ -999,6 +1050,11 @@ def _emit_step_lines(
 
     if bid == "builtin:act_banish_targets":
         pos = params.get("position", "POS_FACEUP")
+        if params.get("target") == "e:GetHandler()" or params.get("target_ref") == "this card":
+            return [
+                "local c=e:GetHandler()",
+                f"if c:IsRelateToEffect(e) then Duel.Remove(c,{pos},REASON_EFFECT) end",
+            ]
         if has_targets:
             return [
                 "local tg=Duel.GetTargetCards(e)",
@@ -1013,8 +1069,8 @@ def _emit_step_lines(
         ls = params.get("location_self", "0")
         lo = params.get("location_opp", "LOCATION_ONFIELD|LOCATION_GRAVE")
         cnt = params.get("count", 1)
-        flt, takes_tp = filter_emitter.resolve_filter_ref(params, default="Card.IsAbleToRemove")
-        extra = ",tp" if takes_tp else ""
+        flt, _ = filter_emitter.resolve_filter_ref(params, default="Card.IsAbleToRemove")
+        extra = filter_emitter.extra_args(flt)
         return [
             "Duel.Hint(HINT_SELECTMSG,tp,HINTMSG_REMOVE)",
             f"local g=Duel.SelectMatchingCard(tp,{flt},tp,{ls},{lo},{cnt},{cnt},nil{extra})",
@@ -1022,11 +1078,21 @@ def _emit_step_lines(
         ]
 
     if bid == "builtin:act_send_to_gy":
+        if params.get("target") == "e:GetHandler()" or params.get("target_ref") == "this card":
+            return [
+                "local c=e:GetHandler()",
+                "if c:IsRelateToEffect(e) then Duel.SendtoGrave(c,REASON_EFFECT) end",
+            ]
+        if params.get("target") == "tc" and has_targets:
+            return [
+                "local tg=Duel.GetTargetCards(e)",
+                "if #tg>0 then Duel.SendtoGrave(tg,REASON_EFFECT) end",
+            ]
         ls = params.get("location_self", "LOCATION_DECK")
         lo = params.get("location_opp", "0")
         cnt = params.get("count", 1)
-        flt, takes_tp = filter_emitter.resolve_filter_ref(params, default="Card.IsAbleToGrave")
-        extra = ",tp" if takes_tp else ""
+        flt, _ = filter_emitter.resolve_filter_ref(params, default="Card.IsAbleToGrave")
+        extra = filter_emitter.extra_args(flt)
         return [
             "Duel.Hint(HINT_SELECTMSG,tp,HINTMSG_TOGRAVE)",
             f"local g=Duel.SelectMatchingCard(tp,{flt},tp,{ls},{lo},{cnt},{cnt},nil{extra})",
@@ -1404,6 +1470,158 @@ def _emit_step_lines(
     if bid == "builtin:act_negate_attack":
         return ["Duel.NegateAttack()"]
 
+    if bid == "builtin:act_negate_chain_effect":
+        return ["Duel.NegateEffect(ev)"]
+
+    if bid == "builtin:act_negate_target_monster_effects":
+        reset = params.get("reset", "RESETS_STANDARD_PHASE_END")
+        neg_col = bool(params.get("negate_column_st", False))
+        out = [
+            "local c=e:GetHandler()",
+            "local tc=Duel.GetFirstTarget()",
+            "if tc and tc:IsFaceup() and tc:IsRelateToEffect(e) and not tc:IsDisabled() then",
+            "\tDuel.NegateRelatedChain(tc,RESET_TURN_SET)",
+            "\tlocal e1=Effect.CreateEffect(c)",
+            "\te1:SetType(EFFECT_TYPE_SINGLE)",
+            "\te1:SetCode(EFFECT_DISABLE)",
+            f"\te1:SetReset({reset})",
+            "\ttc:RegisterEffect(e1)",
+            "\tlocal e2=Effect.CreateEffect(c)",
+            "\te2:SetType(EFFECT_TYPE_SINGLE)",
+            "\te2:SetCode(EFFECT_DISABLE_EFFECT)",
+            "\te2:SetValue(RESET_TURN_SET)",
+            f"\te2:SetReset({reset})",
+            "\ttc:RegisterEffect(e2)",
+        ]
+        if neg_col:
+            out.extend(
+                [
+                    "\tif c:IsRelateToEffect(e) and c:IsPreviousPosition(POS_FACEDOWN) then",
+                    "\t\tDuel.BreakEffect()",
+                    "\t\tc:RegisterFlagEffect(id,RESET_CHAIN,0,0)",
+                    "\t\tlocal seq=c:GetSequence()",
+                    "\t\tlocal e3=Effect.CreateEffect(c)",
+                    "\t\te3:SetType(EFFECT_TYPE_FIELD)",
+                    "\t\te3:SetCode(EFFECT_DISABLE)",
+                    "\t\te3:SetTargetRange(LOCATION_ONFIELD,LOCATION_ONFIELD)",
+                    "\t\te3:SetTarget(function(ef,cc) local sseq=seq if cc:IsControler(1-ef:GetHandlerPlayer()) then sseq=4-sseq end return cc:IsSpellTrap() and sseq==cc:GetSequence() and cc:GetFlagEffect(id)==0 end)",
+                    "\t\te3:SetReset(RESET_PHASE|PHASE_END)",
+                    "\t\tDuel.RegisterEffect(e3,tp)",
+                    "\tend",
+                ]
+            )
+        out.append("end")
+        return out
+
+    if bid == "builtin:act_draw_on_opponent_spsummon":
+        cnt = params.get("count", 1)
+        return [
+            "local c=e:GetHandler()",
+            "local e1=Effect.CreateEffect(c)",
+            "e1:SetType(EFFECT_TYPE_CONTINUOUS+EFFECT_TYPE_FIELD)",
+            "e1:SetProperty(EFFECT_FLAG_DELAY)",
+            "e1:SetCode(EVENT_SPSUMMON_SUCCESS)",
+            "e1:SetCondition(function(ef,p,eg,ep,ev,re,r,rp) return eg:IsExists(function(sc) return sc:GetSummonPlayer()==1-p end,1,nil) and (not re:IsHasType(EFFECT_TYPE_ACTIONS) or re:IsHasType(EFFECT_TYPE_CONTINUOUS)) end)",
+            f"e1:SetOperation(function(ef,p) Duel.Draw(p,{cnt},REASON_EFFECT) end)",
+            "e1:SetReset(RESET_PHASE|PHASE_END)",
+            "Duel.RegisterEffect(e1,tp)",
+            "local e2=Effect.CreateEffect(c)",
+            "e2:SetType(EFFECT_TYPE_CONTINUOUS+EFFECT_TYPE_FIELD)",
+            "e2:SetCode(EVENT_SPSUMMON_SUCCESS)",
+            "e2:SetCondition(function(ef,p,eg,ep,ev,re,r,rp) return eg:IsExists(function(sc) return sc:GetSummonPlayer()==1-p end,1,nil) and re:IsHasType(EFFECT_TYPE_ACTIONS) and not re:IsHasType(EFFECT_TYPE_CONTINUOUS) end)",
+            "e2:SetOperation(function(ef,p) Duel.RegisterFlagEffect(p,id,RESET_CHAIN,0,1) end)",
+            "e2:SetReset(RESET_PHASE|PHASE_END)",
+            "Duel.RegisterEffect(e2,tp)",
+            "local e3=Effect.CreateEffect(c)",
+            "e3:SetType(EFFECT_TYPE_CONTINUOUS+EFFECT_TYPE_FIELD)",
+            "e3:SetCode(EVENT_CHAIN_SOLVED)",
+            "e3:SetCondition(function(ef,p) return Duel.GetFlagEffect(p,id)>0 end)",
+            f"e3:SetOperation(function(ef,p) local n=Duel.GetFlagEffect(p,id) Duel.ResetFlagEffect(p,id) Duel.Draw(p,n*{cnt},REASON_EFFECT) end)",
+            "e3:SetReset(RESET_PHASE|PHASE_END)",
+            "Duel.RegisterEffect(e3,tp)",
+        ]
+
+    if bid == "builtin:act_spsummon_tethered":
+        pos = params.get("position", "POS_FACEUP_ATTACK")
+        ign = _lua_bool(params.get("ignore_cond", False))
+        return [
+            "local c=e:GetHandler()",
+            "local tc=Duel.GetFirstTarget()",
+            f"if tc and tc:IsRelateToEffect(e) and Duel.SpecialSummonStep(tc,0,tp,tp,{ign},false,{pos}) and c:IsRelateToEffect(e) then",
+            "\tc:SetCardTarget(tc)",
+            "end",
+            "Duel.SpecialSummonComplete()",
+        ]
+
+    if bid == "builtin:act_spsummon_from_hand_or_deck_negated":
+        loc = params.get("location", "LOCATION_HAND|LOCATION_DECK")
+        pos = params.get("position", "POS_FACEUP")
+        no_syn = bool(params.get("cannot_be_synchro_material", True))
+        counter[0] += 1
+        fn_name = f"s.{eff_id}_spfilter" if counter[0] == 1 else f"s.{eff_id}_spfilter{counter[0]}"
+        expr, _ = _build_filter_expr(
+            params,
+            f"c:IsCanBeSpecialSummoned(e,0,tp,false,false,{pos})",
+            filter_emitter,
+        )
+        helper_funcs.append(f"function {fn_name}(c,e,tp)\n\treturn {expr}\nend")
+        out = [
+            "if Duel.GetLocationCount(tp,LOCATION_MZONE)<=0 then return end",
+            "Duel.Hint(HINT_SELECTMSG,tp,HINTMSG_SPSUMMON)",
+            f"local g=Duel.SelectMatchingCard(tp,{fn_name},tp,{loc},0,1,1,nil,e,tp)",
+            "local tc=g:GetFirst()",
+            f"if tc and Duel.SpecialSummonStep(tc,0,tp,tp,false,false,{pos}) then",
+            "\tlocal e1=Effect.CreateEffect(e:GetHandler())",
+            "\te1:SetType(EFFECT_TYPE_SINGLE)",
+            "\te1:SetCode(EFFECT_DISABLE)",
+            "\te1:SetReset(RESET_EVENT|RESETS_STANDARD)",
+            "\ttc:RegisterEffect(e1,true)",
+            "\tlocal e2=Effect.CreateEffect(e:GetHandler())",
+            "\te2:SetType(EFFECT_TYPE_SINGLE)",
+            "\te2:SetCode(EFFECT_DISABLE_EFFECT)",
+            "\te2:SetReset(RESET_EVENT|RESETS_STANDARD)",
+            "\ttc:RegisterEffect(e2,true)",
+        ]
+        if no_syn:
+            out.extend(
+                [
+                    "\tlocal e3=Effect.CreateEffect(e:GetHandler())",
+                    "\te3:SetType(EFFECT_TYPE_SINGLE)",
+                    "\te3:SetCode(EFFECT_CANNOT_BE_SYNCHRO_MATERIAL)",
+                    "\te3:SetProperty(EFFECT_FLAG_UNCOPYABLE)",
+                    "\te3:SetValue(1)",
+                    "\te3:SetReset(RESET_EVENT|RESETS_STANDARD)",
+                    "\ttc:RegisterEffect(e3,true)",
+                ]
+            )
+        out.extend(["end", "Duel.SpecialSummonComplete()"])
+        return out
+
+    if bid == "builtin:act_return_self_to_deck_top":
+        return [
+            "local c=e:GetHandler()",
+            "if c:IsRelateToEffect(e) then",
+            "\tDuel.SendtoDeck(c,nil,SEQ_DECKTOP,REASON_EFFECT)",
+            "end",
+        ]
+
+    if bid == "builtin:act_register_end_phase_revive_self":
+        pos = params.get("position", "POS_FACEUP")
+        return [
+            "local c=e:GetHandler()",
+            "local e_rev=Effect.CreateEffect(c)",
+            "e_rev:SetDescription(aux.Stringid(id,1))",
+            "e_rev:SetCategory(CATEGORY_SPECIAL_SUMMON)",
+            "e_rev:SetType(EFFECT_TYPE_FIELD+EFFECT_TYPE_TRIGGER_O)",
+            "e_rev:SetCode(EVENT_PHASE+PHASE_END)",
+            "e_rev:SetRange(LOCATION_GRAVE)",
+            "e_rev:SetCountLimit(1)",
+            f"e_rev:SetTarget(function(ef,p,eg,ep,ev,re,r,rp,chk) local sc=ef:GetHandler() if chk==0 then return Duel.GetLocationCount(p,LOCATION_MZONE)>0 and sc:IsCanBeSpecialSummoned(ef,0,p,false,false,{pos}) end Duel.SetOperationInfo(0,CATEGORY_SPECIAL_SUMMON,sc,1,0,0) end)",
+            f"e_rev:SetOperation(function(ef,p) local sc=ef:GetHandler() if sc:IsRelateToEffect(ef) then Duel.SpecialSummon(sc,0,p,p,false,false,{pos}) end end)",
+            "e_rev:SetReset(RESET_EVENT|RESETS_STANDARD|RESET_PHASE|PHASE_END)",
+            "c:RegisterEffect(e_rev)",
+        ]
+
     if bid == "builtin:act_coin_toss":
         player = params.get("player", "tp")
         cnt = params.get("count", 1)
@@ -1648,32 +1866,39 @@ def _step_target_info(
         amount = params.get("amount", 1000)
         infos.append(f"Duel.SetOperationInfo(0,CATEGORY_RECOVER,nil,0,{player},{amount})")
     elif bid == "builtin:act_destroy_targets":
-        if not has_targets:
+        if params.get("target") == "e:GetHandler()" or params.get("target_ref") == "this card":
+            infos.append("Duel.SetOperationInfo(0,CATEGORY_DESTROY,e:GetHandler(),1,0,0)")
+        elif not has_targets:
             ls = params.get("location_self", "0")
             lo = params.get("location_opp", "LOCATION_ONFIELD")
             cnt = params.get("count", 1)
-            flt, takes_tp = filter_emitter.resolve_filter_ref(params, default="aux.TRUE")
-            extra = ",tp" if takes_tp else ""
+            flt, _ = filter_emitter.resolve_filter_ref(params, default="aux.TRUE")
+            extra = filter_emitter.extra_args(flt)
             min_chk = 1 if cnt == 0 else cnt
             checks.append(f"Duel.IsExistingMatchingCard({flt},tp,{ls},{lo},{min_chk},nil{extra})")
             infos.append(f"Duel.SetOperationInfo(0,CATEGORY_DESTROY,nil,{min_chk},0,0)")
     elif bid == "builtin:act_banish_targets":
-        if not has_targets:
+        if params.get("target") == "e:GetHandler()" or params.get("target_ref") == "this card":
+            infos.append("Duel.SetOperationInfo(0,CATEGORY_REMOVE,e:GetHandler(),1,0,0)")
+        elif not has_targets:
             ls = params.get("location_self", "0")
             lo = params.get("location_opp", "LOCATION_ONFIELD|LOCATION_GRAVE")
             cnt = params.get("count", 1)
-            flt, takes_tp = filter_emitter.resolve_filter_ref(params, default="Card.IsAbleToRemove")
-            extra = ",tp" if takes_tp else ""
+            flt, _ = filter_emitter.resolve_filter_ref(params, default="Card.IsAbleToRemove")
+            extra = filter_emitter.extra_args(flt)
             checks.append(f"Duel.IsExistingMatchingCard({flt},tp,{ls},{lo},{cnt},nil{extra})")
             infos.append(f"Duel.SetOperationInfo(0,CATEGORY_REMOVE,nil,{cnt},0,0)")
     elif bid == "builtin:act_send_to_gy":
-        ls = params.get("location_self", "LOCATION_DECK")
-        lo = params.get("location_opp", "0")
-        cnt = params.get("count", 1)
-        flt, takes_tp = filter_emitter.resolve_filter_ref(params, default="Card.IsAbleToGrave")
-        extra = ",tp" if takes_tp else ""
-        checks.append(f"Duel.IsExistingMatchingCard({flt},tp,{ls},{lo},{cnt},nil{extra})")
-        infos.append(f"Duel.SetOperationInfo(0,CATEGORY_TOGRAVE,nil,{cnt},tp,{ls})")
+        if params.get("target") == "e:GetHandler()" or params.get("target_ref") == "this card":
+            infos.append("Duel.SetOperationInfo(0,CATEGORY_TOGRAVE,e:GetHandler(),1,0,0)")
+        elif not has_targets:
+            ls = params.get("location_self", "LOCATION_DECK")
+            lo = params.get("location_opp", "0")
+            cnt = params.get("count", 1)
+            flt, _ = filter_emitter.resolve_filter_ref(params, default="Card.IsAbleToGrave")
+            extra = filter_emitter.extra_args(flt)
+            checks.append(f"Duel.IsExistingMatchingCard({flt},tp,{ls},{lo},{cnt},nil{extra})")
+            infos.append(f"Duel.SetOperationInfo(0,CATEGORY_TOGRAVE,nil,{cnt},tp,{ls})")
     elif bid == "builtin:act_excavate_top_n":
         player = params.get("player", "tp")
         cnt = params.get("count", 3)
@@ -1733,6 +1958,23 @@ def _step_target_info(
         player = params.get("player", "tp")
         cnt = params.get("count", 1)
         infos.append(f"Duel.SetOperationInfo(0,CATEGORY_DICE,nil,0,{player},{cnt})")
+    elif bid == "builtin:act_negate_chain_effect":
+        checks.append("(not re or not re:GetHandler():IsStatus(STATUS_DISABLED))")
+        infos.append("Duel.SetOperationInfo(0,CATEGORY_DISABLE,eg,1,0,0)")
+    elif bid == "builtin:act_spsummon_tethered":
+        if not has_targets:
+            checks.append("Duel.GetLocationCount(tp,LOCATION_MZONE)>0")
+            infos.append("Duel.SetOperationInfo(0,CATEGORY_SPECIAL_SUMMON,nil,1,tp,LOCATION_GRAVE)")
+    elif bid == "builtin:act_spsummon_from_hand_or_deck_negated":
+        loc = params.get("location", "LOCATION_HAND|LOCATION_DECK")
+        fn_name = f"s.{eff_id}_spfilter"
+        checks.append(
+            f"Duel.GetLocationCount(tp,LOCATION_MZONE)>0 and Duel.IsExistingMatchingCard({fn_name},tp,{loc},0,1,nil,e,tp)"
+        )
+        infos.append(f"Duel.SetOperationInfo(0,CATEGORY_SPECIAL_SUMMON,nil,1,tp,{loc})")
+    elif bid == "builtin:act_return_self_to_deck_top":
+        checks.append("e:GetHandler():IsAbleToDeck()")
+        infos.append("Duel.SetOperationInfo(0,CATEGORY_TODECK,e:GetHandler(),1,0,0)")
     elif bid == "builtin:psct_conjunction":
         branches = step.get("branches") if isinstance(step.get("branches"), dict) else {}
         first_steps = step.get("first_steps") or branches.get("first_steps") or branches.get("first") or []
@@ -1854,15 +2096,81 @@ def _emit_modifier_effect(
             ]
         )
     elif bid == "builtin:mod_atk_gain_per_count":
+        scope = str(params.get("scope", "") or "").strip()
         per_unit = params.get("per_unit", 300)
         count_expr = params.get("count_expr", "Duel.GetFieldGroupCount(tp,LOCATION_MZONE,0)")
+        ecode = params.get("code", "EFFECT_UPDATE_ATTACK")
+        if scope == "EFFECT_TYPE_EQUIP":
+            out.extend(
+                [
+                    f"{eid}:SetType(EFFECT_TYPE_EQUIP)",
+                    f"{eid}:SetCode({ecode})",
+                    f"{eid}:SetValue({per_unit})",
+                ]
+            )
+        elif str(count_expr).strip() == "1" and scope:
+            out.extend(
+                [
+                    f"{eid}:SetType({scope})",
+                    f"{eid}:SetProperty(EFFECT_FLAG_SINGLE_RANGE)",
+                    f"{eid}:SetCode({ecode})",
+                    f"{eid}:SetRange({rng})",
+                    f"{eid}:SetValue({per_unit})",
+                ]
+            )
+        else:
+            out.extend(
+                [
+                    f"{eid}:SetType(EFFECT_TYPE_SINGLE)",
+                    f"{eid}:SetProperty(EFFECT_FLAG_SINGLE_RANGE)",
+                    f"{eid}:SetCode({ecode})",
+                    f"{eid}:SetRange({rng})",
+                    f"{eid}:SetValue(function(e,c) local tp=e:GetHandlerPlayer() return {count_expr}*{per_unit} end)",
+                ]
+            )
+    elif bid == "builtin:cont_trap_act_in_hand":
+        if eff.conditions:
+            pre_comments: list[str] = []
+            cond_exprs = [
+                _render_condition_expr(
+                    cstep, registry, derived_map, value_exprs, port_exprs, filter_emitter, pre_comments
+                )
+                for cstep in eff.conditions
+            ]
+            joined = " and ".join(f"({e})" if " or " in e else e for e in cond_exprs)
+            cond_fn = f"function(e) local tp=e:GetHandlerPlayer() return {joined} end"
+        else:
+            cond_expr = str(
+                params.get(
+                    "condition_expr",
+                    "Duel.GetFieldGroupCount(e:GetHandlerPlayer(),LOCATION_ONFIELD,0)==0",
+                )
+                or "true"
+            ).strip()
+            cond_fn = f"function(e) return {cond_expr} end"
+        if eff.description_index is None:
+            out.append(f"{eid}:SetDescription(aux.Stringid(id,0))")
         out.extend(
             [
                 f"{eid}:SetType(EFFECT_TYPE_SINGLE)",
-                f"{eid}:SetProperty(EFFECT_FLAG_SINGLE_RANGE)",
+                f"{eid}:SetCode(EFFECT_TRAP_ACT_IN_HAND)",
+                f"{eid}:SetCondition({cond_fn})",
+                f"c:RegisterEffect({eid})",
+            ]
+        )
+        return out
+    elif bid == "builtin:cont_atk_per_linked_monster":
+        per_m = params.get("per_monster", 500)
+        flt_raw = str(params.get("filter_expr", "Card.IsMonster") or "Card.IsMonster").strip()
+        if not _FN_REF_RE.match(flt_raw) and not flt_raw.startswith("function"):
+            flt_raw = f"function(mc) return {flt_raw.replace('c:', 'mc:')} end"
+        out.extend(
+            [
+                f"{eid}:SetType(EFFECT_TYPE_SINGLE)",
                 f"{eid}:SetCode(EFFECT_UPDATE_ATTACK)",
-                f"{eid}:SetRange({rng})",
-                f"{eid}:SetValue(function(e,c) local tp=e:GetHandlerPlayer() return {count_expr}*{per_unit} end)",
+                f"{eid}:SetProperty(EFFECT_FLAG_SINGLE_RANGE)",
+                f"{eid}:SetRange(LOCATION_MZONE)",
+                f"{eid}:SetValue(function(e,sc) return sc:GetLinkedGroup():FilterCount({flt_raw},nil)*{per_m} end)",
             ]
         )
     elif bid == "builtin:mod_battle_damage_zero":
@@ -2065,6 +2373,135 @@ def compile_program_to_lua(
                             f"c:RegisterEffect({sub_eid})",
                         ]
                     )
+                elif op_bid == "builtin:proc_fusion_spell_eff":
+                    ea = _comma_prefix(str(op_params.get("extra_args", "") or ""))
+                    if ea:
+                        init_body.append(f"Fusion.RegisterSummonEff(c{ea})")
+                    else:
+                        ef = str(op_params.get("extra_filter", "") or "").strip()
+                        mf = str(op_params.get("mat_filter", "") or "").strip()
+                        s2 = str(op_params.get("stage2", "") or "").strip()
+                        if ef or mf or s2:
+                            args = [ef or "nil", mf or "nil", "nil", "nil", "nil", s2 or "nil"]
+                            while args and args[-1] == "nil":
+                                args.pop()
+                            init_body.append(f"Fusion.RegisterSummonEff(c,{','.join(args)})")
+                        else:
+                            init_body.append("Fusion.RegisterSummonEff(c)")
+                elif op_bid == "builtin:proc_fusion_mix":
+                    variant = str(op_params.get("variant", "AddProcMixN") or "AddProcMixN").strip()
+                    sub = _lua_bool(op_params.get("sub", True))
+                    insf = _lua_bool(op_params.get("insf", True))
+                    mats = str(op_params.get("materials_expr", "CARD_BLUEEYES_W_DRAGON") or "CARD_BLUEEYES_W_DRAGON").strip()
+                    cnt = op_params.get("count", 3)
+                    init_body.append("c:EnableReviveLimit()")
+                    if variant == "AddProcMix":
+                        init_body.append(f"Fusion.AddProcMix(c,{sub},{insf},{mats})")
+                    elif variant == "AddProcMixRep":
+                        if cnt and "," not in mats:
+                            init_body.append(f"Fusion.AddProcMixRep(c,{sub},{insf},{mats},{cnt})")
+                        else:
+                            init_body.append(f"Fusion.AddProcMixRep(c,{sub},{insf},{mats})")
+                    elif variant == "AddProcCodeFun":
+                        if cnt and "," not in mats:
+                            init_body.append(f"Fusion.AddProcCodeFun(c,{mats},{cnt},{sub},{insf})")
+                        else:
+                            init_body.append(f"Fusion.AddProcCodeFun(c,{mats})")
+                    else:
+                        init_body.append(f"Fusion.{variant}(c,{sub},{insf},{mats},{cnt})")
+                elif op_bid == "builtin:proc_ritual_spell_eff":
+                    variant = str(op_params.get("variant", "AddProcGreaterCode") or "AddProcGreaterCode").strip()
+                    lv = op_params.get("level", 8)
+                    flt = str(op_params.get("filter_expr", "nil") or "nil").strip()
+                    cc = str(op_params.get("card_code", "") or "").strip()
+                    ea = _comma_prefix(str(op_params.get("extra_args", "") or ""))
+                    if variant == "CreateProc":
+                        init_body.append(f"local {sub_eid}=Ritual.CreateProc({ea.lstrip(',')})")
+                        init_body.append(f"c:RegisterEffect({sub_eid})")
+                    elif variant in ("AddProcGreater", "AddProcEqual"):
+                        init_body.append(f"Ritual.{variant}(c,{flt},{lv}{ea})")
+                    else:
+                        init_body.append(f"Ritual.{variant}(c,{lv},{flt},{cc or '5405694'}{ea})")
+                elif op_bid == "builtin:proc_xyz_official":
+                    flt = str(op_params.get("filter_expr", "nil") or "nil").strip()
+                    lv = op_params.get("level", 4)
+                    cnt = op_params.get("count", 2)
+                    ea = _comma_prefix(str(op_params.get("extra_args", "") or ""))
+                    init_body.append(f"Xyz.AddProcedure(c,{flt},{lv},{cnt}{ea})")
+                    init_body.append("c:EnableReviveLimit()")
+                elif op_bid == "builtin:proc_synchro_official":
+                    tf = str(op_params.get("tuner_filter", "nil") or "nil").strip()
+                    tmin = op_params.get("tuner_min", 1)
+                    tmax = op_params.get("tuner_max", 1)
+                    ntf = str(op_params.get("nontuner_filter", "Synchro.NonTuner(nil)") or "Synchro.NonTuner(nil)").strip()
+                    ntmin = op_params.get("nontuner_min", 1)
+                    ntmax = op_params.get("nontuner_max", 99)
+                    ra = _comma_prefix(str(op_params.get("raw_args", "") or ""))
+                    init_body.append("c:EnableReviveLimit()")
+                    init_body.append(f"Synchro.AddProcedure(c,{tf},{tmin},{tmax},{ntf},{ntmin},{ntmax}{ra})")
+                elif op_bid == "builtin:proc_link_official":
+                    flt = str(op_params.get("filter_expr", "aux.FilterBoolFunctionEx(Card.IsType,TYPE_EFFECT)") or "aux.FilterBoolFunctionEx(Card.IsType,TYPE_EFFECT)").strip()
+                    min_c = op_params.get("min_count", 2)
+                    max_c = op_params.get("max_count", 3)
+                    ea = _comma_prefix(str(op_params.get("extra_args", "") or ""))
+                    if max_c in ("", None, 0) and not ea:
+                        init_body.append(f"Link.AddProcedure(c,{flt},{min_c})")
+                    else:
+                        m_arg = "nil" if max_c in ("", None, 0) else str(max_c)
+                        init_body.append(f"Link.AddProcedure(c,{flt},{min_c},{m_arg}{ea})")
+                    init_body.append("c:EnableReviveLimit()")
+                elif op_bid == "builtin:proc_pendulum_enable":
+                    reg = _lua_bool(op_params.get("reg_activate", True))
+                    init_body.append(f"Pendulum.AddProcedure(c,{reg})")
+                elif op_bid == "builtin:proc_equip_spell":
+                    player = str(op_params.get("player", "PLAYER_ALL") or "PLAYER_ALL").strip()
+                    flt = str(op_params.get("filter_expr", "nil") or "nil").strip()
+                    ea = _comma_prefix(str(op_params.get("extra_args", "") or ""))
+                    if player == "PLAYER_ALL" and flt == "nil" and not ea:
+                        init_body.append("aux.AddEquipProcedure(c)")
+                    else:
+                        init_body.append(f"aux.AddEquipProcedure(c,{player},{flt}{ea})")
+                elif op_bid == "builtin:proc_persistent_tether":
+                    mode = str(op_params.get("mode", "destroy_target_and_self") or "destroy_target_and_self")
+                    if mode == "aux_persistent":
+                        ea = str(op_params.get("extra_args", "") or "").strip()
+                        if ea:
+                            init_body.append(f"aux.AddPersistentProcedure(c,{ea.lstrip(',')})")
+                        else:
+                            init_body.append("aux.AddPersistentProcedure(c,nil,nil,CATEGORY_SPECIAL_SUMMON,nil,nil,TIMINGS_CHECK_MONSTER_E)")
+                    else:
+                        if op_params.get("destroy_on_leave", True):
+                            ep_var = f"{sub_eid}_p"
+                            el_var = f"{sub_eid}_l"
+                            init_body.extend(
+                                [
+                                    f"local {ep_var}=Effect.CreateEffect(c)",
+                                    f"{ep_var}:SetType(EFFECT_TYPE_SINGLE+EFFECT_TYPE_CONTINUOUS)",
+                                    f"{ep_var}:SetProperty(EFFECT_FLAG_CANNOT_DISABLE)",
+                                    f"{ep_var}:SetCode(EVENT_LEAVE_FIELD_P)",
+                                    f"{ep_var}:SetOperation(function(e) e:SetLabel(e:GetHandler():IsDisabled() and 1 or 0) end)",
+                                    f"c:RegisterEffect({ep_var})",
+                                    f"local {el_var}=Effect.CreateEffect(c)",
+                                    f"{el_var}:SetType(EFFECT_TYPE_SINGLE+EFFECT_TYPE_CONTINUOUS)",
+                                    f"{el_var}:SetCode(EVENT_LEAVE_FIELD)",
+                                    f"{el_var}:SetLabelObject({ep_var})",
+                                    f"{el_var}:SetOperation(function(e) if e:GetLabelObject():GetLabel()~=0 then return end local tc=e:GetHandler():GetFirstCardTarget() if tc and tc:IsLocation(LOCATION_MZONE) then Duel.Destroy(tc,REASON_EFFECT) end end)",
+                                    f"c:RegisterEffect({el_var})",
+                                ]
+                            )
+                        if op_params.get("destroy_self_on_target_leave", True):
+                            es_var = f"{sub_eid}_s"
+                            init_body.extend(
+                                [
+                                    f"local {es_var}=Effect.CreateEffect(c)",
+                                    f"{es_var}:SetType(EFFECT_TYPE_FIELD+EFFECT_TYPE_CONTINUOUS)",
+                                    f"{es_var}:SetCode(EVENT_LEAVE_FIELD)",
+                                    f"{es_var}:SetRange(LOCATION_SZONE)",
+                                    f"{es_var}:SetCondition(function(e,tp,eg) local tc=e:GetHandler():GetFirstCardTarget() return tc and eg:IsContains(tc) and tc:IsReason(REASON_DESTROY) end)",
+                                    f"{es_var}:SetOperation(function(e) Duel.Destroy(e:GetHandler(),REASON_EFFECT) end)",
+                                    f"c:RegisterEffect({es_var})",
+                                ]
+                            )
                 elif op_bid in _MODIFIER_EFFECT_BLOCKS:
                     init_body.extend(
                         _emit_modifier_effect(
@@ -2544,14 +2981,33 @@ def compile_program_to_lua(
                     )
                 elif cbid == "builtin:cost_send_field_to_gy":
                     cnt = cparams.get("count", 1)
-                    flt, takes_tp = filter_emitter.resolve_filter_ref(cparams, default="Card.IsAbleToGraveAsCost")
-                    extra = ",tp" if takes_tp else ""
+                    flt, _ = filter_emitter.resolve_filter_ref(cparams, default="Card.IsAbleToGraveAsCost")
+                    extra = filter_emitter.extra_args(flt)
                     chk0_parts.append(f"Duel.IsExistingMatchingCard({flt},tp,LOCATION_ONFIELD,0,{cnt},nil{extra})")
                     pay_lines.extend(
                         [
                             "Duel.Hint(HINT_SELECTMSG,tp,HINTMSG_TOGRAVE)",
                             f"local g=Duel.SelectMatchingCard(tp,{flt},tp,LOCATION_ONFIELD,0,{cnt},{cnt},nil{extra})",
                             "Duel.SendtoGrave(g,REASON_COST)",
+                        ]
+                    )
+                elif cbid == "builtin:cost_discard_self":
+                    chk0_parts.append("e:GetHandler():IsDiscardable()")
+                    pay_lines.append("Duel.SendtoGrave(e:GetHandler(),REASON_COST|REASON_DISCARD)")
+                elif cbid == "builtin:cost_send_self_to_gy":
+                    chk0_parts.append("e:GetHandler():IsAbleToGraveAsCost()")
+                    pay_lines.append("Duel.SendtoGrave(e:GetHandler(),REASON_COST)")
+                elif cbid == "builtin:cost_tribute_linked_monster":
+                    cnt = cparams.get("count", 1)
+                    flt, _ = filter_emitter.resolve_filter_ref(cparams, default="aux.TRUE")
+                    chk0_parts.append(
+                        f"Duel.CheckReleaseGroupCost(tp,function(mc,g) return g:IsContains(mc) and not mc:IsStatus(STATUS_BATTLE_DESTROYED) and ({flt})(mc) end,{cnt},false,nil,nil,e:GetHandler():GetLinkedGroup())"
+                    )
+                    pay_lines.extend(
+                        [
+                            "local lg=e:GetHandler():GetLinkedGroup()",
+                            f"local g=Duel.SelectReleaseGroupCost(tp,function(mc,g) return g:IsContains(mc) and not mc:IsStatus(STATUS_BATTLE_DESTROYED) and ({flt})(mc) end,{cnt},{cnt},false,nil,nil,lg)",
+                            "Duel.Release(g,REASON_COST)",
                         ]
                     )
                 elif cbid == "builtin:raw_lua":
@@ -2635,9 +3091,9 @@ def compile_program_to_lua(
                     mx = tparams.get("max_count", 1)
                     cat = tparams.get("category", "CATEGORY_DESTROY")
                     default_flt = "Card.IsFaceup" if tbid == "builtin:target_select_banished" else "aux.TRUE"
-                    flt, takes_tp = filter_emitter.resolve_filter_ref(tparams, default=default_flt)
+                    flt, _ = filter_emitter.resolve_filter_ref(tparams, default=default_flt)
                     ex_arg = "e:GetHandler()" if tparams.get("exclude_self") else "nil"
-                    extra = ",tp" if takes_tp else helper_sig_args.get(flt, "")
+                    extra = filter_emitter.extra_args(flt, helper_sig_args)
                     if cat == "CATEGORY_SPECIAL_SUMMON":
                         tg_chk0.append(
                             f"Duel.GetLocationCount(tp,LOCATION_MZONE)>0 and Duel.IsExistingTarget({flt},tp,{ls},{lo},{mn},{ex_arg}{extra})"

@@ -576,11 +576,14 @@ def _extract_filter_pipeline(
         # Ignore standard movement/cost/summon ability checks
         if re.fullmatch(
             r"c:(?:IsAbleToHand|IsAbleToGrave|IsAbleToGraveAsCost|IsAbleToRemove|"
-            r"IsAbleToRemoveAsCost|IsAbleToDeck|IsReleasable|IsDiscardable)\(\s*\)",
+            r"IsAbleToRemoveAsCost|IsAbleToDeck|IsAbleToExtra|IsReleasable|IsDiscardable)\(\s*\)",
             cl,
         ):
             continue
-        if re.fullmatch(r"c:IsCanBeSpecialSummoned\(\s*e\s*,\s*0\s*,\s*tp\s*,\s*(?:true|false)\s*,\s*(?:true|false)\s*\)", cl):
+        if re.fullmatch(
+            r"c:IsCanBeSpecialSummoned\(\s*e\s*,\s*[^,]+\s*,\s*tp\s*,\s*(?:true|false)\s*,\s*(?:true|false)(?:\s*,\s*[^)]+)?\s*\)",
+            cl,
+        ):
             continue
 
         # Referenced s.filter_N(c[,tp])
@@ -636,35 +639,47 @@ def _extract_filter_pipeline(
             has_filter_clause = True
             continue
 
-        m_lv_eq = re.fullmatch(r"c:IsLevel\(\s*(\d+)\s*\)", cl)
+        m_lv_eq = re.fullmatch(r"c:(?:IsLevel\(\s*(\d+)\s*\)|GetLevel\(\s*\)\s*==\s*(\d+))", cl)
         if m_lv_eq and "min_level" not in spec and "max_level" not in spec:
-            lv = int(m_lv_eq.group(1))
+            lv = int(m_lv_eq.group(1) or m_lv_eq.group(2))
             spec["min_level"] = lv
             spec["max_level"] = lv
             has_filter_clause = True
             continue
 
-        m_atk_b = re.fullmatch(r"c:IsAttackBelow\(\s*(\d+)\s*\)", cl)
+        m_lv_gb = re.fullmatch(r"c:GetLevel\(\s*\)\s*<=\s*(\d+)", cl)
+        if m_lv_gb and "max_level" not in spec:
+            spec["max_level"] = int(m_lv_gb.group(1))
+            has_filter_clause = True
+            continue
+
+        m_lv_ga = re.fullmatch(r"c:GetLevel\(\s*\)\s*>=\s*(\d+)", cl)
+        if m_lv_ga and "min_level" not in spec:
+            spec["min_level"] = int(m_lv_ga.group(1))
+            has_filter_clause = True
+            continue
+
+        m_atk_b = re.fullmatch(r"c:(?:IsAttackBelow\(\s*(\d+)\s*\)|GetAttack\(\s*\)\s*<=\s*(\d+))", cl)
         if m_atk_b and "max_atk" not in spec:
-            spec["max_atk"] = int(m_atk_b.group(1))
+            spec["max_atk"] = int(m_atk_b.group(1) or m_atk_b.group(2))
             has_filter_clause = True
             continue
 
-        m_atk_a = re.fullmatch(r"c:IsAttackAbove\(\s*(\d+)\s*\)", cl)
+        m_atk_a = re.fullmatch(r"c:(?:IsAttackAbove\(\s*(\d+)\s*\)|GetAttack\(\s*\)\s*>=\s*(\d+))", cl)
         if m_atk_a and "min_atk" not in spec:
-            spec["min_atk"] = int(m_atk_a.group(1))
+            spec["min_atk"] = int(m_atk_a.group(1) or m_atk_a.group(2))
             has_filter_clause = True
             continue
 
-        m_def_b = re.fullmatch(r"c:IsDefenseBelow\(\s*(\d+)\s*\)", cl)
+        m_def_b = re.fullmatch(r"c:(?:IsDefenseBelow\(\s*(\d+)\s*\)|GetDefense\(\s*\)\s*<=\s*(\d+))", cl)
         if m_def_b and "max_def" not in spec:
-            spec["max_def"] = int(m_def_b.group(1))
+            spec["max_def"] = int(m_def_b.group(1) or m_def_b.group(2))
             has_filter_clause = True
             continue
 
-        m_def_a = re.fullmatch(r"c:IsDefenseAbove\(\s*(\d+)\s*\)", cl)
+        m_def_a = re.fullmatch(r"c:(?:IsDefenseAbove\(\s*(\d+)\s*\)|GetDefense\(\s*\)\s*>=\s*(\d+))", cl)
         if m_def_a and "min_def" not in spec:
-            spec["min_def"] = int(m_def_a.group(1))
+            spec["min_def"] = int(m_def_a.group(1) or m_def_a.group(2))
             has_filter_clause = True
             continue
 
@@ -708,6 +723,10 @@ def _extract_filter_pipeline(
             continue
         if cl == "c:IsTrap()" and "card_type" not in spec:
             spec["card_type"] = "trap"
+            has_filter_clause = True
+            continue
+        if cl == "c:IsSpellTrap()" and "card_type" not in spec:
+            spec["card_type"] = "TYPE_SPELL|TYPE_TRAP"
             has_filter_clause = True
             continue
 
@@ -915,6 +934,56 @@ def _parse_condition_expr(
                 idx += 2
                 continue
 
+        # Opponent Main Phase: Duel.IsTurnPlayer(1-tp) and Duel.IsMainPhase()
+        if re.fullmatch(
+            r"\(\s*Duel\.IsTurnPlayer\(\s*1\s*-\s*tp\s*\)\s+and\s+\(?\s*Duel\.IsMainPhase\(\s*\)\s*\)?\s*\)",
+            csrc,
+        ):
+            steps.append({"block_id": "builtin:cond_opponent_main_phase", "params": {}})
+            idx += 1
+            continue
+        if (
+            idx + 1 < len(clauses)
+            and re.fullmatch(r"Duel\.IsTurnPlayer\(\s*1\s*-\s*tp\s*\)", csrc)
+            and re.fullmatch(r"\(?\s*Duel\.IsMainPhase\(\s*\)\s*\)?", clauses[idx + 1].strip())
+        ):
+            steps.append({"block_id": "builtin:cond_opponent_main_phase", "params": {}})
+            idx += 2
+            continue
+
+        # Attack target self with 0 overlay: Duel.GetAttackTarget()==e:GetHandler() and e:GetHandler():GetOverlayCount()==0
+        if re.fullmatch(
+            r"\(\s*Duel\.GetAttackTarget\(\s*\)\s*==\s*e:GetHandler\(\s*\)\s+and\s+e:GetHandler\(\s*\):GetOverlayCount\(\s*\)\s*==\s*0\s*\)",
+            csrc,
+        ):
+            steps.append({"block_id": "builtin:cond_attack_target_self_no_overlay", "params": {}})
+            idx += 1
+            continue
+        if (
+            idx + 1 < len(clauses)
+            and re.fullmatch(r"Duel\.GetAttackTarget\(\s*\)\s*==\s*e:GetHandler\(\s*\)", csrc)
+            and re.fullmatch(r"e:GetHandler\(\s*\):GetOverlayCount\(\s*\)\s*==\s*0", clauses[idx + 1].strip())
+        ):
+            steps.append({"block_id": "builtin:cond_attack_target_self_no_overlay", "params": {}})
+            idx += 2
+            continue
+
+        # Inline anonymous condition blocks for Ash Blossom / Decode Talker / Stardust Dragon
+        if "Duel.IsChainDisablable(ev)" in csrc and "CATEGORY_TOHAND" in csrc and "LOCATION_DECK" in csrc:
+            opp_only = bool(re.search(r"if\s+true\s+and\s+rp==tp", csrc))
+            steps.append({"block_id": "builtin:cond_chain_includes_deck_action", "params": {"opponent_only": opp_only}})
+            idx += 1
+            continue
+        if "EFFECT_FLAG_CARD_TARGET" in csrc and "CHAININFO_TARGET_CARDS" in csrc and "Duel.IsChainNegatable(ev)" in csrc:
+            opp_only = not bool(re.search(r"\bfalse\s+and\s+rp==tp", csrc))
+            steps.append({"block_id": "builtin:cond_chain_targets_your_field", "params": {"opponent_only": opp_only}})
+            idx += 1
+            continue
+        if "Duel.IsChainNegatable(ev)" in csrc and "CATEGORY_DESTROY" in csrc and "Card.IsOnField" in csrc:
+            steps.append({"block_id": "builtin:cond_chain_destroys_card_on_field", "params": {}})
+            idx += 1
+            continue
+
         matched = registry.match_reverse_pattern(csrc)
         if matched:
             blk, params = matched
@@ -959,6 +1028,17 @@ def _parse_condition_expr(
             continue
         if re.fullmatch(r"Duel\.GetFieldGroupCount\(\s*tp\s*,\s*LOCATION_MZONE\s*,\s*0\s*\)\s*==\s*0", csrc):
             steps.append({"block_id": "builtin:cond_control_no_monsters", "params": {}})
+            idx += 1
+            continue
+        if re.fullmatch(
+            r"Duel\.GetFieldGroupCount\(\s*(?:tp|e:GetHandlerPlayer\(\s*\))\s*,\s*LOCATION_ONFIELD\s*,\s*0\s*\)\s*==\s*0",
+            csrc,
+        ):
+            steps.append({"block_id": "builtin:cond_control_no_cards", "params": {}})
+            idx += 1
+            continue
+        if re.fullmatch(r"e:GetHandler\(\s*\):IsPreviousLocation\(\s*LOCATION_ONFIELD\s*\)", csrc):
+            steps.append({"block_id": "builtin:cond_left_field_to_gy", "params": {}})
             idx += 1
             continue
         m_ctrl = re.fullmatch(
@@ -1051,12 +1131,142 @@ def _parse_condition_fn(
     fn_src: str,
     fn_tokens: list[Token],
     registry: BlockRegistry,
+    funcs: dict[str, _ParsedFunc] | None = None,
 ) -> list[dict[str, Any]]:
     stmts = _split_statements(fn_tokens)
-    if len(stmts) == 1 and stmts[0] and stmts[0][0].kind == "kw" and stmts[0][0].value == "return":
-        expr_src = _slice_src(fn_src, stmts[0][1:])
+    body_all = _slice_src(fn_src, fn_tokens)
+
+    # Strip leading `local c=e:GetHandler()` or `local ph=Duel.GetCurrentPhase()`
+    cleaned_stmts: list[list[Token]] = []
+    used_local_c = False
+    for st in stmts:
+        s_txt = _slice_src(fn_src, st)
+        if re.fullmatch(r"local\s+c\s*=\s*e:GetHandler\(\s*\)", s_txt):
+            used_local_c = True
+            continue
+        if re.fullmatch(r"local\s+ph\s*=\s*Duel\.GetCurrentPhase\(\s*\)", s_txt):
+            continue
+        cleaned_stmts.append(st)
+
+    if len(cleaned_stmts) == 1 and cleaned_stmts[0] and cleaned_stmts[0][0].kind == "kw" and cleaned_stmts[0][0].value == "return":
+        expr_src = _slice_src(fn_src, cleaned_stmts[0][1:])
+        if used_local_c:
+            expr_src = re.sub(r"\bc\b(?=:)", "e:GetHandler()", expr_src)
+            expr_src = re.sub(r"==\s*c\b", "==e:GetHandler()", expr_src)
         return _parse_condition_expr(expr_src, registry)
-    return [{"block_id": "builtin:cond_custom_lua", "params": {"code": _slice_src(fn_src, fn_tokens)}}]
+
+    # Multi-statement official condition patterns:
+    # 1. Ash Blossom (`s.discon` calling `s.check(ev,re)` or checking deck categories)
+    if (
+        ("Duel.IsChainDisablable(ev)" in body_all or "IsChainDisablable" in body_all)
+        and (
+            ("CATEGORY_TOHAND" in body_all and "CATEGORY_DECKDES" in body_all)
+            or (
+                re.search(r"\bs\.([a-zA-Z_]\w*)\(", body_all)
+                and funcs
+                and any(
+                    "CATEGORY_TOHAND" in funcs[m.group(1)].body_src
+                    and "LOCATION_DECK" in funcs[m.group(1)].body_src
+                    for m in re.finditer(r"\bs\.([a-zA-Z_]\w*)\(", body_all)
+                    if m.group(1) in funcs
+                )
+            )
+        )
+    ):
+        opp_only = "rp==tp" in body_all.replace(" ", "")
+        return [{"block_id": "builtin:cond_chain_includes_deck_action", "params": {"opponent_only": opp_only}}]
+
+    # 2. Decode Talker (`s.discon` targeting card(s) you control)
+    if (
+        "EFFECT_FLAG_CARD_TARGET" in body_all
+        and "CHAININFO_TARGET_CARDS" in body_all
+        and "Duel.IsChainNegatable(ev)" in body_all
+    ):
+        opp_only = "rp==tp" in body_all.replace(" ", "")
+        return [{"block_id": "builtin:cond_chain_targets_your_field", "params": {"opponent_only": opp_only}}]
+
+    # 3. Stardust Dragon (`s.condition` chain would destroy card(s) on the field)
+    if (
+        "Duel.IsChainNegatable(ev)" in body_all
+        and "CATEGORY_DESTROY" in body_all
+        and "Card.IsOnField" in body_all
+    ):
+        return [{"block_id": "builtin:cond_chain_destroys_card_on_field", "params": {}}]
+
+    return [{"block_id": "builtin:cond_custom_lua", "params": {"code": body_all}}]
+
+
+def _parse_cost_expr(
+    cost_expr: str,
+    lua_source: str,
+    registry: BlockRegistry,
+    funcs: dict[str, _ParsedFunc],
+    direct_handled_funcs: set[str],
+    referenced_helpers: set[str],
+    _depth: int = 0,
+) -> list[dict[str, Any]]:
+    """Parse a SetCost(...) expression (Cost.* combinators or s.<fn>) into cost blocks."""
+    expr = cost_expr.strip()
+    if not expr or _depth > 6:
+        return []
+    if expr.startswith("s.") and expr[2:] in funcs:
+        fn = funcs[expr[2:]]
+        direct_handled_funcs.add(fn.name)
+        return _parse_cost_fn(
+            lua_source, fn.body_tokens, registry, funcs, referenced_helpers
+        )
+    if expr in ("Cost.SelfDiscard", "Cost.SelfDiscard()"):
+        return [{"block_id": "builtin:cost_discard_self", "params": {}}]
+    if expr in ("Cost.SelfToGrave", "Cost.SelfToGrave()", "Cost.SelfDiscardToGrave", "Cost.SelfDiscardToGrave()"):
+        return [{"block_id": "builtin:cost_send_self_to_gy", "params": {}}]
+    if expr in ("Cost.SelfTribute", "Cost.SelfTribute()", "Cost.SelfRelease", "Cost.SelfRelease()"):
+        return [{"block_id": "builtin:cost_tribute_self", "params": {}}]
+    if expr in ("Cost.SelfBanish", "Cost.SelfBanish()", "aux.bfgcost"):
+        return [{"block_id": "builtin:cost_banish_self", "params": {}}]
+    if expr in ("Cost.SelfReveal", "Cost.SelfReveal()"):
+        return [{"block_id": "builtin:cost_reveal_hand", "params": {"count": 1}}]
+    if expr in ("Cost.PayHalfLP", "Cost.PayHalfLP()"):
+        return [{"block_id": "builtin:cost_pay_half_lp", "params": {}}]
+    m_clp = re.fullmatch(r"Cost\.PayLP\(\s*(\d+)\s*\)", expr)
+    if m_clp:
+        return [{"block_id": "builtin:cost_pay_lp", "params": {"amount": int(m_clp.group(1))}}]
+    m_cdet = re.fullmatch(r"Cost\.DetachFromSelf\(\s*(\d+)(?:\s*,\s*[^)]+)?\s*\)", expr)
+    if m_cdet:
+        return [{"block_id": "builtin:cost_detach_xyz", "params": {"count": int(m_cdet.group(1))}}]
+    m_crepl = re.fullmatch(r"(?:Cost\.Replaceable|aux\.CostWithReplace)\(\s*(.+)\s*\)", expr, re.DOTALL)
+    if m_crepl:
+        arg_toks, _ = tokenize_lua(m_crepl.group(1))
+        parts = [_slice_src(m_crepl.group(1), a) for a in _split_top_level_args(arg_toks)]
+        if parts:
+            return _parse_cost_expr(
+                parts[0], lua_source, registry, funcs, direct_handled_funcs, referenced_helpers, _depth + 1
+            )
+    m_cand = re.fullmatch(r"Cost\.AND\(\s*(.+)\s*\)", expr, re.DOTALL)
+    if m_cand:
+        arg_toks, _ = tokenize_lua(m_cand.group(1))
+        parts = [_slice_src(m_cand.group(1), a) for a in _split_top_level_args(arg_toks)]
+        out: list[dict[str, Any]] = []
+        for p in parts:
+            sub = _parse_cost_expr(
+                p, lua_source, registry, funcs, direct_handled_funcs, referenced_helpers, _depth + 1
+            )
+            if not sub or any(s.get("block_id") == "builtin:raw_lua" for s in sub):
+                return [{"block_id": "builtin:raw_lua", "params": {"code": expr}}]
+            out.extend(sub)
+        return out
+    m_cdisc = re.fullmatch(r"Cost\.Discard\(\s*(.+)\s*\)", expr, re.DOTALL)
+    if m_cdisc:
+        arg_toks, _ = tokenize_lua(m_cdisc.group(1))
+        parts = [_slice_src(m_cdisc.group(1), a) for a in _split_top_level_args(arg_toks)]
+        flt = parts[0] if parts else "nil"
+        cnt = _int_or_none(parts[2]) if len(parts) > 2 else None
+        cnt = cnt if cnt and cnt >= 1 else 1
+        if flt in ("nil", "aux.TRUE", "Card.IsDiscardable"):
+            return [{"block_id": "builtin:cost_discard", "params": {"count": cnt}}]
+        cp: dict[str, Any] = {"count": cnt}
+        _bind_filter_param(cp, flt, funcs, referenced_helpers, as_filter_fn=False)
+        return [{"block_id": "builtin:cost_discard_exact", "params": cp}]
+    return [{"block_id": "builtin:raw_lua", "params": {"code": expr}}]
 
 
 def _parse_cost_fn(
@@ -1066,18 +1276,18 @@ def _parse_cost_fn(
     funcs: dict[str, _ParsedFunc] | None = None,
     referenced_helpers: set[str] | None = None,
 ) -> list[dict[str, Any]]:
-    stmts = _split_statements(fn_tokens)
+    raw_stmts = _split_statements(fn_tokens)
+    stmts = [
+        st
+        for st in raw_stmts
+        if not re.match(r"if\s+chk\s*==\s*0\s+then\b", _slice_src(fn_src, st))
+        and not re.match(r"local\s+c\s*=\s*e:GetHandler\(\s*\)", _slice_src(fn_src, st))
+    ]
     steps: list[dict[str, Any]] = []
     remaining_raw: list[str] = []
     idx = 0
     while idx < len(stmts):
         src = _slice_src(fn_src, stmts[idx])
-        if re.match(r"if\s+chk\s*==\s*0\s+then\b", src):
-            idx += 1
-            continue
-        if re.match(r"local\s+c\s*=\s*e:GetHandler\(\s*\)", src):
-            idx += 1
-            continue
         matched = registry.match_reverse_pattern(src)
         if matched:
             blk, params = matched
@@ -1093,11 +1303,11 @@ def _parse_cost_fn(
             steps.append({"block_id": "builtin:cost_pay_lp", "params": {"amount": int(m_lp.group(1))}})
             idx += 1
             continue
-        m_disc = re.fullmatch(r"Duel\.DiscardHand\(\s*tp\s*,\s*([^,]+)\s*,\s*(\d+)\s*,\s*\d+\s*,\s*[^)]+\)", src)
+        m_disc = re.fullmatch(r"Duel\.DiscardHand\(\s*tp\s*,\s*([^,]+)\s*,\s*(\d+)\s*,\s*\d+\s*,\s*[^,)]+(?:\s*,\s*[^)]+)?\s*\)", src)
         if m_disc:
             flt = m_disc.group(1).strip()
             cnt = int(m_disc.group(2))
-            if flt == "Card.IsDiscardable":
+            if flt in ("Card.IsDiscardable", "nil", "aux.TRUE"):
                 steps.append({"block_id": "builtin:cost_discard", "params": {"count": cnt}})
             else:
                 p: dict[str, Any] = {"count": cnt}
@@ -1108,6 +1318,14 @@ def _parse_cost_fn(
         m_mill = re.fullmatch(r"Duel\.DiscardDeck\(\s*tp\s*,\s*(\d+)\s*,\s*REASON_COST\s*\)", src)
         if m_mill:
             steps.append({"block_id": "builtin:cost_mill_deck", "params": {"count": int(m_mill.group(1))}})
+            idx += 1
+            continue
+        if re.fullmatch(r"Duel\.SendtoGrave\(\s*(?:e:GetHandler\(\)|c)\s*,\s*REASON_COST\|REASON_DISCARD\s*\)", src):
+            steps.append({"block_id": "builtin:cost_discard_self", "params": {}})
+            idx += 1
+            continue
+        if re.fullmatch(r"Duel\.SendtoGrave\(\s*(?:e:GetHandler\(\)|c)\s*,\s*REASON_COST\s*\)", src):
+            steps.append({"block_id": "builtin:cost_send_self_to_gy", "params": {}})
             idx += 1
             continue
         if re.fullmatch(r"Duel\.Release\(\s*(?:e:GetHandler\(\)|c)\s*,\s*REASON_COST\s*\)", src):
@@ -1143,6 +1361,56 @@ def _parse_cost_fn(
             )
             idx += 1
             continue
+
+        # Linked monster tribute cost: local lg=e:GetHandler():GetLinkedGroup() + SelectReleaseGroupCost + Duel.Release(g,REASON_COST)
+        if re.fullmatch(r"local\s+([a-zA-Z_]\w*)\s*=\s*(?:e:GetHandler\(\)|c):GetLinkedGroup\(\s*\)", src) and idx + 2 < len(stmts):
+            m_lg = re.fullmatch(r"local\s+([a-zA-Z_]\w*)\s*=\s*(?:e:GetHandler\(\)|c):GetLinkedGroup\(\s*\)", src)
+            assert m_lg is not None
+            lg_var = m_lg.group(1)
+            s1 = _slice_src(fn_src, stmts[idx + 1])
+            s2 = _slice_src(fn_src, stmts[idx + 2])
+            m_rel = re.fullmatch(
+                rf"local\s+([a-zA-Z_]\w*)\s*=\s*Duel\.SelectReleaseGroupCost\(\s*tp\s*,\s*(.+?)\s*,\s*(\d+)\s*,\s*\d+\s*,\s*(?:true|false)\s*,\s*[^,]+\s*,\s*[^,]+\s*,\s*{re.escape(lg_var)}\s*\)",
+                s1,
+                re.DOTALL,
+            )
+            if m_rel and re.fullmatch(rf"Duel\.Release\(\s*{re.escape(m_rel.group(1))}\s*,\s*REASON_COST\s*\)", s2):
+                flt_arg = m_rel.group(2).strip()
+                cnt_l = int(m_rel.group(3))
+                flt_out = "aux.TRUE"
+                if flt_arg.startswith("s.") and funcs and flt_arg[2:] in funcs:
+                    fbody = funcs[flt_arg[2:]].body_src.strip()
+                    if not re.fullmatch(r"return\s+g:IsContains\(c\)\s+and\s+not\s+c:IsStatus\(STATUS_BATTLE_DESTROYED\)", fbody):
+                        flt_out = flt_arg
+                        if referenced_helpers is not None:
+                            referenced_helpers.add(flt_arg[2:])
+                elif "IsContains" not in flt_arg and flt_arg not in ("nil", "aux.TRUE"):
+                    flt_out = flt_arg
+                steps.append(
+                    {
+                        "block_id": "builtin:cost_tribute_linked_monster",
+                        "params": {"count": cnt_l, "filter_expr": flt_out},
+                    }
+                )
+                idx += 3
+                continue
+
+        # Generic SelectReleaseGroupCost + Duel.Release(g, REASON_COST) (e.g., Axe of Despair)
+        m_srel = re.fullmatch(
+            r"local\s+([a-zA-Z_]\w*)\s*=\s*Duel\.SelectReleaseGroupCost\(\s*tp\s*,\s*([^,]+)\s*,\s*(\d+)\s*,\s*\d+\s*,\s*(?:true|false)\s*,\s*[^,]+\s*,\s*([^,)]+)(?:\s*,\s*[^)]+)?\s*\)",
+            src,
+        )
+        if m_srel and idx + 1 < len(stmts):
+            gvar, flt_s, cnt_s, ex_arg = m_srel.group(1), m_srel.group(2).strip(), int(m_srel.group(3)), m_srel.group(4).strip()
+            s1 = _slice_src(fn_src, stmts[idx + 1])
+            if re.fullmatch(rf"Duel\.Release\(\s*{re.escape(gvar)}\s*,\s*REASON_COST\s*\)", s1):
+                bid = "builtin:cost_tribute_other" if ex_arg != "nil" else "builtin:cost_tribute_monster"
+                p = {"count": cnt_s}
+                if flt_s not in ("nil", "aux.TRUE", "Card.IsReleasable"):
+                    _bind_filter_param(p, flt_s, funcs or {}, referenced_helpers if referenced_helpers is not None else set(), as_filter_fn=False)
+                steps.append({"block_id": bid, "params": p})
+                idx += 2
+                continue
 
         # Multi-statement cost patterns: Duel.Hint + local g=Duel.SelectMatchingCard + action
         if re.fullmatch(r"Duel\.Hint\(\s*HINT_SELECTMSG\s*,\s*tp\s*,\s*HINTMSG_(?:RELEASE|REMOVE|TOGRAVE|CONFIRM)\s*\)", src) and idx + 2 < len(stmts):
@@ -1211,13 +1479,17 @@ def _parse_target_fn(
     stmts = _split_statements(fn_tokens)
     has_raw_op = any(op.get("block_id") == "builtin:raw_lua" for op in operations)
 
-    # 1. Check simple inferred target (chk==0 + SetOperationInfo / SetPossibleOperationInfo / IsDestructable guard)
+    # 1. Check simple inferred target (chk==0 + SetOperationInfo / SetPossibleOperationInfo / SetTargetPlayer / SetTargetParam)
     def _is_inferred_stmt(s_src: str) -> bool:
+        if re.fullmatch(r"local\s+c\s*=\s*e:GetHandler\(\s*\)", s_src):
+            return True
         if re.match(r"if\s+chk\s*==\s*0\s+then\b", s_src):
             return True
         if re.match(r"Duel\.Set(?:Possible)?OperationInfo\(", s_src):
             return True
         if re.match(r"if\s+.+\bthen\s+Duel\.Set(?:Possible)?OperationInfo\(", s_src, re.DOTALL):
+            return True
+        if re.match(r"Duel\.SetTarget(?:Player|Param)\(", s_src):
             return True
         return False
 
@@ -1332,11 +1604,17 @@ def _parse_target_fn(
                 i += 2
                 continue
 
-        # Skip standalone SetOperationInfo / SetPossibleOperationInfo / guarded SetOperationInfo
+        # Skip standalone SetOperationInfo / SetPossibleOperationInfo / guarded SetOperationInfo / TargetParam
         if re.match(r"Duel\.Set(?:Possible)?OperationInfo\(", src):
             i += 1
             continue
         if re.match(r"if\s+.+\bthen\s+Duel\.Set(?:Possible)?OperationInfo\(", src, re.DOTALL):
+            i += 1
+            continue
+        if (
+            any(op.get("block_id") == "builtin:act_negate_target_monster_effects" and op.get("params", {}).get("negate_column_st") for op in operations)
+            and (re.match(r"local\s+pos\s*=", src) or re.match(r"Duel\.SetTargetParam\(", src))
+        ):
             i += 1
             continue
 
@@ -1434,6 +1712,49 @@ def _unwrap_conjunction_tracked_stmt(
     return None
 
 
+def _try_lift_maxx_c_op(
+    full_src: str,
+    stmts: list[list[Token]],
+    funcs: dict[str, _ParsedFunc],
+) -> dict[str, Any] | None:
+    """Detect Maxx 'C' style EVENT_SPSUMMON_SUCCESS + EVENT_CHAIN_SOLVED draw registration."""
+    if len(stmts) < 6:
+        return None
+    joined = "\n".join(_slice_src(full_src, st) for st in stmts)
+    if (
+        "EVENT_SPSUMMON_SUCCESS" not in joined
+        or "EVENT_CHAIN_SOLVED" not in joined
+        or "Duel.RegisterEffect(" not in joined
+    ):
+        return None
+    # Verify all statements are local c, local eN=Effect.CreateEffect, eN:Set*, or Duel.RegisterEffect
+    for st in stmts:
+        s_txt = _slice_src(full_src, st)
+        if not (
+            re.fullmatch(r"local\s+c\s*=\s*e:GetHandler\(\s*\)", s_txt)
+            or re.fullmatch(r"local\s+[a-zA-Z_]\w*\s*=\s*Effect\.CreateEffect\(\s*[^)]+\s*\)", s_txt)
+            or re.fullmatch(r"[a-zA-Z_]\w*:Set[A-Za-z0-9_]+\(.+\)", s_txt, re.DOTALL)
+            or re.fullmatch(r"Duel\.RegisterEffect\(\s*[a-zA-Z_]\w*\s*,\s*tp\s*\)", s_txt)
+        ):
+            return None
+
+    draw_cnt: int | None = None
+    m_inline = re.search(r"Duel\.Draw\(\s*[a-zA-Z_]\w*\s*,\s*(\d+)\s*,\s*REASON_EFFECT\s*\)", joined)
+    if m_inline:
+        draw_cnt = int(m_inline.group(1))
+    else:
+        for m_fn in re.finditer(r"SetOperation\(\s*s\.([a-zA-Z_]\w*)\s*\)", joined):
+            fn_name = m_fn.group(1)
+            if fn_name in funcs:
+                m_d = re.search(r"Duel\.Draw\(\s*tp\s*,\s*(\d+)\s*,\s*REASON_EFFECT\s*\)", funcs[fn_name].body_src)
+                if m_d:
+                    draw_cnt = int(m_d.group(1))
+                    break
+    if draw_cnt is None:
+        return None
+    return {"block_id": "builtin:act_draw_on_opponent_spsummon", "params": {"count": draw_cnt}}
+
+
 def _parse_operation_tokens(
     full_src: str,
     op_tokens: list[Token],
@@ -1443,7 +1764,12 @@ def _parse_operation_tokens(
 ) -> list[dict[str, Any]]:
     """Parse Lua operation statements into linear blocks and nested branch nodes."""
     stmts = _split_statements(op_tokens)
+    maxx_hit = _try_lift_maxx_c_op(full_src, stmts, funcs)
+    if maxx_hit is not None:
+        return [maxx_hit]
+
     steps: list[dict[str, Any]] = []
+    saw_local_c = False
     idx = 0
 
     while idx < len(stmts):
@@ -1452,6 +1778,61 @@ def _parse_operation_tokens(
             idx += 1
             continue
         src = _slice_src(full_src, st)
+
+        if re.fullmatch(r"local\s+c\s*=\s*e:GetHandler\(\s*\)", src):
+            saw_local_c = True
+            idx += 1
+            continue
+
+        # 0a. Inline End Phase self-revive registration (compiled act_register_end_phase_revive_self)
+        m_rev_init = re.fullmatch(r"local\s+([a-zA-Z_]\w*)\s*=\s*Effect\.CreateEffect\(\s*c\s*\)", src)
+        if m_rev_init:
+            rvar = m_rev_init.group(1)
+            end_reg_idx = -1
+            rev_pos = "POS_FACEUP"
+            is_revive_seq = False
+            for k in range(idx + 1, min(idx + 15, len(stmts))):
+                ksrc = _slice_src(full_src, stmts[k])
+                if re.fullmatch(rf"c:RegisterEffect\(\s*{re.escape(rvar)}\s*\)", ksrc):
+                    seq_txt = "\n".join(_slice_src(full_src, stmts[j]) for j in range(idx, k + 1))
+                    if "EVENT_PHASE+PHASE_END" in seq_txt and "LOCATION_GRAVE" in seq_txt and "Duel.SpecialSummon(" in seq_txt:
+                        m_rpos = re.search(r"Duel\.SpecialSummon\([^,]+,\s*0\s*,\s*\w+\s*,\s*\w+\s*,\s*false\s*,\s*false\s*,\s*([A-Z_]+)\s*\)", seq_txt)
+                        if m_rpos:
+                            rev_pos = m_rpos.group(1)
+                        is_revive_seq = True
+                        end_reg_idx = k
+                    break
+                if not re.match(rf"^{re.escape(rvar)}:Set", ksrc):
+                    break
+            if is_revive_seq and end_reg_idx != -1:
+                steps.append({"block_id": "builtin:act_register_end_phase_revive_self", "params": {"position": rev_pos}})
+                idx = end_reg_idx + 1
+                continue
+
+        # 0b. Player-target GetChainInfo(0,CHAININFO_TARGET_PLAYER,CHAININFO_TARGET_PARAM)
+        m_ptg = re.fullmatch(
+            r"local\s+([a-zA-Z_]\w*)\s*,\s*([a-zA-Z_]\w*)\s*=\s*Duel\.GetChainInfo\(\s*0\s*,\s*CHAININFO_TARGET_PLAYER\s*,\s*CHAININFO_TARGET_PARAM\s*\)",
+            src,
+        )
+        if m_ptg and idx + 1 < len(stmts):
+            p_var, d_var = m_ptg.group(1), m_ptg.group(2)
+            nxt_src = _slice_src(full_src, stmts[idx + 1])
+            if re.fullmatch(rf"Duel\.Draw\(\s*{re.escape(p_var)}\s*,\s*{re.escape(d_var)}\s*,\s*REASON_EFFECT\s*\)", nxt_src):
+                steps.append({"block_id": "builtin:act_draw_cards", "params": {"player": "__TARGET_PLAYER__", "count": "__TARGET_PARAM__"}})
+                idx += 2
+                continue
+            if re.fullmatch(rf"Duel\.Damage\(\s*{re.escape(p_var)}\s*,\s*{re.escape(d_var)}\s*,\s*REASON_EFFECT\s*\)", nxt_src):
+                steps.append({"block_id": "builtin:act_damage_opponent", "params": {"player": "__TARGET_PLAYER__", "amount": "__TARGET_PARAM__"}})
+                idx += 2
+                continue
+            if re.fullmatch(rf"Duel\.Recover\(\s*{re.escape(p_var)}\s*,\s*{re.escape(d_var)}\s*,\s*REASON_EFFECT\s*\)", nxt_src):
+                steps.append({"block_id": "builtin:act_gain_lp", "params": {"player": "__TARGET_PLAYER__", "amount": "__TARGET_PARAM__"}})
+                idx += 2
+                continue
+            if re.fullmatch(rf"Duel\.DiscardDeck\(\s*{re.escape(p_var)}\s*,\s*{re.escape(d_var)}\s*,\s*REASON_EFFECT\s*\)", nxt_src):
+                steps.append({"block_id": "builtin:act_mill_cards", "params": {"player": "__TARGET_PLAYER__", "count": "__TARGET_PARAM__"}})
+                idx += 2
+                continue
 
         # 0. PSCT conjunction pattern: `local _ok_N=false ... if _ok_N then ... end`
         m_ok_init = re.fullmatch(r"local\s+(_ok_\d+)\s*=\s*false", src)
@@ -1616,7 +1997,27 @@ def _parse_operation_tokens(
                     idx += 3
                     continue
 
-        # 4. Special Summon pattern (matching card)
+        # 4. Special Summon pattern (matching card, including Tour Guide negated SS)
+        if re.fullmatch(r"Duel\.Hint\(\s*HINT_SELECTMSG\s*,\s*tp\s*,\s*HINTMSG_SPSUMMON\s*\)", src) and idx + 2 < len(stmts):
+            s1 = _slice_src(full_src, stmts[idx + 1])
+            s2 = _slice_src(full_src, stmts[idx + 2])
+            m_sel = re.fullmatch(
+                r"local\s+g\s*=\s*Duel\.SelectMatchingCard\(\s*tp\s*,\s*(.+?)\s*,\s*tp\s*,\s*([^,]+)\s*,\s*0\s*,\s*(\d+)\s*,\s*\d+\s*,\s*nil\s*(?:,\s*e\s*,\s*tp\s*)?\)",
+                s1,
+                re.DOTALL,
+            )
+            if m_sel and (
+                re.match(r"^(?:if\s+#g\s*>\s*0\s+then\s+)?Duel\.SpecialSummon\(", s2)
+            ):
+                flt_ref = m_sel.group(1).strip()
+                loc = m_sel.group(2).strip()
+                cnt = int(m_sel.group(3))
+                params = {"location": loc, "count": cnt}
+                _bind_filter_param(params, flt_ref, funcs, referenced_helpers, as_filter_fn=True)
+                steps.append({"block_id": "builtin:act_special_summon", "params": params})
+                idx += 3
+                continue
+
         if (
             idx + 3 < len(stmts)
             and re.match(r"if\s+Duel\.GetLocationCount\(\s*tp\s*,\s*LOCATION_MZONE\s*\)\s*<=\s*0\s+then\s+return\s+end", src)
@@ -1625,18 +2026,50 @@ def _parse_operation_tokens(
             s2 = _slice_src(full_src, stmts[idx + 2])
             s3 = _slice_src(full_src, stmts[idx + 3])
             m_sel = re.fullmatch(
-                r"local\s+g\s*=\s*Duel\.SelectMatchingCard\(\s*tp\s*,\s*([^,]+)\s*,\s*tp\s*,\s*([^,]+)\s*,\s*0\s*,\s*(\d+)\s*,\s*\d+\s*,\s*nil\s*(?:,\s*e\s*,\s*tp\s*)?\)",
+                r"local\s+g\s*=\s*Duel\.SelectMatchingCard\(\s*tp\s*,\s*(.+?)\s*,\s*tp\s*,\s*([^,]+)\s*,\s*0\s*,\s*(\d+)\s*,\s*\d+\s*,\s*nil\s*(?:,\s*e\s*,\s*tp\s*)?\)",
                 s2,
+                re.DOTALL,
             )
-            if "HINTMSG_SPSUMMON" in s1 and m_sel and "Duel.SpecialSummon" in s3:
+            if "HINTMSG_SPSUMMON" in s1 and m_sel:
                 flt_ref = m_sel.group(1).strip()
                 loc = m_sel.group(2).strip()
                 cnt = int(m_sel.group(3))
-                params = {"location": loc, "count": cnt}
-                _bind_filter_param(params, flt_ref, funcs, referenced_helpers, as_filter_fn=True)
-                steps.append({"block_id": "builtin:act_special_summon", "params": params})
-                idx += 4
-                continue
+                # Tour Guide / negated SS from Hand or Deck:
+                # local tc=g:GetFirst(); if tc and Duel.SpecialSummonStep(...) then ... EFFECT_DISABLE ... end; Duel.SpecialSummonComplete()
+                if (
+                    idx + 5 < len(stmts)
+                    and re.fullmatch(r"local\s+tc\s*=\s*g:GetFirst\(\s*\)", s3)
+                    and "Duel.SpecialSummonStep(" in _slice_src(full_src, stmts[idx + 4])
+                    and "EFFECT_DISABLE" in _slice_src(full_src, stmts[idx + 4])
+                    and re.fullmatch(r"Duel\.SpecialSummonComplete\(\s*\)", _slice_src(full_src, stmts[idx + 5]))
+                ):
+                    s4 = _slice_src(full_src, stmts[idx + 4])
+                    m_pos = re.search(r"Duel\.SpecialSummonStep\([^,]+,\s*0\s*,\s*tp\s*,\s*tp\s*,\s*(?:true|false)\s*,\s*(?:true|false)\s*,\s*([A-Z0-9_|]+)\s*\)", s4)
+                    pos = m_pos.group(1) if m_pos else "POS_FACEUP"
+                    no_syn = "EFFECT_CANNOT_BE_SYNCHRO_MATERIAL" in s4
+                    params: dict[str, Any] = {
+                        "location": loc,
+                        "position": pos,
+                        "cannot_be_synchro_material": no_syn,
+                    }
+                    # Unwrap compiled inline `function(sc) return (...) (sc) and sc:IsCanBeSpecialSummoned(...) end`
+                    m_inline_sc = re.fullmatch(
+                        r"function\(\s*sc\s*\)\s*return\s+\((.+?)\)\(\s*sc\s*\)\s+and\s+sc:IsCanBeSpecialSummoned\(.+\)\s+end",
+                        flt_ref,
+                        re.DOTALL,
+                    )
+                    if m_inline_sc:
+                        flt_ref = m_inline_sc.group(1).strip()
+                    _bind_filter_param(params, flt_ref, funcs, referenced_helpers, as_filter_fn=True)
+                    steps.append({"block_id": "builtin:act_spsummon_from_hand_or_deck_negated", "params": params})
+                    idx += 6
+                    continue
+                if "Duel.SpecialSummon(" in s3:
+                    params = {"location": loc, "count": cnt}
+                    _bind_filter_param(params, flt_ref, funcs, referenced_helpers, as_filter_fn=True)
+                    steps.append({"block_id": "builtin:act_special_summon", "params": params})
+                    idx += 4
+                    continue
 
         # 4b. Targeted Special Summon pattern (`if Duel.GetLocationCount...` + `Duel.GetTargetCards(e)` + `Duel.SpecialSummon`)
         if (
@@ -1661,8 +2094,57 @@ def _parse_operation_tokens(
         if m_ftg and idx + 1 < len(stmts):
             tvar = m_ftg.group(1)
             s1 = _slice_src(full_src, stmts[idx + 1])
+
+            # Call of the Haunted tethered Special Summon:
+            # if [tc and ]tc:IsRelateToEffect(e) and Duel.SpecialSummonStep(tc,0,tp,tp,ign,false,pos) and c:IsRelateToEffect(e) then c:SetCardTarget(tc) end; Duel.SpecialSummonComplete()
+            m_teth = re.fullmatch(
+                rf"if\s+(?:{re.escape(tvar)}\s+and\s+)?{re.escape(tvar)}:IsRelateToEffect\(\s*e\s*\)\s+and\s+Duel\.SpecialSummonStep\(\s*{re.escape(tvar)}\s*,\s*0\s*,\s*tp\s*,\s*tp\s*,\s*(true|false)\s*,\s*false\s*,\s*([A-Z0-9_|]+)\s*\)\s+and\s+c:IsRelateToEffect\(\s*e\s*\)\s+then\s+c:SetCardTarget\(\s*{re.escape(tvar)}\s*\)\s+end",
+                s1,
+                re.DOTALL,
+            )
+            if (
+                m_teth
+                and idx + 2 < len(stmts)
+                and re.fullmatch(r"Duel\.SpecialSummonComplete\(\s*\)", _slice_src(full_src, stmts[idx + 2]))
+            ):
+                steps.append(
+                    {
+                        "block_id": "builtin:act_spsummon_tethered",
+                        "params": {
+                            "position": m_teth.group(2).strip(),
+                            "ignore_cond": m_teth.group(1) == "true",
+                        },
+                    }
+                )
+                idx += 3
+                continue
+
+            # Effect Veiler / Infinite Impermanence monster effect negation:
+            m_neg_if = re.fullmatch(
+                rf"if\s+(?:{re.escape(tvar)}\s+and\s+)?{re.escape(tvar)}:IsFaceup\(\s*\)\s+and\s+{re.escape(tvar)}:IsRelateToEffect\(\s*e\s*\)(?:.+?)?\s+then\s+(.+?)\s+end",
+                s1,
+                re.DOTALL,
+            )
+            if m_neg_if and "Duel.NegateRelatedChain" in m_neg_if.group(1) and "EFFECT_DISABLE" in m_neg_if.group(1):
+                inner_neg = m_neg_if.group(1)
+                m_rst = re.search(r"e1:SetReset\(\s*([^)]+)\s*\)", inner_neg)
+                rst = m_rst.group(1).strip() if m_rst else "RESETS_STANDARD_PHASE_END"
+                neg_col = "POS_FACEDOWN" in inner_neg and ("GetSequence" in inner_neg or "EFFECT_DISABLE_TRAPMONSTER" in inner_neg)
+                steps.append(
+                    {
+                        "block_id": "builtin:act_negate_target_monster_effects",
+                        "params": {
+                            "target": tvar,
+                            "reset": rst,
+                            "negate_column_st": neg_col,
+                        },
+                    }
+                )
+                idx += 2
+                continue
+
             m_rel_if = re.fullmatch(
-                rf"if\s+(?:{re.escape(tvar)}\s+and\s+)?{re.escape(tvar)}:IsRelateToEffect\(\s*e\s*\)\s+then\s+(.+?)\s+end",
+                rf"if\s+(?:{re.escape(tvar)}\s+and\s+)?(?:{re.escape(tvar)}:IsFaceup\(\s*\)\s+and\s+)?{re.escape(tvar)}:IsRelateToEffect\(\s*e\s*\)(?:\s+and\s+{re.escape(tvar)}:IsFaceup\(\s*\))?\s+then\s+(.+?)\s+end",
                 s1,
                 re.DOTALL,
             )
@@ -1681,6 +2163,10 @@ def _parse_operation_tokens(
                     steps.append({"block_id": "builtin:act_return_to_hand", "params": {}})
                     idx += 2
                     continue
+                if re.fullmatch(rf"Duel\.SendtoGrave\(\s*{re.escape(tvar)}\s*,\s*REASON_EFFECT\s*\)", inner):
+                    steps.append({"block_id": "builtin:act_send_to_gy", "params": {"target": "tc", "target_ref": "that target"}})
+                    idx += 2
+                    continue
                 m_td = re.fullmatch(rf"Duel\.SendtoDeck\(\s*{re.escape(tvar)}\s*,\s*nil\s*,\s*(SEQ_DECKSHUFFLE|SEQ_DECKTOP|SEQ_DECKBOTTOM)\s*,\s*REASON_EFFECT\s*\)", inner)
                 if m_td:
                     seq_bid = {
@@ -1692,7 +2178,7 @@ def _parse_operation_tokens(
                     idx += 2
                     continue
                 m_ss = re.fullmatch(
-                    rf"Duel\.SpecialSummon\(\s*{re.escape(tvar)}\s*,\s*[^,]+\s*,\s*tp\s*,\s*tp\s*,\s*(true|false)\s*,\s*false\s*,\s*POS_FACEUP\s*\)",
+                    rf"Duel\.SpecialSummon\(\s*{re.escape(tvar)}\s*,\s*[^,]+\s*,\s*tp\s*,\s*tp\s*,\s*(true|false)\s*,\s*false\s*,\s*(POS_[A-Z0-9_|]+)\s*\)",
                     inner,
                 )
                 if m_ss:
@@ -1848,6 +2334,42 @@ def _parse_operation_tokens(
             idx += 1
             continue
 
+        if re.fullmatch(r"Duel\.Destroy\(\s*(?:c|e:GetHandler\(\s*\))\s*,\s*REASON_EFFECT\s*\)", src):
+            steps.append({"block_id": "builtin:act_destroy_targets", "params": {"target": "e:GetHandler()", "target_ref": "this card"}})
+            idx += 1
+            continue
+
+        if re.fullmatch(r"Duel\.NegateEffect\(\s*ev\s*\)", src):
+            steps.append({"block_id": "builtin:act_negate_chain_effect", "params": {}})
+            idx += 1
+            continue
+
+        # Self-target actions: `if (c|e:GetHandler()):IsRelateToEffect(e) then Duel.<Op>(...) end`
+        m_self_act = re.fullmatch(
+            r"if\s+(?:c|e:GetHandler\(\s*\)):IsRelateToEffect\(\s*e\s*\)\s+then\s+(.+?)\s+end",
+            src,
+            re.DOTALL,
+        )
+        if m_self_act:
+            s_inner = m_self_act.group(1).strip()
+            if re.fullmatch(r"Duel\.SendtoDeck\(\s*(?:c|e:GetHandler\(\s*\))\s*,\s*nil\s*,\s*SEQ_DECKTOP\s*,\s*REASON_EFFECT\s*\)", s_inner):
+                steps.append({"block_id": "builtin:act_return_self_to_deck_top", "params": {}})
+                idx += 1
+                continue
+            if re.fullmatch(r"Duel\.Destroy\(\s*(?:c|e:GetHandler\(\s*\))\s*,\s*REASON_EFFECT\s*\)", s_inner):
+                steps.append({"block_id": "builtin:act_destroy_targets", "params": {"target": "e:GetHandler()", "target_ref": "this card"}})
+                idx += 1
+                continue
+            m_srem = re.fullmatch(r"Duel\.Remove\(\s*(?:c|e:GetHandler\(\s*\))\s*,\s*([A-Z0-9_|]+)\s*,\s*REASON_EFFECT\s*\)", s_inner)
+            if m_srem:
+                steps.append({"block_id": "builtin:act_banish_targets", "params": {"target": "e:GetHandler()", "target_ref": "this card", "position": m_srem.group(1).strip()}})
+                idx += 1
+                continue
+            if re.fullmatch(r"Duel\.SendtoGrave\(\s*(?:c|e:GetHandler\(\s*\))\s*,\s*REASON_EFFECT\s*\)", s_inner):
+                steps.append({"block_id": "builtin:act_send_to_gy", "params": {"target": "e:GetHandler()", "target_ref": "this card"}})
+                idx += 1
+                continue
+
         m_coin = re.fullmatch(r"(?:local\s+\w+\s*=\s*)?Duel\.TossCoin\(\s*([^,]+)\s*,\s*(\d+)\s*\)", src)
         if m_coin:
             steps.append({"block_id": "builtin:act_coin_toss", "params": {"player": m_coin.group(1).strip(), "count": int(m_coin.group(2))}})
@@ -1971,6 +2493,12 @@ def _parse_operation_tokens(
         steps.append({"block_id": "builtin:raw_lua", "params": {"code": src}})
         idx += 1
 
+    if saw_local_c and any(
+        st.get("block_id") == "builtin:raw_lua" and re.search(r"\bc\b", str(st.get("params", {}).get("code", "")))
+        for st in steps
+    ):
+        steps.insert(0, {"block_id": "builtin:raw_lua", "params": {"code": "local c=e:GetHandler()"}})
+
     return steps
 
 
@@ -2036,24 +2564,6 @@ def _try_parse_modifier_builder(
             return None
         extra_map[method] = args_src
 
-    # Disallow unexpected methods or callbacks
-    allowed = {"Value", "TargetRange", "Target"}
-    if not set(extra_map.keys()).issubset(allowed):
-        return None
-    if b["cost"] or b["tg"] or b["op"]:
-        return None
-
-    # Parse condition only if simple or absent; if SetCondition references custom s.*, keep raw unless simple
-    cond_steps: list[dict[str, Any]] = []
-    if b["con"]:
-        con_expr = b["con"]
-        if con_expr.startswith("s.") and con_expr[2:] in funcs:
-            cond_steps = _parse_condition_fn(lua_source, funcs[con_expr[2:]].body_tokens, registry)
-            if any(c["block_id"] == "builtin:cond_custom_lua" for c in cond_steps):
-                return None
-        else:
-            return None
-
     code = b["code"].strip()
     etype = b["type"].replace(" ", "")
     rng = b["range"].strip() or "LOCATION_MZONE"
@@ -2061,9 +2571,88 @@ def _try_parse_modifier_builder(
     tgrange = extra_map.get("TargetRange", "")
     tg_fn = extra_map.get("Target", "")
 
+    # Disallow unexpected methods or callbacks
+    allowed = {"Value", "TargetRange", "Target"}
+    if not set(extra_map.keys()).issubset(allowed):
+        return None
+    if b["cost"] or b["tg"] or b["op"]:
+        return None
+
+    # Special: EFFECT_TRAP_ACT_IN_HAND (Infinite Impermanence e2)
+    if code == "EFFECT_TRAP_ACT_IN_HAND" and etype == "EFFECT_TYPE_SINGLE" and not val and not tgrange and not tg_fn:
+        cond_expr = "true"
+        if b["con"]:
+            con_expr = b["con"].strip()
+            if con_expr.startswith("s.") and con_expr[2:] in funcs:
+                fn_body = funcs[con_expr[2:]].body_src.strip()
+                m_ret = re.fullmatch(r"return\s+(.+)", fn_body, re.DOTALL)
+                if not m_ret:
+                    return None
+                cond_expr = m_ret.group(1).strip()
+            elif con_expr.startswith("function"):
+                m_f = re.fullmatch(r"function\s*\([^)]*\)\s*return\s+(.+?)\s*end", con_expr, re.DOTALL)
+                if not m_f:
+                    return None
+                cond_expr = m_f.group(1).strip()
+            else:
+                return None
+        return "builtin:cont_trap_act_in_hand", {"condition_expr": cond_expr}, []
+
+    # Special: Decode Talker ATK gain per linked monster (EFFECT_UPDATE_ATTACK + GetLinkedGroup():FilterCount)
+    if code == "EFFECT_UPDATE_ATTACK" and etype == "EFFECT_TYPE_SINGLE" and not tgrange and not tg_fn and not b["con"]:
+        val_body = ""
+        if val.startswith("s.") and val[2:] in funcs:
+            val_body = funcs[val[2:]].body_src.strip()
+        elif val.startswith("function"):
+            m_vf = re.fullmatch(r"function\s*\([^)]*\)\s*(.+?)\s*end", val, re.DOTALL)
+            if m_vf:
+                val_body = m_vf.group(1).strip()
+        if val_body:
+            m_lnk = re.fullmatch(
+                r"return\s+[a-zA-Z_]\w*:GetLinkedGroup\(\s*\):FilterCount\(\s*(.+?)\s*,\s*nil\s*\)\s*\*\s*(\d+)",
+                val_body,
+                re.DOTALL,
+            )
+            if m_lnk:
+                flt_inner = m_lnk.group(1).strip()
+                m_aux_fn = re.fullmatch(r"aux\.FilterBoolFunction\(\s*([^,]+)\s*\)", flt_inner)
+                if m_aux_fn:
+                    flt_inner = m_aux_fn.group(1).strip()
+                return "builtin:cont_atk_per_linked_monster", {
+                    "per_monster": int(m_lnk.group(2)),
+                    "filter_expr": flt_inner,
+                }, []
+
+    # Parse condition only if simple or absent; if SetCondition references custom s.*, keep raw unless simple
+    cond_steps: list[dict[str, Any]] = []
+    if b["con"]:
+        con_expr = b["con"]
+        if con_expr.startswith("s.") and con_expr[2:] in funcs:
+            cond_steps = _parse_condition_fn(lua_source, funcs[con_expr[2:]].body_tokens, registry, funcs)
+            if any(c["block_id"] == "builtin:cond_custom_lua" for c in cond_steps):
+                return None
+        else:
+            return None
+
     # Never convert effects whose SetValue/SetTarget calls custom s.* functions (e.g. Apocalypse's s.efilter/s.atkval)
     if re.search(r"\bs\.[a-zA-Z_]\w*", val) or re.search(r"\bs\.[a-zA-Z_]\w*", tg_fn):
         return None
+
+    # Equip / Single constant ATK or DEF modifier (e.g., Axe of Despair)
+    if (
+        code in ("EFFECT_UPDATE_ATTACK", "EFFECT_UPDATE_DEFENSE")
+        and etype in ("EFFECT_TYPE_EQUIP", "EFFECT_TYPE_SINGLE")
+        and re.fullmatch(r"-?\d+", val)
+        and not tgrange
+        and not tg_fn
+    ):
+        return "builtin:mod_atk_gain_per_count", {
+            "scope": etype,
+            "code": code,
+            "per_unit": int(val),
+            "count_expr": "1",
+            "range": b["range"].strip() or ("LOCATION_SZONE" if etype == "EFFECT_TYPE_EQUIP" else "LOCATION_MZONE"),
+        }, cond_steps
 
     if code == "EFFECT_INDESTRUCTABLE_BATTLE" and val == "1" and not tgrange and not tg_fn:
         return "builtin:mod_cannot_destroy_battle", {"scope": b["type"], "range": rng}, cond_steps
@@ -2122,6 +2711,323 @@ def _try_parse_modifier_builder(
     return None
 
 
+def _parse_proc_statement(
+    src: str,
+    funcs: dict[str, _ParsedFunc],
+    custom_counter: list[int],
+    *,
+    had_revive_before: bool = False,
+) -> EffectGraph | None:
+    """Parse official Fusion/Ritual/Xyz/Synchro/Link/Pendulum/Equip/Persistent procedure calls."""
+    # Fusion.RegisterSummonEff(c[, ...])
+    m_freg = re.fullmatch(r"Fusion\.RegisterSummonEff\(\s*c(?:\s*,\s*(.+))?\s*\)", src, re.DOTALL)
+    if m_freg:
+        custom_counter[0] += 1
+        ea = (m_freg.group(1) or "").strip()
+        hmap = _collect_referenced_s_funcs([ea], funcs, {"initial_effect"}) if ea else {}
+        return EffectGraph(
+            effect_id=f"p{custom_counter[0]}",
+            description_index=None,
+            category="custom",
+            operations=[{"block_id": "builtin:proc_fusion_spell_eff", "params": {"extra_args": ea}}],
+            helper_functions=hmap,
+        )
+
+    # Ritual.AddProcGreaterCode / AddProcEqualCode / AddProcGreater / AddProcEqual
+    m_rit_code = re.fullmatch(
+        r"Ritual\.(AddProcGreaterCode|AddProcEqualCode)\(\s*c\s*,\s*(\d+)\s*,\s*([^,]+)\s*,\s*([^,)]+)(?:\s*,\s*(.+))?\s*\)",
+        src,
+        re.DOTALL,
+    )
+    if m_rit_code:
+        custom_counter[0] += 1
+        ea = (m_rit_code.group(5) or "").strip()
+        hmap = _collect_referenced_s_funcs([ea], funcs, {"initial_effect"}) if ea else {}
+        return EffectGraph(
+            effect_id=f"p{custom_counter[0]}",
+            description_index=None,
+            category="custom",
+            operations=[
+                {
+                    "block_id": "builtin:proc_ritual_spell_eff",
+                    "params": {
+                        "variant": m_rit_code.group(1),
+                        "level": int(m_rit_code.group(2)),
+                        "filter_expr": m_rit_code.group(3).strip(),
+                        "card_code": m_rit_code.group(4).strip(),
+                        "extra_args": ea,
+                    },
+                }
+            ],
+            helper_functions=hmap,
+        )
+    m_rit = re.fullmatch(
+        r"Ritual\.(AddProcGreater|AddProcEqual)\(\s*c\s*,\s*([^,]+)\s*,\s*(\d+)(?:\s*,\s*(.+))?\s*\)",
+        src,
+        re.DOTALL,
+    )
+    if m_rit:
+        custom_counter[0] += 1
+        ea = (m_rit.group(4) or "").strip()
+        hmap = _collect_referenced_s_funcs([m_rit.group(2), ea], funcs, {"initial_effect"})
+        return EffectGraph(
+            effect_id=f"p{custom_counter[0]}",
+            description_index=None,
+            category="custom",
+            operations=[
+                {
+                    "block_id": "builtin:proc_ritual_spell_eff",
+                    "params": {
+                        "variant": m_rit.group(1),
+                        "filter_expr": m_rit.group(2).strip(),
+                        "level": int(m_rit.group(3)),
+                        "card_code": "",
+                        "extra_args": ea,
+                    },
+                }
+            ],
+            helper_functions=hmap,
+        )
+
+    # Xyz.AddProcedure(c, f, lv, ct[, ...])
+    m_xyz = re.fullmatch(r"Xyz\.AddProcedure\(\s*c\s*,\s*(.+)\s*\)", src, re.DOTALL)
+    if m_xyz:
+        arg_toks, _ = tokenize_lua(m_xyz.group(1))
+        parts = [_slice_src(m_xyz.group(1), a) for a in _split_top_level_args(arg_toks)]
+        if len(parts) >= 3 and _int_or_none(parts[1]) is not None and _int_or_none(parts[2]) is not None:
+            custom_counter[0] += 1
+            flt = parts[0]
+            lv = int(parts[1])
+            ct = int(parts[2])
+            ea = ",".join(parts[3:])
+            hmap = _collect_referenced_s_funcs([flt, ea], funcs, {"initial_effect"})
+            if had_revive_before and not ea:
+                return EffectGraph(
+                    effect_id=f"p{custom_counter[0]}",
+                    description_index=None,
+                    category="custom",
+                    operations=[
+                        {
+                            "block_id": "builtin:proc_xyz_attach",
+                            "params": {"material_filter": flt, "level": lv, "material_count": ct},
+                        }
+                    ],
+                    helper_functions=hmap,
+                )
+            return EffectGraph(
+                effect_id=f"p{custom_counter[0]}",
+                description_index=None,
+                category="custom",
+                operations=[
+                    {
+                        "block_id": "builtin:proc_xyz_official",
+                        "params": {"filter_expr": flt, "level": lv, "count": ct, "max_count": ct, "extra_args": ea},
+                    }
+                ],
+                helper_functions=hmap,
+            )
+
+    # Fusion.AddProcMixN / AddProcMix / AddProcMixRep / AddProcCodeFun
+    m_fus_mixn = re.fullmatch(
+        r"Fusion\.AddProcMixN\(\s*c\s*,\s*(true|false)\s*,\s*(true|false)\s*,\s*(.+)\s*,\s*(\d+)\s*\)",
+        src,
+        re.DOTALL,
+    )
+    if m_fus_mixn:
+        custom_counter[0] += 1
+        mats = m_fus_mixn.group(3).strip()
+        hmap = _collect_referenced_s_funcs([mats], funcs, {"initial_effect"})
+        return EffectGraph(
+            effect_id=f"p{custom_counter[0]}",
+            description_index=None,
+            category="custom",
+            operations=[
+                {
+                    "block_id": "builtin:proc_fusion_mix",
+                    "params": {
+                        "variant": "AddProcMixN",
+                        "sub": m_fus_mixn.group(1) == "true",
+                        "insf": m_fus_mixn.group(2) == "true",
+                        "materials_expr": mats,
+                        "count": int(m_fus_mixn.group(4)),
+                    },
+                }
+            ],
+            helper_functions=hmap,
+        )
+    m_fus_mix = re.fullmatch(
+        r"Fusion\.(AddProcMix|AddProcMixRep)\(\s*c\s*,\s*(true|false)\s*,\s*(true|false)\s*,\s*(.+)\s*\)",
+        src,
+        re.DOTALL,
+    )
+    if m_fus_mix:
+        custom_counter[0] += 1
+        mats = m_fus_mix.group(4).strip()
+        hmap = _collect_referenced_s_funcs([mats], funcs, {"initial_effect"})
+        return EffectGraph(
+            effect_id=f"p{custom_counter[0]}",
+            description_index=None,
+            category="custom",
+            operations=[
+                {
+                    "block_id": "builtin:proc_fusion_mix",
+                    "params": {
+                        "variant": m_fus_mix.group(1),
+                        "sub": m_fus_mix.group(2) == "true",
+                        "insf": m_fus_mix.group(3) == "true",
+                        "materials_expr": mats,
+                        "count": 0,
+                    },
+                }
+            ],
+            helper_functions=hmap,
+        )
+    m_fus_cf = re.fullmatch(r"Fusion\.AddProcCodeFun\(\s*c\s*,\s*(.+)\s*\)", src, re.DOTALL)
+    if m_fus_cf:
+        custom_counter[0] += 1
+        mats = m_fus_cf.group(1).strip()
+        hmap = _collect_referenced_s_funcs([mats], funcs, {"initial_effect"})
+        return EffectGraph(
+            effect_id=f"p{custom_counter[0]}",
+            description_index=None,
+            category="custom",
+            operations=[
+                {
+                    "block_id": "builtin:proc_fusion_mix",
+                    "params": {"variant": "AddProcCodeFun", "sub": True, "insf": True, "materials_expr": mats, "count": 0},
+                }
+            ],
+            helper_functions=hmap,
+        )
+
+    # Synchro.AddProcedure(c, tf, tmin, tmax, ntf, ntmin, ntmax[, ...])
+    m_syn = re.fullmatch(r"Synchro\.AddProcedure\(\s*c\s*,\s*(.+)\s*\)", src, re.DOTALL)
+    if m_syn:
+        arg_toks, _ = tokenize_lua(m_syn.group(1))
+        parts = [_slice_src(m_syn.group(1), a) for a in _split_top_level_args(arg_toks)]
+        if (
+            len(parts) >= 6
+            and _int_or_none(parts[1]) is not None
+            and _int_or_none(parts[2]) is not None
+            and _int_or_none(parts[4]) is not None
+            and _int_or_none(parts[5]) is not None
+        ):
+            custom_counter[0] += 1
+            ra = ",".join(parts[6:])
+            hmap = _collect_referenced_s_funcs([parts[0], parts[3], ra], funcs, {"initial_effect"})
+            return EffectGraph(
+                effect_id=f"p{custom_counter[0]}",
+                description_index=None,
+                category="custom",
+                operations=[
+                    {
+                        "block_id": "builtin:proc_synchro_official",
+                        "params": {
+                            "tuner_filter": parts[0],
+                            "tuner_min": int(parts[1]),
+                            "tuner_max": int(parts[2]),
+                            "nontuner_filter": parts[3],
+                            "nontuner_min": int(parts[4]),
+                            "nontuner_max": int(parts[5]),
+                            "raw_args": ra,
+                        },
+                    }
+                ],
+                helper_functions=hmap,
+            )
+
+    # Link.AddProcedure(c, f, min[, max[, ...]])
+    m_lnk = re.fullmatch(r"Link\.AddProcedure\(\s*c\s*,\s*(.+)\s*\)", src, re.DOTALL)
+    if m_lnk:
+        arg_toks, _ = tokenize_lua(m_lnk.group(1))
+        parts = [_slice_src(m_lnk.group(1), a) for a in _split_top_level_args(arg_toks)]
+        if len(parts) >= 2 and _int_or_none(parts[1]) is not None:
+            custom_counter[0] += 1
+            flt = parts[0]
+            min_c = int(parts[1])
+            max_c: Any = ""
+            ea = ""
+            if len(parts) >= 3:
+                mx_int = _int_or_none(parts[2])
+                max_c = mx_int if mx_int is not None else parts[2]
+                ea = ",".join(parts[3:])
+            hmap = _collect_referenced_s_funcs([flt, ea], funcs, {"initial_effect"})
+            return EffectGraph(
+                effect_id=f"p{custom_counter[0]}",
+                description_index=None,
+                category="custom",
+                operations=[
+                    {
+                        "block_id": "builtin:proc_link_official",
+                        "params": {"filter_expr": flt, "min_count": min_c, "max_count": max_c, "extra_args": ea},
+                    }
+                ],
+                helper_functions=hmap,
+            )
+
+    # Pendulum.AddProcedure / aux.EnablePendulumAttribute
+    if re.fullmatch(r"Pendulum\.AddProcedure\(\s*c\s*\)", src):
+        custom_counter[0] += 1
+        return EffectGraph(
+            effect_id=f"p{custom_counter[0]}",
+            description_index=None,
+            category="custom",
+            operations=[{"block_id": "builtin:proc_pendulum_scales", "params": {}}],
+        )
+    m_pend_en = re.fullmatch(r"(?:Pendulum\.AddProcedure|aux\.EnablePendulumAttribute)\(\s*c(?:\s*,\s*(true|false))?\s*\)", src)
+    if m_pend_en:
+        custom_counter[0] += 1
+        reg = True if m_pend_en.group(1) is None else (m_pend_en.group(1) == "true")
+        return EffectGraph(
+            effect_id=f"p{custom_counter[0]}",
+            description_index=None,
+            category="custom",
+            operations=[{"block_id": "builtin:proc_pendulum_enable", "params": {"reg_activate": reg}}],
+        )
+
+    # aux.AddEquipProcedure(c[, p, f, ...])
+    m_eqp = re.fullmatch(r"aux\.AddEquipProcedure\(\s*c(?:\s*,\s*(.+))?\s*\)", src, re.DOTALL)
+    if m_eqp:
+        custom_counter[0] += 1
+        rest = (m_eqp.group(1) or "").strip()
+        if not rest:
+            return EffectGraph(
+                effect_id=f"p{custom_counter[0]}",
+                description_index=None,
+                category="custom",
+                operations=[{"block_id": "builtin:proc_equip_spell", "params": {"player": "PLAYER_ALL", "filter_expr": "nil", "extra_args": ""}}],
+            )
+        arg_toks, _ = tokenize_lua(rest)
+        parts = [_slice_src(rest, a) for a in _split_top_level_args(arg_toks)]
+        pl = parts[0] if parts else "PLAYER_ALL"
+        flt = parts[1] if len(parts) > 1 else "nil"
+        ea = ",".join(parts[2:])
+        hmap = _collect_referenced_s_funcs([flt, ea], funcs, {"initial_effect"})
+        return EffectGraph(
+            effect_id=f"p{custom_counter[0]}",
+            description_index=None,
+            category="custom",
+            operations=[{"block_id": "builtin:proc_equip_spell", "params": {"player": pl, "filter_expr": flt, "extra_args": ea}}],
+            helper_functions=hmap,
+        )
+
+    # aux.AddPersistentProcedure(c, ...)
+    m_per = re.fullmatch(r"aux\.AddPersistentProcedure\(\s*c(?:\s*,\s*(.+))?\s*\)", src, re.DOTALL)
+    if m_per:
+        custom_counter[0] += 1
+        ea = (m_per.group(1) or "").strip()
+        hmap = _collect_referenced_s_funcs([ea], funcs, {"initial_effect"}) if ea else {}
+        return EffectGraph(
+            effect_id=f"p{custom_counter[0]}",
+            description_index=None,
+            category="custom",
+            operations=[{"block_id": "builtin:proc_persistent_tether", "params": {"mode": "aux_persistent", "extra_args": ea}}],
+            helper_functions=hmap,
+        )
+
+    return None
+
+
 def parse_lua_to_program(
     lua_source: str,
     passcode: int = 0,
@@ -2143,12 +3049,13 @@ def parse_lua_to_program(
                 passcode = int(m_hdr.group(2))
 
     effects: list[EffectGraph] = []
+    effect_meta: list[dict[str, Any]] = []
     init_fn = funcs.get("initial_effect")
 
     if init_fn is not None:
         builders: dict[str, dict[str, Any]] = {}
         init_stmts = _split_statements(init_fn.body_tokens)
-        custom_counter = 0
+        custom_counter = [0]
         s_idx = 0
 
         while s_idx < len(init_stmts):
@@ -2159,132 +3066,62 @@ def parse_lua_to_program(
             src = _slice_src(lua_source, st)
 
             # Check Extra Deck / Ritual procedures preceded by c:EnableReviveLimit()
-            if re.fullmatch(r"c:EnableReviveLimit\(\s*\)", src) and s_idx + 1 < len(init_stmts):
-                nxt_src = _slice_src(lua_source, init_stmts[s_idx + 1])
-                m_xyz = re.fullmatch(r"Xyz\.AddProcedure\(\s*c\s*,\s*([^,]+)\s*,\s*(\d+)\s*,\s*(\d+)\s*\)", nxt_src)
-                if m_xyz:
-                    custom_counter += 1
-                    effects.append(
-                        EffectGraph(
-                            effect_id=f"p{custom_counter}",
-                            description_index=None,
-                            category="custom",
-                            operations=[
-                                {
-                                    "block_id": "builtin:proc_xyz_attach",
-                                    "params": {
-                                        "material_filter": m_xyz.group(1).strip(),
-                                        "level": int(m_xyz.group(2)),
-                                        "material_count": int(m_xyz.group(3)),
-                                    },
-                                }
-                            ],
-                        )
-                    )
-                    s_idx += 2
-                    continue
-                m_fus = re.fullmatch(r"Fusion\.AddProcMixN\(\s*c\s*,\s*(true|false)\s*,\s*(true|false)\s*,\s*(.+)\s*,\s*(\d+)\s*\)", nxt_src)
-                if m_fus:
-                    custom_counter += 1
-                    effects.append(
-                        EffectGraph(
-                            effect_id=f"p{custom_counter}",
-                            description_index=None,
-                            category="custom",
-                            operations=[
-                                {
-                                    "block_id": "builtin:proc_fusion_summon",
-                                    "params": {
-                                        "sub": m_fus.group(1) == "true",
-                                        "insf": m_fus.group(2) == "true",
-                                        "material_filter": m_fus.group(3).strip(),
-                                        "material_count": int(m_fus.group(4)),
-                                    },
-                                }
-                            ],
-                        )
-                    )
-                    s_idx += 2
-                    continue
-                m_syn = re.fullmatch(
-                    r"Synchro\.AddProcedure\(\s*c\s*,\s*([^,]+)\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*([^,]+)\s*,\s*(\d+)\s*,\s*(\d+)\s*\)",
-                    nxt_src,
-                )
-                if m_syn:
-                    custom_counter += 1
-                    effects.append(
-                        EffectGraph(
-                            effect_id=f"p{custom_counter}",
-                            description_index=None,
-                            category="custom",
-                            operations=[
-                                {
-                                    "block_id": "builtin:proc_synchro_tuner",
-                                    "params": {
-                                        "tuner_filter": m_syn.group(1).strip(),
-                                        "tuner_min": int(m_syn.group(2)),
-                                        "tuner_max": int(m_syn.group(3)),
-                                        "nontuner_filter": m_syn.group(4).strip(),
-                                        "nontuner_min": int(m_syn.group(5)),
-                                        "nontuner_max": int(m_syn.group(6)),
-                                    },
-                                }
-                            ],
-                        )
-                    )
-                    s_idx += 2
-                    continue
-                m_lnk = re.fullmatch(r"Link\.AddProcedure\(\s*c\s*,\s*([^,]+)\s*,\s*(\d+)\s*,\s*(\d+)\s*\)", nxt_src)
-                if m_lnk:
-                    custom_counter += 1
-                    effects.append(
-                        EffectGraph(
-                            effect_id=f"p{custom_counter}",
-                            description_index=None,
-                            category="custom",
-                            operations=[
-                                {
-                                    "block_id": "builtin:proc_link_summon",
-                                    "params": {
-                                        "material_filter": m_lnk.group(1).strip(),
-                                        "min_count": int(m_lnk.group(2)),
-                                        "max_count": int(m_lnk.group(3)),
-                                    },
-                                }
-                            ],
-                        )
-                    )
-                    s_idx += 2
+            if re.fullmatch(r"c:EnableReviveLimit\(\s*\)", src):
+                if s_idx + 1 < len(init_stmts):
+                    nxt_src = _slice_src(lua_source, init_stmts[s_idx + 1])
+                    proc_eff = _parse_proc_statement(nxt_src, funcs, custom_counter, had_revive_before=True)
+                    if proc_eff is not None:
+                        effects.append(proc_eff)
+                        effect_meta.append({})
+                        s_idx += 2
+                        continue
+                # Consume c:EnableReviveLimit() if immediately preceded by an Extra Deck proc
+                if effects and effects[-1].operations and effects[-1].operations[0].get("block_id") in (
+                    "builtin:proc_xyz_official",
+                    "builtin:proc_xyz_attach",
+                    "builtin:proc_synchro_official",
+                    "builtin:proc_link_official",
+                    "builtin:proc_fusion_mix",
+                ):
+                    s_idx += 1
                     continue
 
-            if re.fullmatch(r"Pendulum\.AddProcedure\(\s*c\s*\)", src):
-                custom_counter += 1
-                effects.append(
-                    EffectGraph(
-                        effect_id=f"p{custom_counter}",
-                        description_index=None,
-                        category="custom",
-                        operations=[{"block_id": "builtin:proc_pendulum_scales", "params": {}}],
+            proc_eff = _parse_proc_statement(src, funcs, custom_counter, had_revive_before=False)
+            if proc_eff is not None:
+                effects.append(proc_eff)
+                effect_meta.append({})
+                if (
+                    s_idx + 1 < len(init_stmts)
+                    and re.fullmatch(r"c:EnableReviveLimit\(\s*\)", _slice_src(lua_source, init_stmts[s_idx + 1]))
+                    and proc_eff.operations[0].get("block_id")
+                    in (
+                        "builtin:proc_xyz_official",
+                        "builtin:proc_synchro_official",
+                        "builtin:proc_link_official",
+                        "builtin:proc_fusion_mix",
                     )
-                )
-                s_idx += 1
+                ):
+                    s_idx += 2
+                else:
+                    s_idx += 1
                 continue
 
             # Check for custom block pattern first (e.g. ROES.RegisterUndying / RegisterAttackPositionOnly)
             matched = registry.match_reverse_pattern(src)
             if matched:
                 blk, params = matched
-                custom_counter += 1
+                custom_counter[0] += 1
                 if blk.helper_module and blk.helper_module not in helpers:
                     helpers.append(blk.helper_module)
                 effects.append(
                     EffectGraph(
-                        effect_id=f"c{custom_counter}",
+                        effect_id=f"c{custom_counter[0]}",
                         description_index=None,
                         category="custom",
                         operations=[{"block_id": blk.block_id, "params": params}],
                     )
                 )
+                effect_meta.append({})
                 s_idx += 1
                 continue
 
@@ -2377,7 +3214,12 @@ def parse_lua_to_program(
                 b = builders[m_reg.group(1)]
 
                 # Check if builder cleanly matches a continuous modifier / floodgate preset block
-                if b["extra_setters"]:
+                if b["extra_setters"] or (
+                    not b["cost"]
+                    and not b["tg"]
+                    and not b["op"]
+                    and b["code"].strip() in ("EFFECT_TRAP_ACT_IN_HAND", "EFFECT_PIERCE", "EFFECT_DIRECT_ATTACK")
+                ):
                     mod_match = _try_parse_modifier_builder(b, lua_source, funcs, registry)
                     if mod_match is not None:
                         mod_bid, mod_params, mod_conds = mod_match
@@ -2392,6 +3234,7 @@ def parse_lua_to_program(
                                 operations=[{"block_id": mod_bid, "params": mod_params}],
                             )
                         )
+                        effect_meta.append({"builder": b})
                         s_idx += 1
                         continue
 
@@ -2406,42 +3249,28 @@ def parse_lua_to_program(
                     if con_expr.startswith("s.") and con_expr[2:] in funcs:
                         fn = funcs[con_expr[2:]]
                         direct_handled_funcs.add(fn.name)
-                        conditions = _parse_condition_fn(lua_source, fn.body_tokens, registry)
+                        conditions = _parse_condition_fn(lua_source, fn.body_tokens, registry, funcs)
                     elif con_expr.startswith("function"):
                         ctoks, _ = tokenize_lua(con_expr)
-                        open_p = next(k for k, t in enumerate(ctoks) if t.value == "(")
-                        close_p = _find_matching_paren(ctoks, open_p)
-                        conditions = _parse_condition_fn(con_expr, ctoks[close_p + 1 : -1], registry)
+                        open_p = next((k for k, t in enumerate(ctoks) if t.value == "("), -1)
+                        if open_p != -1:
+                            close_p = _find_matching_paren(ctoks, open_p)
+                            conditions = _parse_condition_fn(con_expr, ctoks[close_p + 1 : -1], registry, funcs)
+                        else:
+                            conditions = [{"block_id": "builtin:cond_custom_lua", "params": {"code": con_expr}}]
                     else:
                         conditions = [{"block_id": "builtin:cond_custom_lua", "params": {"code": con_expr}}]
 
                 # Parse Cost (including modern Cost.* expressions)
                 costs: list[dict[str, Any]] = []
                 if b["cost"]:
-                    cost_expr = b["cost"]
-                    if cost_expr.startswith("s.") and cost_expr[2:] in funcs:
-                        fn = funcs[cost_expr[2:]]
-                        direct_handled_funcs.add(fn.name)
-                        costs = _parse_cost_fn(
-                            lua_source, fn.body_tokens, registry, funcs, referenced_helpers
-                        )
-                    elif re.fullmatch(r"Cost\.PayLP\(\s*(\d+)\s*\)", cost_expr):
-                        m_clp = re.fullmatch(r"Cost\.PayLP\(\s*(\d+)\s*\)", cost_expr)
-                        assert m_clp is not None
-                        costs = [{"block_id": "builtin:cost_pay_lp", "params": {"amount": int(m_clp.group(1))}}]
-                    elif cost_expr in ("Cost.SelfTribute", "Cost.SelfTribute()"):
-                        costs = [{"block_id": "builtin:cost_tribute_self", "params": {}}]
-                    elif cost_expr in ("Cost.SelfBanish", "Cost.SelfBanish()"):
-                        costs = [{"block_id": "builtin:cost_banish_self", "params": {}}]
-                    elif re.fullmatch(r"Cost\.DetachFromSelf\(\s*(\d+)\s*\)", cost_expr):
-                        m_cdet = re.fullmatch(r"Cost\.DetachFromSelf\(\s*(\d+)\s*\)", cost_expr)
-                        assert m_cdet is not None
-                        costs = [{"block_id": "builtin:cost_detach_xyz", "params": {"count": int(m_cdet.group(1))}}]
-                    else:
-                        costs = [{"block_id": "builtin:raw_lua", "params": {"code": cost_expr}}]
+                    costs = _parse_cost_expr(
+                        b["cost"], lua_source, registry, funcs, direct_handled_funcs, referenced_helpers
+                    )
 
                 # Parse Operation
                 operations: list[dict[str, Any]] = []
+                op_has_stardust_flag = False
                 if b["op"]:
                     op_expr = b["op"]
                     if op_expr.startswith("s.") and op_expr[2:] in funcs:
@@ -2452,21 +3281,46 @@ def parse_lua_to_program(
                         )
                     elif op_expr.startswith("function"):
                         otoks, _ = tokenize_lua(op_expr)
-                        open_p = next(k for k, t in enumerate(otoks) if t.value == "(")
-                        close_p = _find_matching_paren(otoks, open_p)
-                        operations = _parse_operation_tokens(
-                            op_expr, otoks[close_p + 1 : -1], registry, funcs, referenced_helpers
-                        )
+                        open_p = next((k for k, t in enumerate(otoks) if t.value == "("), -1)
+                        if open_p != -1:
+                            close_p = _find_matching_paren(otoks, open_p)
+                            operations = _parse_operation_tokens(
+                                op_expr, otoks[close_p + 1 : -1], registry, funcs, referenced_helpers
+                            )
+                        else:
+                            operations = [{"block_id": "builtin:raw_lua", "params": {"code": op_expr}}]
                     else:
                         operations = [{"block_id": "builtin:raw_lua", "params": {"code": op_expr}}]
 
-                # Parse Target
+                # Check trailing Stardust flag registration in op
+                if operations and operations[-1].get("block_id") == "builtin:raw_lua":
+                    last_code = str(operations[-1].get("params", {}).get("code", "")).strip()
+                    if re.fullmatch(
+                        r"(?:e:GetHandler\(\s*\)|c):RegisterFlagEffect\(\s*id\s*,\s*(?:RESETS_STANDARD_PHASE_END|RESET_EVENT\|RESETS_STANDARD\|RESET_PHASE\|PHASE_END)\s*,\s*0\s*,\s*0\s*\)",
+                        last_code,
+                    ):
+                        op_has_stardust_flag = True
+
+                # Parse Target (and substitute player-target params if present)
                 targets: list[dict[str, Any]] = []
                 if b["tg"]:
                     tg_expr = b["tg"]
                     if tg_expr.startswith("s.") and tg_expr[2:] in funcs:
                         fn = funcs[tg_expr[2:]]
                         direct_handled_funcs.add(fn.name)
+                        m_tp = re.search(r"Duel\.SetTargetPlayer\(\s*([^)]+)\s*\)", fn.body_src)
+                        m_dp = re.search(r"Duel\.SetTargetParam\(\s*([^)]+)\s*\)", fn.body_src)
+                        if m_tp or m_dp:
+                            tp_val = m_tp.group(1).strip() if m_tp else "tp"
+                            dp_raw = m_dp.group(1).strip() if m_dp else "1"
+                            dp_val: Any = int(dp_raw) if dp_raw.isdigit() else dp_raw
+                            for op_step in operations:
+                                op_p = op_step.get("params", {})
+                                if op_p.get("player") == "__TARGET_PLAYER__":
+                                    op_p["player"] = tp_val
+                                for k_cnt in ("count", "amount"):
+                                    if op_p.get(k_cnt) == "__TARGET_PARAM__":
+                                        op_p[k_cnt] = dp_val
                         parsed_tg, tg_ok = _parse_target_fn(
                             lua_source, fn.body_tokens, funcs, operations, referenced_helpers
                         )
@@ -2479,6 +3333,14 @@ def parse_lua_to_program(
                             )
                     else:
                         targets = [{"block_id": "builtin:raw_lua", "params": {"code": tg_expr}}]
+
+                for op_step in operations:
+                    op_p = op_step.get("params", {})
+                    if op_p.get("player") == "__TARGET_PLAYER__":
+                        op_p["player"] = "tp"
+                    for k_cnt in ("count", "amount"):
+                        if op_p.get(k_cnt) == "__TARGET_PARAM__":
+                            op_p[k_cnt] = 1
 
                 # If effect has extra setters or is a bespoke continuous trigger, preserve raw creation block
                 raw_lua_fallback = ""
@@ -2568,23 +3430,121 @@ def parse_lua_to_program(
                         helper_functions=helper_fn_map,
                     )
                 )
+                effect_meta.append({"builder": b, "stardust_flag": op_has_stardust_flag})
                 s_idx += 1
                 continue
 
             # Any other standalone or loop statement inside initial_effect (never dropped!)
-            custom_counter += 1
+            custom_counter[0] += 1
             extra_blobs = [src]
             helper_fn_map = _collect_referenced_s_funcs(extra_blobs, funcs, {"initial_effect"})
             effects.append(
                 EffectGraph(
-                    effect_id=f"c{custom_counter}",
+                    effect_id=f"c{custom_counter[0]}",
                     description_index=None,
                     category="custom",
                     operations=[{"block_id": "builtin:raw_lua", "params": {"code": src}}],
                     helper_functions=helper_fn_map,
                 )
             )
+            effect_meta.append({})
             s_idx += 1
+
+        # Post-pass 1: Collapse Call of the Haunted bidirectional persistent tether (e_p + e_l [+ e_s])
+        collapsed_effects: list[EffectGraph] = []
+        collapsed_meta: list[dict[str, Any]] = []
+        ei = 0
+        while ei < len(effects):
+            m_cur = effect_meta[ei]
+            b_cur = m_cur.get("builder")
+            if (
+                b_cur
+                and b_cur.get("code", "").strip() == "EVENT_LEAVE_FIELD_P"
+                and "EFFECT_TYPE_CONTINUOUS" in b_cur.get("type", "").replace(" ", "")
+                and ei + 1 < len(effects)
+            ):
+                b_nxt = effect_meta[ei + 1].get("builder")
+                if (
+                    b_nxt
+                    and b_nxt.get("code", "").strip() == "EVENT_LEAVE_FIELD"
+                    and "EFFECT_TYPE_SINGLE" in b_nxt.get("type", "").replace(" ", "")
+                    and any("SetLabelObject" in es for es in b_nxt.get("extra_setters", []))
+                ):
+                    has_self_des = False
+                    consume = 2
+                    if ei + 2 < len(effects):
+                        b_3 = effect_meta[ei + 2].get("builder")
+                        if (
+                            b_3
+                            and b_3.get("code", "").strip() == "EVENT_LEAVE_FIELD"
+                            and "EFFECT_TYPE_FIELD" in b_3.get("type", "").replace(" ", "")
+                            and "GetFirstCardTarget" in (
+                                funcs[b_3["con"][2:]].body_src
+                                if (b_3.get("con") or "").startswith("s.") and b_3["con"][2:] in funcs
+                                else (b_3.get("con") or "")
+                            )
+                        ):
+                            has_self_des = True
+                            consume = 3
+                    custom_counter[0] += 1
+                    collapsed_effects.append(
+                        EffectGraph(
+                            effect_id=f"p_tether_{custom_counter[0]}",
+                            description_index=None,
+                            category="custom",
+                            operations=[
+                                {
+                                    "block_id": "builtin:proc_persistent_tether",
+                                    "params": {
+                                        "mode": "destroy_target_and_self",
+                                        "destroy_on_leave": True,
+                                        "destroy_self_on_target_leave": has_self_des,
+                                    },
+                                }
+                            ],
+                        )
+                    )
+                    collapsed_meta.append({})
+                    ei += consume
+                    continue
+            collapsed_effects.append(effects[ei])
+            collapsed_meta.append(m_cur)
+            ei += 1
+        effects = collapsed_effects
+        effect_meta = collapsed_meta
+
+        # Post-pass 2: Collapse Stardust Dragon's RegisterFlagEffect + End Phase GY self-revive
+        stardust_idx = next((idx for idx, m in enumerate(effect_meta) if m.get("stardust_flag")), -1)
+        if stardust_idx != -1:
+            for r_idx in range(stardust_idx + 1, len(effects)):
+                re_b = effect_meta[r_idx].get("builder")
+                if (
+                    re_b
+                    and re_b.get("code", "").strip() == "EVENT_PHASE+PHASE_END"
+                    and re_b.get("range", "").strip() == "LOCATION_GRAVE"
+                    and re_b.get("tg")
+                    and re_b.get("op")
+                ):
+                    tg_src = funcs[re_b["tg"][2:]].body_src if re_b["tg"].startswith("s.") and re_b["tg"][2:] in funcs else re_b["tg"]
+                    op_src = funcs[re_b["op"][2:]].body_src if re_b["op"].startswith("s.") and re_b["op"][2:] in funcs else re_b["op"]
+                    if "HasFlagEffect(" in tg_src and "Duel.SpecialSummon(" in op_src:
+                        m_pos = re.search(r"Duel\.SpecialSummon\([^,]+,\s*0\s*,\s*tp\s*,\s*tp\s*,\s*(?:true|false)\s*,\s*(?:true|false)\s*,\s*([A-Z_]+)\s*\)", op_src)
+                        pos = m_pos.group(1) if m_pos else "POS_FACEUP"
+                        effects[stardust_idx].operations.pop()
+                        effects[stardust_idx].operations.append(
+                            {"block_id": "builtin:act_register_end_phase_revive_self", "params": {"position": pos}}
+                        )
+                        st_b = effect_meta[stardust_idx].get("builder")
+                        if st_b and st_b.get("tg") and st_b["tg"].startswith("s.") and st_b["tg"][2:] in funcs:
+                            st_tg_fn = funcs[st_b["tg"][2:]]
+                            st_refs: set[str] = set()
+                            parsed_st_tg, st_tg_ok = _parse_target_fn(
+                                lua_source, st_tg_fn.body_tokens, funcs, effects[stardust_idx].operations, st_refs
+                            )
+                            if st_tg_ok:
+                                effects[stardust_idx].targets = parsed_st_tg
+                        effects.pop(r_idx)
+                        break
 
     nodes: list[BranchNode] = []
     counter = [0]

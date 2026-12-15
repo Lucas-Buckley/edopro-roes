@@ -2636,6 +2636,647 @@ BUILTIN_BLOCKS: tuple[BlockDefinition, ...] = (
         color="#f59e0b",
         description="Highlighted in-place placeholder for PSCT fragments that did not map unambiguously to a preset block.",
     ),
+    # --- Official CardScripts Procedures ---
+    _b(
+        "proc_fusion_spell_eff",
+        "Fusion Summon Spell Procedure",
+        "modifier",
+        "linear_block",
+        inputs=[
+            {"name": "extra_filter", "type": "lua_expr", "default": ""},
+            {"name": "mat_filter", "type": "lua_expr", "default": ""},
+            {"name": "stage2", "type": "lua_expr", "default": ""},
+            {"name": "extra_args", "type": "lua_expr", "default": ""},
+        ],
+        lua_template="Fusion.RegisterSummonEff(c{extra_args})",
+        defaults={
+            "extra_filter": "",
+            "mat_filter": "",
+            "stage2": "",
+            "extra_args": "",
+        },
+        psct_template="Fusion Summon 1 Fusion Monster from your Extra Deck, using monsters from your hand or field as Fusion Material.",
+        description="Registers an official EDOPro Fusion Spell/effect summon procedure via Fusion.RegisterSummonEff or Fusion.CreateSummonEff.",
+    ),
+    _b(
+        "proc_fusion_mix",
+        "Fusion Material Mix Procedure",
+        "modifier",
+        "linear_block",
+        inputs=[
+            {"name": "variant", "type": "string", "default": "AddProcMixN"},
+            {"name": "sub", "type": "bool", "default": True},
+            {"name": "insf", "type": "bool", "default": True},
+            {"name": "materials_expr", "type": "lua_expr", "default": "CARD_BLUEEYES_W_DRAGON"},
+            {"name": "count", "type": "int", "default": 3},
+        ],
+        lua_template=(
+            "c:EnableReviveLimit()\n"
+            "Fusion.{variant}(c,{sub},{insf},{materials_expr},{count})"
+        ),
+        defaults={
+            "variant": "AddProcMixN",
+            "sub": True,
+            "insf": True,
+            "materials_expr": "CARD_BLUEEYES_W_DRAGON",
+            "count": 3,
+        },
+        psct_template="{count}x {materials_expr} Fusion Materials",
+        description="Registers official EDOPro Fusion material requirements via Fusion.AddProcMix, AddProcMixN, AddProcMixRep, or AddProcCodeFun.",
+    ),
+    _b(
+        "proc_ritual_spell_eff",
+        "Ritual Summon Spell Procedure",
+        "modifier",
+        "linear_block",
+        inputs=[
+            {"name": "variant", "type": "string", "default": "AddProcGreaterCode"},
+            {"name": "level", "type": "int", "default": 8},
+            {"name": "filter_expr", "type": "lua_expr", "default": "nil"},
+            {"name": "card_code", "type": "card_code", "default": "5405694"},
+            {"name": "extra_args", "type": "lua_expr", "default": ""},
+        ],
+        lua_template="Ritual.{variant}(c,{level},{filter_expr},{card_code}{extra_args})",
+        defaults={
+            "variant": "AddProcGreaterCode",
+            "level": 8,
+            "filter_expr": "nil",
+            "card_code": "5405694",
+            "extra_args": "",
+        },
+        psct_template="This card is used to Ritual Summon {card_code} (Level {level}).",
+        description="Registers an official EDOPro Ritual Spell procedure via Ritual.AddProcGreater, AddProcGreaterCode, AddProcEqual, AddProcEqualCode, or CreateProc.",
+    ),
+    _b(
+        "proc_xyz_official",
+        "Official Xyz Summon Procedure",
+        "modifier",
+        "linear_block",
+        inputs=[
+            {"name": "filter_expr", "type": "lua_expr", "default": "nil"},
+            {"name": "level", "type": "int", "default": 4},
+            {"name": "count", "type": "int", "default": 2},
+            {"name": "max_count", "type": "int", "default": 2},
+            {"name": "extra_args", "type": "lua_expr", "default": ""},
+        ],
+        lua_template=(
+            "Xyz.AddProcedure(c,{filter_expr},{level},{count}{extra_args})\n"
+            "c:EnableReviveLimit()"
+        ),
+        defaults={
+            "filter_expr": "nil",
+            "level": 4,
+            "count": 2,
+            "max_count": 2,
+            "extra_args": "",
+        },
+        psct_template="{count} Level {level} monsters",
+        description="Registers official EDOPro Xyz.AddProcedure and revive limit.",
+    ),
+    _b(
+        "proc_synchro_official",
+        "Official Synchro Summon Procedure",
+        "modifier",
+        "linear_block",
+        inputs=[
+            {"name": "tuner_filter", "type": "lua_expr", "default": "nil"},
+            {"name": "tuner_min", "type": "int", "default": 1},
+            {"name": "tuner_max", "type": "int", "default": 1},
+            {"name": "nontuner_filter", "type": "lua_expr", "default": "Synchro.NonTuner(nil)"},
+            {"name": "nontuner_min", "type": "int", "default": 1},
+            {"name": "nontuner_max", "type": "int", "default": 99},
+            {"name": "raw_args", "type": "lua_expr", "default": ""},
+        ],
+        lua_template=(
+            "c:EnableReviveLimit()\n"
+            "Synchro.AddProcedure(c,{tuner_filter},{tuner_min},{tuner_max},{nontuner_filter},{nontuner_min},{nontuner_max}{raw_args})"
+        ),
+        defaults={
+            "tuner_filter": "nil",
+            "tuner_min": 1,
+            "tuner_max": 1,
+            "nontuner_filter": "Synchro.NonTuner(nil)",
+            "nontuner_min": 1,
+            "nontuner_max": 99,
+            "raw_args": "",
+        },
+        psct_template="{tuner_min} Tuner + {nontuner_min}+ non-Tuner monsters",
+        description="Registers official EDOPro Synchro.AddProcedure with Synchro.NonTuner and revive limit.",
+    ),
+    _b(
+        "proc_link_official",
+        "Official Link Summon Procedure",
+        "modifier",
+        "linear_block",
+        inputs=[
+            {"name": "filter_expr", "type": "lua_expr", "default": "aux.FilterBoolFunctionEx(Card.IsType,TYPE_EFFECT)"},
+            {"name": "min_count", "type": "int", "default": 2},
+            {"name": "max_count", "type": "int", "default": 3},
+            {"name": "extra_args", "type": "lua_expr", "default": ""},
+        ],
+        lua_template=(
+            "Link.AddProcedure(c,{filter_expr},{min_count},{max_count}{extra_args})\n"
+            "c:EnableReviveLimit()"
+        ),
+        defaults={
+            "filter_expr": "aux.FilterBoolFunctionEx(Card.IsType,TYPE_EFFECT)",
+            "min_count": 2,
+            "max_count": 3,
+            "extra_args": "",
+        },
+        psct_template="{min_count}+ Effect Monsters",
+        description="Registers official EDOPro Link.AddProcedure and revive limit.",
+    ),
+    _b(
+        "proc_pendulum_enable",
+        "Enable Pendulum Procedure",
+        "modifier",
+        "linear_block",
+        inputs=[
+            {"name": "reg_activate", "type": "bool", "default": True},
+        ],
+        lua_template="Pendulum.AddProcedure(c,{reg_activate})",
+        defaults={"reg_activate": True},
+        psct_template="Pendulum Zone activation enabled.",
+        description="Enables Pendulum attributes and optional Pendulum Spell activation via Pendulum.AddProcedure.",
+    ),
+    _b(
+        "proc_equip_spell",
+        "Equip Spell Procedure",
+        "modifier",
+        "linear_block",
+        inputs=[
+            {"name": "player", "type": "player", "default": "PLAYER_ALL"},
+            {"name": "filter_expr", "type": "lua_expr", "default": "nil"},
+            {"name": "extra_args", "type": "lua_expr", "default": ""},
+        ],
+        lua_template="aux.AddEquipProcedure(c,{player},{filter_expr}{extra_args})",
+        defaults={"player": "PLAYER_ALL", "filter_expr": "nil", "extra_args": ""},
+        psct_template="Equip only to a matching monster.",
+        description="Registers an Equip Spell activation and targeting procedure via aux.AddEquipProcedure.",
+    ),
+    _b(
+        "proc_persistent_tether",
+        "Persistent Card Target Tether",
+        "modifier",
+        "linear_block",
+        inputs=[
+            {"name": "mode", "type": "string", "default": "destroy_target_and_self"},
+            {"name": "destroy_on_leave", "type": "bool", "default": True},
+            {"name": "destroy_self_on_target_leave", "type": "bool", "default": True},
+        ],
+        lua_template=(
+            'if "{mode}"=="aux_persistent" then\n'
+            "\taux.AddPersistentProcedure(c,nil,nil,CATEGORY_SPECIAL_SUMMON,nil,nil,TIMINGS_CHECK_MONSTER_E)\n"
+            "else\n"
+            "\tif {destroy_on_leave} then\n"
+            "\t\tlocal e_p=Effect.CreateEffect(c)\n"
+            "\t\te_p:SetType(EFFECT_TYPE_SINGLE+EFFECT_TYPE_CONTINUOUS)\n"
+            "\t\te_p:SetProperty(EFFECT_FLAG_CANNOT_DISABLE)\n"
+            "\t\te_p:SetCode(EVENT_LEAVE_FIELD_P)\n"
+            "\t\te_p:SetOperation(function(e) e:SetLabel(e:GetHandler():IsDisabled() and 1 or 0) end)\n"
+            "\t\tc:RegisterEffect(e_p)\n"
+            "\t\tlocal e_l=Effect.CreateEffect(c)\n"
+            "\t\te_l:SetType(EFFECT_TYPE_SINGLE+EFFECT_TYPE_CONTINUOUS)\n"
+            "\t\te_l:SetCode(EVENT_LEAVE_FIELD)\n"
+            "\t\te_l:SetLabelObject(e_p)\n"
+            "\t\te_l:SetOperation(function(e)\n"
+            "\t\t\tif e:GetLabelObject():GetLabel()~=0 then return end\n"
+            "\t\t\tlocal tc=e:GetHandler():GetFirstCardTarget()\n"
+            "\t\t\tif tc and tc:IsLocation(LOCATION_MZONE) then Duel.Destroy(tc,REASON_EFFECT) end\n"
+            "\t\tend)\n"
+            "\t\tc:RegisterEffect(e_l)\n"
+            "\tend\n"
+            "\tif {destroy_self_on_target_leave} then\n"
+            "\t\tlocal e_s=Effect.CreateEffect(c)\n"
+            "\t\te_s:SetType(EFFECT_TYPE_FIELD+EFFECT_TYPE_CONTINUOUS)\n"
+            "\t\te_s:SetCode(EVENT_LEAVE_FIELD)\n"
+            "\t\te_s:SetRange(LOCATION_SZONE)\n"
+            "\t\te_s:SetCondition(function(e,tp,eg)\n"
+            "\t\t\tlocal tc=e:GetHandler():GetFirstCardTarget()\n"
+            "\t\t\treturn tc and eg:IsContains(tc) and tc:IsReason(REASON_DESTROY)\n"
+            "\t\tend)\n"
+            "\t\te_s:SetOperation(function(e) Duel.Destroy(e:GetHandler(),REASON_EFFECT) end)\n"
+            "\t\tc:RegisterEffect(e_s)\n"
+            "\tend\n"
+            "end"
+        ),
+        defaults={
+            "mode": "destroy_target_and_self",
+            "destroy_on_leave": True,
+            "destroy_self_on_target_leave": True,
+        },
+        psct_template="When this card leaves the field, destroy that monster. When that monster is destroyed, destroy this card.",
+        description="Registers bidirectional persistent target destruction triggers or aux.AddPersistentProcedure.",
+    ),
+    # --- Official CardScripts Conditions ---
+    _b(
+        "cond_chain_includes_deck_action",
+        "Chain Includes Deck Action",
+        "condition",
+        "condition_pill",
+        inputs=[
+            {"name": "opponent_only", "type": "bool", "default": False},
+        ],
+        lua_template=(
+            "(function() if {opponent_only} and rp==tp then return false end "
+            "if re:GetHandler():IsDisabled() or not Duel.IsChainDisablable(ev) then return false end "
+            "local chk=function(cat,checkloc) "
+            "if not checkloc and re:IsHasCategory(cat) then return true end "
+            "local ex1,g1,gc1,dp1,dv1=Duel.GetOperationInfo(ev,cat) "
+            "local ex2,g2,gc2,dp2,dv2=Duel.GetPossibleOperationInfo(ev,cat) "
+            "if not (ex1 or ex2) then return false end "
+            "if cat==CATEGORY_DRAW or cat==CATEGORY_DECKDES then return true end "
+            "local g=Group.CreateGroup() "
+            "if g1 then g:Merge(g1) end "
+            "if g2 then g:Merge(g2) end "
+            "return (((dv1 or 0)|(dv2 or 0))&LOCATION_DECK)~=0 or (#g>0 and g:IsExists(Card.IsLocation,1,nil,LOCATION_DECK)) end "
+            "return chk(CATEGORY_TOHAND,true) or chk(CATEGORY_SPECIAL_SUMMON,true) or chk(CATEGORY_TOGRAVE,true) "
+            "or chk(CATEGORY_DRAW,true) or chk(CATEGORY_DRAW,false) or chk(CATEGORY_SEARCH,false) "
+            "or chk(CATEGORY_DECKDES,true) or chk(CATEGORY_DECKDES,false) end)()"
+        ),
+        defaults={"opponent_only": False},
+        psct_template="when a card or effect is activated that includes adding a card from the Deck to the hand, Special Summoning from the Deck, or sending a card from the Deck to the GY",
+        description="Checks whether the current chain link includes a Deck-to-hand, Deck-to-field, Deck-to-GY, draw, or mill operation.",
+    ),
+    _b(
+        "cond_control_no_cards",
+        "Control No Cards",
+        "condition",
+        "condition_pill",
+        inputs=[],
+        lua_template="Duel.GetFieldGroupCount(tp,LOCATION_ONFIELD,0)==0",
+        defaults={},
+        psct_template="if you control no cards",
+        description="True when controller controls 0 cards on the field.",
+    ),
+    _b(
+        "cond_opponent_main_phase",
+        "During Opponent's Main Phase",
+        "condition",
+        "condition_pill",
+        inputs=[],
+        lua_template="(Duel.IsTurnPlayer(1-tp) and Duel.IsMainPhase())",
+        defaults={},
+        psct_template="during your opponent's Main Phase",
+        description="True during the opponent's Main Phase 1 or Main Phase 2.",
+    ),
+    _b(
+        "cond_attack_target_self_no_overlay",
+        "Attacked With 0 Xyz Materials",
+        "condition",
+        "condition_pill",
+        inputs=[],
+        lua_template="(Duel.GetAttackTarget()==e:GetHandler() and e:GetHandler():GetOverlayCount()==0)",
+        defaults={},
+        psct_template="when this card is targeted for an attack while it has no Xyz Materials",
+        description="True when this card is the attack target while having 0 Xyz Materials attached.",
+    ),
+    _b(
+        "cond_chain_targets_your_field",
+        "Chain Targets Your Field Card",
+        "condition",
+        "condition_pill",
+        inputs=[
+            {"name": "opponent_only", "type": "bool", "default": True},
+        ],
+        lua_template=(
+            "(function() if ({opponent_only} and rp==tp) or e:GetHandler():IsStatus(STATUS_BATTLE_DESTROYED) then return false end "
+            "if not re:IsHasProperty(EFFECT_FLAG_CARD_TARGET) then return false end "
+            "local tg=Duel.GetChainInfo(ev,CHAININFO_TARGET_CARDS) "
+            "return tg and tg:IsExists(function(tc,p) return tc:IsOnField() and tc:IsControler(p) end,1,nil,tp) and Duel.IsChainNegatable(ev) end)()"
+        ),
+        defaults={"opponent_only": True},
+        psct_template="when your opponent activates a card or effect that targets a card(s) you control",
+        description="True when a negatable chain link targets at least one card you control on the field.",
+    ),
+    _b(
+        "cond_chain_destroys_card_on_field",
+        "Chain Would Destroy Field Card",
+        "condition",
+        "condition_pill",
+        inputs=[],
+        lua_template=(
+            "(function() if e:GetHandler():IsStatus(STATUS_BATTLE_DESTROYED) or not Duel.IsChainNegatable(ev) then return false end "
+            "if re:IsHasCategory(CATEGORY_NEGATE) and Duel.GetChainInfo(ev-1,CHAININFO_TRIGGERING_EFFECT):IsHasType(EFFECT_TYPE_ACTIVATE) then return false end "
+            "local ex,tg,tc=Duel.GetOperationInfo(ev,CATEGORY_DESTROY) "
+            "return ex and tg~=nil and tc+tg:FilterCount(Card.IsOnField,nil)-#tg>0 end)()"
+        ),
+        defaults={},
+        psct_template="when a card or effect is activated that would destroy a card(s) on the field",
+        description="True when a negatable chain link would destroy card(s) on the field.",
+    ),
+    _b(
+        "cond_left_field_to_gy",
+        "Sent From Field to GY",
+        "condition",
+        "condition_pill",
+        inputs=[],
+        lua_template="e:GetHandler():IsPreviousLocation(LOCATION_ONFIELD)",
+        defaults={},
+        psct_template="if this card is sent from the field to the GY",
+        description="True when this card was on the field immediately before being sent to the GY.",
+    ),
+    # --- Official CardScripts Costs ---
+    _b(
+        "cost_discard_self",
+        "Discard This Card",
+        "cost",
+        "linear_block",
+        inputs=[],
+        lua_template=(
+            "if chk==0 then return e:GetHandler():IsDiscardable() end\n"
+            "Duel.SendtoGrave(e:GetHandler(),REASON_COST|REASON_DISCARD)"
+        ),
+        defaults={},
+        psct_template="discard this card",
+        description="Discard this card from your hand as cost.",
+    ),
+    _b(
+        "cost_send_self_to_gy",
+        "Send This Card to GY as Cost",
+        "cost",
+        "linear_block",
+        inputs=[],
+        lua_template=(
+            "if chk==0 then return e:GetHandler():IsAbleToGraveAsCost() end\n"
+            "Duel.SendtoGrave(e:GetHandler(),REASON_COST)"
+        ),
+        defaults={},
+        psct_template="send this card from your hand or field to the GY",
+        description="Send this card from your hand or field to the GY as cost.",
+    ),
+    _b(
+        "cost_tribute_linked_monster",
+        "Tribute Linked Monster(s)",
+        "cost",
+        "linear_block",
+        inputs=[
+            {"name": "count", "type": "int", "default": 1},
+            {"name": "filter_expr", "type": "lua_expr", "default": "aux.TRUE"},
+        ],
+        lua_template=(
+            "local lg=e:GetHandler():GetLinkedGroup()\n"
+            "if chk==0 then return Duel.CheckReleaseGroupCost(tp,function(c,g) return g:IsContains(c) and not c:IsStatus(STATUS_BATTLE_DESTROYED) and ({filter_expr})(c) end,{count},false,nil,nil,lg) end\n"
+            "local g=Duel.SelectReleaseGroupCost(tp,function(c,g) return g:IsContains(c) and not c:IsStatus(STATUS_BATTLE_DESTROYED) and ({filter_expr})(c) end,{count},{count},false,nil,nil,lg)\n"
+            "Duel.Release(g,REASON_COST)"
+        ),
+        defaults={"count": 1, "filter_expr": "aux.TRUE"},
+        psct_template="Tribute {count} monster(s) this card points to",
+        description="Tribute monster(s) linked to this Link Monster as cost.",
+    ),
+    # --- Official CardScripts Actions & Continuous Modifiers ---
+    _b(
+        "act_negate_chain_effect",
+        "Negate Activated Effect (Chain)",
+        "action",
+        "linear_block",
+        inputs=[],
+        lua_template="Duel.NegateEffect(ev)",
+        defaults={},
+        psct_template="negate that effect",
+        description="Negates the resolving effect of the active chain link via Duel.NegateEffect(ev).",
+    ),
+    _b(
+        "act_negate_target_monster_effects",
+        "Negate Target Monster Effects (Until End Phase)",
+        "action",
+        "linear_block",
+        inputs=[
+            {"name": "target", "type": "card_ref", "default": "tc"},
+            {"name": "reset", "type": "reset", "default": "RESETS_STANDARD_PHASE_END"},
+            {"name": "negate_column_st", "type": "bool", "default": False},
+        ],
+        lua_template=(
+            "local c=e:GetHandler()\n"
+            "local tc=Duel.GetFirstTarget()\n"
+            "if tc and tc:IsFaceup() and tc:IsRelateToEffect(e) and not tc:IsDisabled() then\n"
+            "\tDuel.NegateRelatedChain(tc,RESET_TURN_SET)\n"
+            "\tlocal e1=Effect.CreateEffect(c)\n"
+            "\te1:SetType(EFFECT_TYPE_SINGLE)\n"
+            "\te1:SetCode(EFFECT_DISABLE)\n"
+            "\te1:SetReset({reset})\n"
+            "\ttc:RegisterEffect(e1)\n"
+            "\tlocal e2=Effect.CreateEffect(c)\n"
+            "\te2:SetType(EFFECT_TYPE_SINGLE)\n"
+            "\te2:SetCode(EFFECT_DISABLE_EFFECT)\n"
+            "\te2:SetValue(RESET_TURN_SET)\n"
+            "\te2:SetReset({reset})\n"
+            "\ttc:RegisterEffect(e2)\n"
+            "\tif {negate_column_st} and c:IsRelateToEffect(e) and c:IsPreviousPosition(POS_FACEDOWN) then\n"
+            "\t\tDuel.BreakEffect()\n"
+            "\t\tc:RegisterFlagEffect(id,RESET_CHAIN,0,0)\n"
+            "\t\tlocal seq=c:GetSequence()\n"
+            "\t\tlocal e3=Effect.CreateEffect(c)\n"
+            "\t\te3:SetType(EFFECT_TYPE_FIELD)\n"
+            "\t\te3:SetCode(EFFECT_DISABLE)\n"
+            "\t\te3:SetTargetRange(LOCATION_ONFIELD,LOCATION_ONFIELD)\n"
+            "\t\te3:SetTarget(function(ef,cc) local sseq=seq if cc:IsControler(1-ef:GetHandlerPlayer()) then sseq=4-sseq end return cc:IsSpellTrap() and sseq==cc:GetSequence() and cc:GetFlagEffect(id)==0 end)\n"
+            "\t\te3:SetReset(RESET_PHASE|PHASE_END)\n"
+            "\t\tDuel.RegisterEffect(e3,tp)\n"
+            "\tend\n"
+            "end"
+        ),
+        defaults={
+            "target": "tc",
+            "reset": "RESETS_STANDARD_PHASE_END",
+            "negate_column_st": False,
+        },
+        psct_template="negate that target's effects until the end of this turn",
+        description="Negates a targeted face-up monster's effects until End Phase, with optional same-column Spell/Trap negation.",
+    ),
+    _b(
+        "act_draw_on_opponent_spsummon",
+        "Draw on Opponent Special Summon",
+        "action",
+        "linear_block",
+        inputs=[
+            {"name": "count", "type": "int", "default": 1},
+        ],
+        lua_template=(
+            "local c=e:GetHandler()\n"
+            "local e1=Effect.CreateEffect(c)\n"
+            "e1:SetType(EFFECT_TYPE_CONTINUOUS+EFFECT_TYPE_FIELD)\n"
+            "e1:SetProperty(EFFECT_FLAG_DELAY)\n"
+            "e1:SetCode(EVENT_SPSUMMON_SUCCESS)\n"
+            "e1:SetCondition(function(ef,p,eg,ep,ev,re,r,rp) return eg:IsExists(function(sc) return sc:GetSummonPlayer()==1-p end,1,nil) and (not re:IsHasType(EFFECT_TYPE_ACTIONS) or re:IsHasType(EFFECT_TYPE_CONTINUOUS)) end)\n"
+            "e1:SetOperation(function(ef,p) Duel.Draw(p,{count},REASON_EFFECT) end)\n"
+            "e1:SetReset(RESET_PHASE|PHASE_END)\n"
+            "Duel.RegisterEffect(e1,tp)\n"
+            "local e2=Effect.CreateEffect(c)\n"
+            "e2:SetType(EFFECT_TYPE_CONTINUOUS+EFFECT_TYPE_FIELD)\n"
+            "e2:SetCode(EVENT_SPSUMMON_SUCCESS)\n"
+            "e2:SetCondition(function(ef,p,eg,ep,ev,re,r,rp) return eg:IsExists(function(sc) return sc:GetSummonPlayer()==1-p end,1,nil) and re:IsHasType(EFFECT_TYPE_ACTIONS) and not re:IsHasType(EFFECT_TYPE_CONTINUOUS) end)\n"
+            "e2:SetOperation(function(ef,p) Duel.RegisterFlagEffect(p,id,RESET_CHAIN,0,1) end)\n"
+            "e2:SetReset(RESET_PHASE|PHASE_END)\n"
+            "Duel.RegisterEffect(e2,tp)\n"
+            "local e3=Effect.CreateEffect(c)\n"
+            "e3:SetType(EFFECT_TYPE_CONTINUOUS+EFFECT_TYPE_FIELD)\n"
+            "e3:SetCode(EVENT_CHAIN_SOLVED)\n"
+            "e3:SetCondition(function(ef,p) return Duel.GetFlagEffect(p,id)>0 end)\n"
+            "e3:SetOperation(function(ef,p) local n=Duel.GetFlagEffect(p,id) Duel.ResetFlagEffect(p,id) Duel.Draw(p,n*{count},REASON_EFFECT) end)\n"
+            "e3:SetReset(RESET_PHASE|PHASE_END)\n"
+            "Duel.RegisterEffect(e3,tp)"
+        ),
+        defaults={"count": 1},
+        psct_template="each time your opponent Special Summons a monster(s) this turn, immediately draw {count} card(s)",
+        description="Registers a turn-long EVENT_SPSUMMON_SUCCESS trigger to draw card(s) whenever the opponent Special Summons.",
+    ),
+    _b(
+        "act_spsummon_tethered",
+        "Special Summon and Tether Card",
+        "action",
+        "linear_block",
+        inputs=[
+            {"name": "position", "type": "position", "default": "POS_FACEUP_ATTACK"},
+            {"name": "ignore_cond", "type": "bool", "default": False},
+        ],
+        lua_template=(
+            "local c=e:GetHandler()\n"
+            "local tc=Duel.GetFirstTarget()\n"
+            "if tc and tc:IsRelateToEffect(e) and Duel.SpecialSummonStep(tc,0,tp,tp,{ignore_cond},false,{position}) and c:IsRelateToEffect(e) then\n"
+            "\tc:SetCardTarget(tc)\n"
+            "end\n"
+            "Duel.SpecialSummonComplete()"
+        ),
+        defaults={"position": "POS_FACEUP_ATTACK", "ignore_cond": False},
+        psct_template="Special Summon that target in {position} and tether it to this card",
+        description="Special Summons the targeted monster with Duel.SpecialSummonStep and binds it with c:SetCardTarget(tc).",
+    ),
+    _b(
+        "act_spsummon_from_hand_or_deck_negated",
+        "Special Summon from Hand/Deck (Negated)",
+        "action",
+        "linear_block",
+        inputs=[
+            {"name": "location", "type": "location", "default": "LOCATION_HAND|LOCATION_DECK"},
+            {"name": "filter_expr", "type": "lua_expr", "default": "aux.TRUE"},
+            {"name": "position", "type": "position", "default": "POS_FACEUP"},
+            {"name": "cannot_be_synchro_material", "type": "bool", "default": True},
+        ],
+        lua_template=(
+            "if Duel.GetLocationCount(tp,LOCATION_MZONE)<=0 then return end\n"
+            "Duel.Hint(HINT_SELECTMSG,tp,HINTMSG_SPSUMMON)\n"
+            "local g=Duel.SelectMatchingCard(tp,function(sc) return ({filter_expr})(sc) and sc:IsCanBeSpecialSummoned(e,0,tp,false,false,{position}) end,tp,{location},0,1,1,nil)\n"
+            "local tc=g:GetFirst()\n"
+            "if tc and Duel.SpecialSummonStep(tc,0,tp,tp,false,false,{position}) then\n"
+            "\tlocal e1=Effect.CreateEffect(e:GetHandler())\n"
+            "\te1:SetType(EFFECT_TYPE_SINGLE)\n"
+            "\te1:SetCode(EFFECT_DISABLE)\n"
+            "\te1:SetReset(RESET_EVENT|RESETS_STANDARD)\n"
+            "\ttc:RegisterEffect(e1,true)\n"
+            "\tlocal e2=Effect.CreateEffect(e:GetHandler())\n"
+            "\te2:SetType(EFFECT_TYPE_SINGLE)\n"
+            "\te2:SetCode(EFFECT_DISABLE_EFFECT)\n"
+            "\te2:SetReset(RESET_EVENT|RESETS_STANDARD)\n"
+            "\ttc:RegisterEffect(e2,true)\n"
+            "\tif {cannot_be_synchro_material} then\n"
+            "\t\tlocal e3=Effect.CreateEffect(e:GetHandler())\n"
+            "\t\te3:SetType(EFFECT_TYPE_SINGLE)\n"
+            "\t\te3:SetCode(EFFECT_CANNOT_BE_SYNCHRO_MATERIAL)\n"
+            "\t\te3:SetProperty(EFFECT_FLAG_UNCOPYABLE)\n"
+            "\t\te3:SetValue(1)\n"
+            "\t\te3:SetReset(RESET_EVENT|RESETS_STANDARD)\n"
+            "\t\ttc:RegisterEffect(e3,true)\n"
+            "\tend\n"
+            "end\n"
+            "Duel.SpecialSummonComplete()"
+        ),
+        defaults={
+            "location": "LOCATION_HAND|LOCATION_DECK",
+            "filter_expr": "aux.TRUE",
+            "position": "POS_FACEUP",
+            "cannot_be_synchro_material": True,
+        },
+        psct_template="Special Summon 1 matching monster from your hand or Deck, negate its effects",
+        description="Special Summons 1 monster from hand or Deck with effects negated and optional Synchro Material restriction.",
+    ),
+    _b(
+        "act_return_self_to_deck_top",
+        "Place This Card on Top of Deck",
+        "action",
+        "linear_block",
+        inputs=[],
+        lua_template=(
+            "local c=e:GetHandler()\n"
+            "if c:IsRelateToEffect(e) then\n"
+            "\tDuel.SendtoDeck(c,nil,SEQ_DECKTOP,REASON_EFFECT)\n"
+            "end"
+        ),
+        defaults={},
+        psct_template="place this card on top of your Deck",
+        description="Places this card on top of your Deck by effect.",
+    ),
+    _b(
+        "act_register_end_phase_revive_self",
+        "Register End Phase Self-Revive",
+        "action",
+        "linear_block",
+        inputs=[
+            {"name": "position", "type": "position", "default": "POS_FACEUP"},
+        ],
+        lua_template=(
+            "local c=e:GetHandler()\n"
+            "local e1=Effect.CreateEffect(c)\n"
+            "e1:SetDescription(aux.Stringid(id,1))\n"
+            "e1:SetCategory(CATEGORY_SPECIAL_SUMMON)\n"
+            "e1:SetType(EFFECT_TYPE_FIELD+EFFECT_TYPE_TRIGGER_O)\n"
+            "e1:SetCode(EVENT_PHASE+PHASE_END)\n"
+            "e1:SetRange(LOCATION_GRAVE)\n"
+            "e1:SetCountLimit(1)\n"
+            "e1:SetTarget(function(ef,p,eg,ep,ev,re,r,rp,chk) local sc=ef:GetHandler() if chk==0 then return Duel.GetLocationCount(p,LOCATION_MZONE)>0 and sc:IsCanBeSpecialSummoned(ef,0,p,false,false,{position}) end Duel.SetOperationInfo(0,CATEGORY_SPECIAL_SUMMON,sc,1,0,0) end)\n"
+            "e1:SetOperation(function(ef,p) local sc=ef:GetHandler() if sc:IsRelateToEffect(ef) then Duel.SpecialSummon(sc,0,p,p,false,false,{position}) end end)\n"
+            "e1:SetReset(RESET_EVENT|RESETS_STANDARD|RESET_PHASE|PHASE_END)\n"
+            "c:RegisterEffect(e1)"
+        ),
+        defaults={"position": "POS_FACEUP"},
+        psct_template="during the End Phase, if this card is in the GY because it was Tributed this turn: Special Summon it",
+        description="Registers an End Phase trigger to Special Summon this card from the GY.",
+    ),
+    _b(
+        "cont_trap_act_in_hand",
+        "Activate Trap from Hand",
+        "modifier",
+        "linear_block",
+        inputs=[
+            {"name": "condition_expr", "type": "lua_expr", "default": "Duel.GetFieldGroupCount(e:GetHandlerPlayer(),LOCATION_ONFIELD,0)==0"},
+        ],
+        lua_template=(
+            "local e_hand=Effect.CreateEffect(c)\n"
+            "e_hand:SetDescription(aux.Stringid(id,0))\n"
+            "e_hand:SetType(EFFECT_TYPE_SINGLE)\n"
+            "e_hand:SetCode(EFFECT_TRAP_ACT_IN_HAND)\n"
+            "e_hand:SetCondition(function(e) return {condition_expr} end)\n"
+            "c:RegisterEffect(e_hand)"
+        ),
+        defaults={
+            "condition_expr": "Duel.GetFieldGroupCount(e:GetHandlerPlayer(),LOCATION_ONFIELD,0)==0",
+        },
+        psct_template="If you control no cards, you can activate this card from your hand.",
+        description="Allows a Trap Card to be activated from the hand while the given condition holds.",
+    ),
+    _b(
+        "cont_atk_per_linked_monster",
+        "ATK Gain Per Linked Monster",
+        "modifier",
+        "linear_block",
+        inputs=[
+            {"name": "per_monster", "type": "int", "default": 500},
+            {"name": "filter_expr", "type": "lua_expr", "default": "Card.IsMonster"},
+        ],
+        lua_template=(
+            "local e_lnk=Effect.CreateEffect(c)\n"
+            "e_lnk:SetType(EFFECT_TYPE_SINGLE)\n"
+            "e_lnk:SetCode(EFFECT_UPDATE_ATTACK)\n"
+            "e_lnk:SetProperty(EFFECT_FLAG_SINGLE_RANGE)\n"
+            "e_lnk:SetRange(LOCATION_MZONE)\n"
+            "e_lnk:SetValue(function(e,sc) return sc:GetLinkedGroup():FilterCount({filter_expr},nil)*{per_monster} end)\n"
+            "c:RegisterEffect(e_lnk)"
+        ),
+        defaults={"per_monster": 500, "filter_expr": "Card.IsMonster"},
+        psct_template="Gains {per_monster} ATK for each monster this card points to.",
+        description="Continuously increases this Link Monster's ATK per matching monster it points to.",
+    ),
 )
 
 
@@ -2955,6 +3596,10 @@ class BlockRegistry:
         if source_pack is not None:
             items = [b for b in items if b.source_pack == source_pack]
         return items
+
+    def list_all(self) -> list[BlockDefinition]:
+        """Return all registered built-in and pack-discovered blocks."""
+        return self.list_blocks()
 
     def custom_blocks(self) -> list[BlockDefinition]:
         return [b for b in self._by_id.values() if b.source_pack != "builtin"]
