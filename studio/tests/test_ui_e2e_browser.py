@@ -1280,9 +1280,81 @@ class StudioBrowserE2ETests(unittest.TestCase):
                 "Emulation.setDeviceMetricsOverride",
                 {"width": 1280, "height": 720, "deviceScaleFactor": 1, "mobile": False},
             )
+            orig_lua = str(
+                cdp.eval_js("document.querySelector('textarea.ve-lua-textarea')?.value || ''")
+            )
+            long_lua = "\n".join(
+                f"-- Lua line {i}: local v_{i} = {i}" for i in range(1, 221)
+            )
             try:
-                _assert_psct_wheel_scrolls("3-Way @ 1280x720")
+                cdp.eval_js(
+                    "(() => {"
+                    " const lua = document.querySelector('textarea.ve-lua-textarea');"
+                    " const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set;"
+                    f" setter.call(lua, {_js_str(long_lua)});"
+                    " lua.dispatchEvent(new Event('input', { bubbles: true }));"
+                    " lua.scrollTop = 0; lua.dispatchEvent(new Event('scroll'));"
+                    "})()"
+                )
+                cdp.wait_js(
+                    "(document.querySelector('textarea.ve-lua-textarea')?.value || '').includes('Lua line 220')",
+                    desc="220-line Lua loaded into 3-way Lua pane",
+                )
+                _assert_psct_wheel_scrolls("3-Way + 220-line Lua @ 1280x720")
+
+                lua_metrics = cdp.eval_js(
+                    "(() => {"
+                    " const wrap = document.querySelector('.ve-lua-editor-wrap');"
+                    " const lua = document.querySelector('textarea.ve-lua-textarea');"
+                    " wrap.scrollIntoView({ block: 'center' });"
+                    " const r = lua.getBoundingClientRect();"
+                    " return {"
+                    "  wrapClientH: wrap.clientHeight,"
+                    "  clientH: lua.clientHeight,"
+                    "  scrollH: lua.scrollHeight,"
+                    "  x: Math.round(r.left + r.width / 2),"
+                    "  y: Math.round(r.top + r.height / 2)"
+                    " };"
+                    "})()"
+                )
+                self.assertLessEqual(
+                    lua_metrics["wrapClientH"],
+                    400,
+                    f"Lua wrap expanded excessively under 220 lines: {lua_metrics}",
+                )
+                self.assertGreater(
+                    lua_metrics["scrollH"],
+                    lua_metrics["clientH"],
+                    f"Expected overflowing Lua content: {lua_metrics}",
+                )
+                cdp.send_cmd(
+                    "Input.dispatchMouseEvent",
+                    {
+                        "type": "mouseWheel",
+                        "x": int(lua_metrics["x"]),
+                        "y": int(lua_metrics["y"]),
+                        "deltaX": 0,
+                        "deltaY": 240,
+                    },
+                )
+                cdp.wait_js(
+                    "(() => {"
+                    " const lua = document.querySelector('textarea.ve-lua-textarea');"
+                    " const g = document.querySelector('.ve-lua-gutter');"
+                    " return lua && g && lua.scrollTop > 0 && Math.abs(g.scrollTop - lua.scrollTop) <= 1;"
+                    "})()",
+                    timeout=5.0,
+                    desc="real mouseWheel scrolls 220-line Lua textarea and syncs gutter",
+                )
             finally:
+                cdp.eval_js(
+                    "(() => {"
+                    " const lua = document.querySelector('textarea.ve-lua-textarea');"
+                    " const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set;"
+                    f" setter.call(lua, {_js_str(orig_lua)});"
+                    " lua.dispatchEvent(new Event('input', { bubbles: true }));"
+                    "})()"
+                )
                 cdp.send_cmd("Emulation.clearDeviceMetricsOverride")
             cdp.type_into(
                 "document.querySelector('textarea.ve-psct-textarea')",

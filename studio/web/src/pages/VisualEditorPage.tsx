@@ -4050,14 +4050,29 @@ const VISUAL_EDITOR_CSS = `
 
 .ve-lua-editor-wrap {
   display: grid;
-  grid-template-columns: 40px 1fr;
-  flex: 1;
-  min-height: 240px;
+  grid-template-columns: 40px minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
+  height: 280px;
+  min-height: 200px;
+  max-height: 520px;
+  flex: 0 0 auto;
+  resize: vertical;
   background: #080c13;
   overflow: hidden;
 }
 
+.ve-grid-visual_lua .ve-lua-pane .ve-lua-editor-wrap {
+  flex: 1 1 320px;
+  height: auto;
+  min-height: 240px;
+  max-height: calc(100vh - 300px);
+  resize: none;
+}
+
 .ve-lua-gutter {
+  height: 100%;
+  min-height: 0;
+  box-sizing: border-box;
   padding: 10px 6px;
   background: #0c111b;
   border-right: 1px solid var(--border-subtle);
@@ -4077,9 +4092,11 @@ const VISUAL_EDITOR_CSS = `
 }
 
 .ve-lua-textarea {
+  box-sizing: border-box;
+  display: block;
   width: 100%;
   height: 100%;
-  min-height: 240px;
+  min-height: 0;
   background: transparent;
   border: none;
   padding: 10px 12px;
