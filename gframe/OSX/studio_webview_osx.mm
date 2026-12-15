@@ -64,9 +64,10 @@ NSString* ToNSString(const std::string& str) {
 - (BOOL)performKeyEquivalent:(NSEvent*)event {
 	if([super performKeyEquivalent:event])
 		return YES;
-	if(([event modifierFlags] & NSEventModifierFlagDeviceIndependentFlagsMask) == NSEventModifierFlagCommand) {
-		NSString* chars = [event charactersIgnoringModifiers];
-		SEL action = nullptr;
+	NSEventModifierFlags mods = [event modifierFlags] & NSEventModifierFlagDeviceIndependentFlagsMask;
+	NSString* chars = [[event charactersIgnoringModifiers] lowercaseString];
+	SEL action = nullptr;
+	if(mods == NSEventModifierFlagCommand) {
 		if([chars isEqualToString:@"a"])
 			action = @selector(selectAll:);
 		else if([chars isEqualToString:@"c"])
@@ -77,13 +78,12 @@ NSString* ToNSString(const std::string& str) {
 			action = @selector(cut:);
 		else if([chars isEqualToString:@"z"])
 			action = @selector(undo:);
-		if(action && [self tryToPerform:action with:nil])
-			return YES;
-	} else if(([event modifierFlags] & NSEventModifierFlagDeviceIndependentFlagsMask) == (NSEventModifierFlagCommand | NSEventModifierFlagShift)) {
-		NSString* chars = [[event charactersIgnoringModifiers] lowercaseString];
-		if([chars isEqualToString:@"z"] && [self tryToPerform:@selector(redo:) with:nil])
-			return YES;
+	} else if(mods == (NSEventModifierFlagCommand | NSEventModifierFlagShift)) {
+		if([chars isEqualToString:@"z"])
+			action = @selector(redo:);
 	}
+	if(action && [NSApp sendAction:action to:nil from:self])
+		return YES;
 	return NO;
 }
 
@@ -618,11 +618,29 @@ bool StudioWebView::Navigate(const std::string& url) {
 	return true;
 }
 
-void StudioWebView::PumpEvents() {
-	if(!IsOpen() || !NSApp || ![NSThread isMainThread])
-		return;
+bool StudioWebView::PumpEvents() {
+	if(!IsOpen())
+		return false;
+	if(!NSApp || ![NSThread isMainThread])
+		return true;
 	@autoreleasepool {
 		bool dispatchedAny = false;
+		NSEvent* first = [NSApp nextEventMatchingMask:NSEventMaskAny
+		                                    untilDate:[NSDate dateWithTimeIntervalSinceNow:0.016]
+		                                       inMode:NSDefaultRunLoopMode
+		                                      dequeue:YES];
+		if(first) {
+			NSEventType etype = [first type];
+			if((etype == NSEventTypeLeftMouseDown || etype == NSEventTypeRightMouseDown || etype == NSEventTypeKeyDown) &&
+			   g_controller != nil) {
+				NSWindow* win = [first window];
+				if(win && [win isKindOfClass:[StudioHostWindow class]] && ![win isKeyWindow]) {
+					[win makeKeyAndOrderFront:nil];
+				}
+			}
+			[NSApp sendEvent:first];
+			dispatchedAny = true;
+		}
 		while(IsOpen()) {
 			NSEvent* event = [NSApp nextEventMatchingMask:NSEventMaskAny
 			                                    untilDate:[NSDate distantPast]
@@ -637,6 +655,7 @@ void StudioWebView::PumpEvents() {
 			[NSApp updateWindows];
 		}
 	}
+	return IsOpen();
 }
 
 } // namespace ygo

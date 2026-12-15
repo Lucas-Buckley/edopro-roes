@@ -2110,7 +2110,13 @@ bool Game::MainLoop() {
 		bool currentlyFullscreen = false;
 		GUIUtils::ToggleFullscreen(device.get(), currentlyFullscreen);
 	}
-	while(!restart && (StudioWebView::PumpEvents(), device->run())) {
+	while(!restart) {
+		if(StudioWebView::PumpEvents()) {
+			DispatchQueue();
+			continue;
+		}
+		if(!device->run())
+			break;
 		DispatchQueue();
 		if(suspend) {
 			epro::this_thread::sleep_for(std::chrono::milliseconds(1));
