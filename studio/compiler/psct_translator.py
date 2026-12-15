@@ -2770,6 +2770,182 @@ def _render_condition_step(
     return bid
 
 
+def _psct_player(player: Any, *, possessive: bool = False) -> str:
+    raw = str(player or "tp").strip()
+    if raw in ("1-tp", "1", "PLAYER_OPPONENT"):
+        return "your opponent's" if possessive else "your opponent"
+    if raw in ("PLAYER_ALL", "both"):
+        return "both players'" if possessive else "both players"
+    if raw in ("PLAYER_NONE", "nil"):
+        return "neither player's" if possessive else "neither player"
+    return "your" if possessive else "you"
+
+
+def _psct_card_ref(ref: Any) -> str:
+    raw = str(ref or "tc").strip()
+    if raw in ("e:GetHandler()", "c", "self"):
+        return "this card"
+    if raw in ("Duel.GetFirstTarget()", "tc", "tc2"):
+        return "that target" if raw == "Duel.GetFirstTarget()" else ("the other card" if raw == "tc2" else "that card")
+    if raw in ("Duel.GetTargetCards(e)", "tg"):
+        return "those targets"
+    if raw in ("g", "eg"):
+        return "those cards"
+    if raw == "token":
+        return "that Token"
+    if raw == "e":
+        return "this effect"
+    return raw
+
+
+def _psct_position(pos: Any) -> str:
+    return {
+        "POS_FACEUP": "face-up",
+        "POS_FACEDOWN": "face-down",
+        "POS_FACEUP_ATTACK": "face-up Attack Position",
+        "POS_FACEUP_DEFENSE": "face-up Defense Position",
+        "POS_FACEDOWN_ATTACK": "face-down Attack Position",
+        "POS_FACEDOWN_DEFENSE": "face-down Defense Position",
+        "POS_ATTACK": "Attack Position",
+        "POS_DEFENSE": "Defense Position",
+    }.get(str(pos or "").strip(), str(pos or "").strip())
+
+
+def _psct_location_noun(loc: Any) -> str:
+    parts = [p.strip() for p in str(loc or "").split("|") if p.strip() and p.strip() != "0"]
+    mapping = {
+        "LOCATION_HAND": "hand",
+        "LOCATION_DECK": "Deck",
+        "LOCATION_GRAVE": "GY",
+        "LOCATION_EXTRA": "Extra Deck",
+        "LOCATION_REMOVED": "banishment",
+        "LOCATION_MZONE": "Monster Zone",
+        "LOCATION_SZONE": "Spell & Trap Zone",
+        "LOCATION_PZONE": "Pendulum Zone",
+        "LOCATION_FZONE": "Field Zone",
+        "LOCATION_ONFIELD": "field",
+        "LOCATION_OVERLAY": "Xyz Material",
+    }
+    names = [mapping.get(p, p) for p in parts]
+    if not names:
+        return "field"
+    if len(names) == 1:
+        return names[0]
+    return " or ".join(names)
+
+
+def _describe_loc_pair(loc_self: Any, loc_opp: Any) -> str:
+    ls = str(loc_self or "0").strip()
+    lo = str(loc_opp or "0").strip()
+    if ls != "0" and lo != "0":
+        return f" from either player's {_psct_location_noun(ls)}" if ls == lo else f" from {_psct_location_noun(ls)} or your opponent's {_psct_location_noun(lo)}"
+    if lo != "0":
+        noun = _psct_location_noun(lo)
+        return " your opponent controls" if noun == "field" else f" in your opponent's {noun}"
+    if ls != "0":
+        noun = _psct_location_noun(ls)
+        return " you control" if noun == "field" else f" from your {noun}"
+    return ""
+
+
+def _plural_from_expr(mn: Any, mx: Any, singular: str, plural_form: str | None = None) -> str:
+    try:
+        if int(mn) == 1 and int(mx) == 1:
+            return singular
+    except (TypeError, ValueError):
+        pass
+    return plural_form or f"{singular}s"
+
+
+def _psct_effect_code(code: Any, value: Any = None) -> str:
+    c = str(code or "").strip()
+    val_str = str(value if value is not None else "0").strip()
+    is_neg = False
+    abs_val = val_str
+    try:
+        num = int(val_str)
+        if num < 0:
+            is_neg = True
+            abs_val = str(abs(num))
+    except ValueError:
+        if val_str.startswith("-"):
+            is_neg = True
+            abs_val = val_str[1:].strip()
+
+    if c == "EFFECT_UPDATE_ATTACK":
+        return f"lose {abs_val} ATK" if is_neg else f"gain {abs_val} ATK"
+    if c == "EFFECT_UPDATE_DEFENSE":
+        return f"lose {abs_val} DEF" if is_neg else f"gain {abs_val} DEF"
+    if c in ("EFFECT_SET_ATTACK", "EFFECT_SET_ATTACK_FINAL"):
+        return f"set ATK to {val_str}"
+    if c in ("EFFECT_SET_DEFENSE", "EFFECT_SET_DEFENSE_FINAL"):
+        return f"set DEF to {val_str}"
+    fixed = {
+        "EFFECT_DISABLE": "negate its effects",
+        "EFFECT_DISABLE_EFFECT": "negate its effects",
+        "EFFECT_INDESTRUCTABLE_BATTLE": "cannot be destroyed by battle",
+        "EFFECT_INDESTRUCTABLE_EFFECT": "cannot be destroyed by card effects",
+        "EFFECT_CANNOT_ATTACK": "cannot attack",
+        "EFFECT_CANNOT_ATTACK_ANNOUNCE": "cannot declare an attack",
+        "EFFECT_CANNOT_BE_EFFECT_TARGET": "cannot be targeted by card effects",
+        "EFFECT_IMMUNE_EFFECT": "unaffected by card effects",
+        "EFFECT_CANNOT_SPECIAL_SUMMON": "cannot Special Summon monsters",
+        "EFFECT_CANNOT_SUMMON": "cannot Normal Summon/Set monsters",
+        "EFFECT_CANNOT_ACTIVATE": "cannot activate effects",
+        "EFFECT_CANNOT_TRIGGER": "cannot activate its effects",
+        "EFFECT_CANNOT_BE_SYNCHRO_MATERIAL": "cannot be used as Synchro Material",
+        "EFFECT_CANNOT_BE_XYZ_MATERIAL": "cannot be used as Xyz Material",
+        "EFFECT_CANNOT_BE_FUSION_MATERIAL": "cannot be used as Fusion Material",
+        "EFFECT_CANNOT_BE_LINK_MATERIAL": "cannot be used as Link Material",
+        "EFFECT_DIRECT_ATTACK": "can attack directly",
+        "EFFECT_EXTRA_ATTACK": "can make an extra attack",
+        "EFFECT_PIERCE": "inflicts piercing battle damage",
+        "EFFECT_CHANGE_LEVEL": f"become Level {val_str}",
+        "EFFECT_UPDATE_LEVEL": f"change Level by {val_str}",
+        "EFFECT_CHANGE_ATTRIBUTE": "change Attribute",
+        "EFFECT_CHANGE_RACE": "change Type",
+        "EFFECT_LEAVE_FIELD_REDIRECT": "banish when it leaves the field" if val_str == "LOCATION_REMOVED" else "redirect when it leaves the field",
+        "EFFECT_SKIP_BP": "skip the next Battle Phase",
+        "EFFECT_SKIP_DP": "skip the next Draw Phase",
+        "EFFECT_NO_EFFECT_DAMAGE": "take no effect damage",
+        "EFFECT_AVOID_BATTLE_DAMAGE": "take no battle damage",
+    }
+    if c in fixed:
+        return fixed[c]
+    human = c.removeprefix("EFFECT_").replace("_", " ").lower()
+    return human or "modifier"
+
+
+def _render_operation_step_list(
+    steps: list[dict[str, Any]],
+    registry: BlockRegistry,
+    card_name: str,
+) -> str:
+    """Render a list of nested operation steps, honoring conjunctions and break effects."""
+    out = ""
+    pending_sep: str | None = None
+    for sub in steps:
+        if not isinstance(sub, dict):
+            continue
+        sbid = sub.get("block_id", "")
+        if sbid in ("builtin:act_break_effect", "act_break_effect"):
+            if out:
+                pending_sep = ", then "
+            else:
+                out = "then"
+            continue
+        txt = _render_operation_step(sub, registry, card_name).strip()
+        if not txt:
+            continue
+        if not out:
+            out = txt
+        else:
+            sep = pending_sep or _CONJUNCTION_TO_PSCT.get(str(sub.get("conjunction", "")), ", and ")
+            out += f"{sep}{txt}"
+        pending_sep = None
+    return out
+
+
 def _render_cost_step(
     step: dict[str, Any],
     registry: BlockRegistry,
@@ -2837,6 +3013,43 @@ def _render_cost_step(
         cnt = int(params.get("count", 1))
         return f"Tribute {cnt} {_plural(cnt, 'monster')} this card points to"
 
+    if bid in ("builtin:cost_check_and_pay", "cost_check_and_pay"):
+        kind = str(params.get("action_kind", "pay_lp"))
+        mn = params.get("min_count", 1)
+        mx = params.get("max_count", 1)
+        amt = params.get("amount_expr", 500)
+        cnt_txt = f"{mn}" if str(mn) == str(mx) else f"{mn} to {mx}"
+        loc_desc = _describe_loc_pair(params.get("loc_self", "LOCATION_HAND"), params.get("loc_opp", "0"))
+        if kind == "discard":
+            return f"discard {cnt_txt} {_plural_from_expr(mn, mx, 'card')}"
+        if kind == "release":
+            return f"Tribute {cnt_txt} {_plural_from_expr(mn, mx, 'monster')}{loc_desc}"
+        if kind == "to_grave":
+            return f"send {cnt_txt} {_plural_from_expr(mn, mx, 'card')}{loc_desc} to the GY"
+        if kind == "remove":
+            return f"banish {cnt_txt} {_plural_from_expr(mn, mx, 'card')}{loc_desc}"
+        if kind == "detach":
+            return f"detach {cnt_txt} {_plural_from_expr(mn, mx, 'material')} from this card"
+        if kind == "remove_counter":
+            return f"remove {cnt_txt} {_plural_from_expr(mn, mx, 'Counter')} from this card"
+        if kind == "confirm":
+            return f"reveal {cnt_txt} {_plural_from_expr(mn, mx, 'card')} in your hand"
+        if kind == "mill":
+            return f"send the top {mn} {_plural_from_expr(mn, mn, 'card')} of your Deck to the GY"
+        return f"pay {amt} LP"
+
+    if bid in ("builtin:cost_activity_lock", "cost_activity_lock"):
+        lock_code = str(params.get("lock_code", "EFFECT_CANNOT_SPECIAL_SUMMON"))
+        kind = str(params.get("activity_kind", "spsummon"))
+        if lock_code == "EFFECT_CANNOT_SPECIAL_SUMMON":
+            return "restrict Special Summoning for the turn"
+        if lock_code == "EFFECT_CANNOT_ATTACK" or kind == "attack":
+            return "restrict this card from attacking this turn"
+        return f"apply turn restriction ({kind})"
+
+    if bid in ("builtin:cost_set_label", "cost_set_label"):
+        return f"record cost choice ({params.get('label_value', '1')})"
+
     blk = registry.get(bid)
     if blk and blk.psct_template:
         merged = {**blk.defaults, **params}
@@ -2859,6 +3072,49 @@ def _render_target_step(
     if bid in ("builtin:target_all_matching", "target_all_matching"):
         # Non-targeting group: rendered inside the operation step
         return ""
+
+    if bid in ("builtin:target_select_cards", "target_select_cards"):
+        mn = params.get("min_count", 1)
+        mx = params.get("max_count", 1)
+        if isinstance(params.get("filter_pipeline"), dict):
+            fp = FilterPipelineSpec.from_dict(params["filter_pipeline"])
+            cnt_i = int(mn) if str(mn).isdigit() else 1
+            return f"target {_render_filter_phrase(fp, count=cnt_i, location_prep='in')}"
+        ls = str(params.get("loc_self", "0"))
+        lo = str(params.get("loc_opp", "LOCATION_ONFIELD"))
+        loc = ls if ls != "0" else lo
+        ctrl = "both" if (ls != "0" and lo != "0") else ("1-tp" if lo != "0" else "tp")
+        fp = FilterPipelineSpec(location=loc, controller=ctrl)
+        if str(mn) != str(mx):
+            cnt_mx = int(mx) if str(mx).isdigit() else 2
+            phrase = _render_filter_phrase(fp, count=cnt_mx, location_prep="in")
+            prefix = f"up to {mx} " if str(mn) == "1" else f"{mn} to {mx} "
+            phrase = re.sub(r"^\d+\s+", prefix, phrase)
+            return f"target {phrase}"
+        cnt_i = int(mn) if str(mn).isdigit() else 1
+        return f"target {_render_filter_phrase(fp, count=cnt_i, location_prep='in')}"
+
+    if bid in ("builtin:target_check_requirement", "target_check_requirement"):
+        return "verify activation legality"
+
+    if bid in ("builtin:target_operation_info", "target_operation_info"):
+        cat = str(params.get("category", "CATEGORY_DESTROY"))
+        cat_label = cat.removeprefix("CATEGORY_").replace("_", " ").lower()
+        prefix = "possibly " if params.get("possible") else ""
+        return f"prepare to {prefix}{cat_label}"
+
+    if bid in ("builtin:target_player_param", "target_player_param"):
+        mode = str(params.get("mode", "target_player"))
+        val = params.get("value_expr", "tp")
+        if mode == "target_param":
+            return f"declare parameter ({val})"
+        who = _psct_player(val)
+        return "target yourself" if who == "you" else f"target {who}"
+
+    if bid in ("builtin:target_chain_limit", "target_chain_limit"):
+        if params.get("till_chain_end"):
+            return "neither player can activate cards or effects in response until the end of this Chain"
+        return "neither player can activate cards or effects in response"
 
     mn = int(params.get("min_count", 1))
     if isinstance(params.get("filter_pipeline"), dict):
@@ -2892,6 +3148,367 @@ def _render_operation_step(
         first_txt = ", ".join(_render_operation_step(s, registry, card_name) for s in first_steps)
         next_txt = ", ".join(_render_operation_step(s, registry, card_name) for s in next_steps)
         return f"{first_txt}{conj_str}{next_txt}".strip()
+
+    if bid in ("builtin:loop_for_each_card", "loop_for_each_card"):
+        branches = step.get("branches") if isinstance(step.get("branches"), dict) else {}
+        nested = step.get("steps")
+        if nested is None:
+            nested = branches.get("steps") or branches.get("body") or []
+        body_txt = _render_operation_step_list(nested or [], registry, card_name)
+        vn = str(params.get("var_name", "tc"))
+        it = str(params.get("iter_expr", "aux.Next(g)"))
+        if body_txt:
+            return f"for each card ({vn} in {it}), {body_txt}"
+        return f"for each card ({vn} in {it})"
+
+    if bid in ("builtin:loop_numeric", "loop_numeric"):
+        branches = step.get("branches") if isinstance(step.get("branches"), dict) else {}
+        nested = step.get("steps")
+        if nested is None:
+            nested = branches.get("steps") or branches.get("body") or []
+        body_txt = _render_operation_step_list(nested or [], registry, card_name)
+        start = params.get("start_expr", "1")
+        end = params.get("end_expr", "1")
+        if body_txt:
+            return f"repeat from {start} to {end}: {body_txt}"
+        return f"repeat from {start} to {end}"
+
+    if bid in ("builtin:act_apply_card_modifier", "act_apply_card_modifier"):
+        tgt = _psct_card_ref(params.get("target", "tc"))
+        code = str(params.get("code", "EFFECT_UPDATE_ATTACK"))
+        val = params.get("value", "0")
+        reset_txt = " until the end of this turn" if "PHASE_END" in str(params.get("reset", "")) else ""
+        eff_txt = _psct_effect_code(code, val)
+        if code in ("EFFECT_UPDATE_ATTACK", "EFFECT_UPDATE_DEFENSE"):
+            return f"have {tgt} {eff_txt}{reset_txt}"
+        if code in ("EFFECT_SET_ATTACK", "EFFECT_SET_ATTACK_FINAL"):
+            return f"change the ATK of {tgt} to {val}{reset_txt}"
+        if code in ("EFFECT_SET_DEFENSE", "EFFECT_SET_DEFENSE_FINAL"):
+            return f"change the DEF of {tgt} to {val}{reset_txt}"
+        if code in ("EFFECT_DISABLE", "EFFECT_DISABLE_EFFECT"):
+            return f"negate the effects of {tgt}{reset_txt}"
+        if code == "EFFECT_LEAVE_FIELD_REDIRECT":
+            return f"banish {tgt} when it leaves the field" if str(val) == "LOCATION_REMOVED" else f"redirect {tgt} when it leaves the field"
+        if code == "EFFECT_INDESTRUCTABLE_BATTLE":
+            return f"prevent {tgt} from being destroyed by battle{reset_txt}"
+        if code == "EFFECT_INDESTRUCTABLE_EFFECT":
+            return f"prevent {tgt} from being destroyed by card effects{reset_txt}"
+        if code == "EFFECT_CANNOT_BE_EFFECT_TARGET":
+            return f"prevent {tgt} from being targeted by card effects{reset_txt}"
+        return f"apply {eff_txt} to {tgt}{reset_txt}"
+
+    if bid in ("builtin:act_apply_field_modifier", "act_apply_field_modifier"):
+        code = str(params.get("code", "EFFECT_CANNOT_SPECIAL_SUMMON"))
+        val = params.get("value", "1")
+        tr_self = str(params.get("target_range_self", "1"))
+        tr_opp = str(params.get("target_range_opp", "0"))
+        if tr_self not in ("0", "") and tr_opp not in ("0", ""):
+            affected = "neither player" if "CANNOT" in code else "both players"
+        elif tr_opp not in ("0", "") and tr_self in ("0", ""):
+            affected = "your opponent"
+        else:
+            affected = _psct_player(params.get("player", "tp"))
+        reset_txt = " for the rest of this turn" if "PHASE_END" in str(params.get("reset", "")) else ""
+        if code == "EFFECT_CANNOT_SPECIAL_SUMMON":
+            return f"prevent {affected} from Special Summoning monsters{reset_txt}"
+        if code == "EFFECT_CANNOT_SUMMON":
+            return f"prevent {affected} from Normal Summoning/Setting monsters{reset_txt}"
+        if code == "EFFECT_CANNOT_ACTIVATE":
+            return f"prevent {affected} from activating effects{reset_txt}"
+        if code in ("EFFECT_CANNOT_ATTACK", "EFFECT_CANNOT_ATTACK_ANNOUNCE"):
+            return f"prevent {affected} from declaring attacks{reset_txt}"
+        eff_txt = _psct_effect_code(code, val)
+        if code.startswith(("EFFECT_SKIP_", "EFFECT_NO_", "EFFECT_AVOID_")):
+            return f"make {affected} {eff_txt}{reset_txt}"
+        return f"apply {eff_txt} to {affected}{reset_txt}"
+
+    if bid in ("builtin:act_clone_effect_modifier", "act_clone_effect_modifier"):
+        reg_mode = str(params.get("register_mode", "card"))
+        raw_tgt = params.get("target", "tc")
+        tgt = _psct_player(raw_tgt) if reg_mode == "duel" else _psct_card_ref(raw_tgt)
+        code = str(params.get("code", "EFFECT_UPDATE_DEFENSE"))
+        val = params.get("value", "0")
+        eff_txt = _psct_effect_code(code, val)
+        if code in ("EFFECT_UPDATE_ATTACK", "EFFECT_UPDATE_DEFENSE"):
+            return f"have {tgt} {eff_txt}"
+        if code in ("EFFECT_SET_DEFENSE", "EFFECT_SET_DEFENSE_FINAL"):
+            return f"change the DEF of {tgt} to {val}"
+        if code in ("EFFECT_SET_ATTACK", "EFFECT_SET_ATTACK_FINAL"):
+            return f"change the ATK of {tgt} to {val}"
+        return f"also apply {eff_txt} to {tgt}"
+
+    if bid in ("builtin:act_select_cards", "act_select_cards"):
+        mode = str(params.get("mode", "select"))
+        if mode == "first_target":
+            return "select that target"
+        if mode == "target_cards":
+            return "select those targets"
+        if mode == "label_object":
+            return "refer to the tracked card(s)"
+        loc_desc = _describe_loc_pair(params.get("loc_self", "LOCATION_DECK"), params.get("loc_opp", "0"))
+        if mode in ("matching_group", "field_group", "overlay_group"):
+            return f"gather matching cards{loc_desc}"
+        mn = params.get("min_count", 1)
+        mx = params.get("max_count", 1)
+        if str(mn) == str(mx):
+            cnt_txt = str(mn)
+        elif str(mn) == "1":
+            cnt_txt = f"up to {mx}"
+        else:
+            cnt_txt = f"{mn} to {mx}"
+        return f"choose {cnt_txt} {_plural_from_expr(mn, mx, 'card')}{loc_desc}"
+
+    if bid in ("builtin:act_special_summon_card", "act_special_summon_card"):
+        tgt = _psct_card_ref(params.get("target", "tc"))
+        pos = _psct_position(params.get("position", "POS_FACEUP"))
+        tplayer = str(params.get("target_player", "tp"))
+        field_part = "" if tplayer == "tp" else f" to {_psct_player(tplayer, possessive=True)} field"
+        ign = ", ignoring its Summoning conditions" if params.get("ignore_cond") else ""
+        if pos in ("face-up", "face-down"):
+            pos_part = f" {pos}"
+        elif pos:
+            pos_part = f" in {pos}"
+        else:
+            pos_part = ""
+        return f"Special Summon {tgt}{field_part}{pos_part}{ign}"
+
+    if bid in ("builtin:act_move_cards", "act_move_cards"):
+        action = str(params.get("action", "to_grave"))
+        tgt = _psct_card_ref(params.get("target", "g"))
+        pos_seq = str(params.get("position_or_seq", "POS_FACEUP"))
+        if action == "to_hand":
+            return f"add {tgt} to the hand"
+        if action == "to_deck":
+            if "SEQ_DECKTOP" in pos_seq:
+                return f"place {tgt} on top of the Deck"
+            if "SEQ_DECKBOTTOM" in pos_seq:
+                return f"place {tgt} on the bottom of the Deck"
+            return f"shuffle {tgt} into the Deck"
+        if action == "banish":
+            fd = " face-down" if "FACEDOWN" in pos_seq else ""
+            return f"banish {tgt}{fd}"
+        if action == "destroy":
+            return f"destroy {tgt}"
+        if action == "release":
+            return f"Tribute {tgt}"
+        return f"send {tgt} to the GY"
+
+    if bid in ("builtin:act_change_position", "act_change_position"):
+        tgt = _psct_card_ref(params.get("target", "g"))
+        pa = str(params.get("pos_atk", "POS_FACEUP_DEFENSE"))
+        pd = str(params.get("pos_def", "POS_FACEUP_ATTACK"))
+        if pa == "POS_FACEDOWN_DEFENSE" and pd == "POS_FACEDOWN_DEFENSE":
+            return f"change {tgt} to face-down Defense Position"
+        if pa == "POS_FACEUP_DEFENSE" and pd == "POS_FACEUP_DEFENSE":
+            return f"change {tgt} to Defense Position"
+        if pa == "POS_FACEUP_ATTACK" and pd == "POS_FACEUP_ATTACK":
+            return f"change {tgt} to Attack Position"
+        return f"change the battle position of {tgt}"
+
+    if bid in ("builtin:act_equip_card", "act_equip_card"):
+        eq = _psct_card_ref(params.get("equip_card", "e:GetHandler()"))
+        tm = _psct_card_ref(params.get("target_monster", "tc"))
+        return f"equip {eq} to {tm}"
+
+    if bid in ("builtin:act_xyz_overlay", "act_xyz_overlay"):
+        mode = str(params.get("mode", "attach"))
+        tgt = _psct_card_ref(params.get("target", "e:GetHandler()"))
+        if mode == "detach":
+            mn = params.get("min_count", 1)
+            return f"detach {mn} {_plural_from_expr(mn, mn, 'material')} from {tgt}"
+        mat = _psct_card_ref(params.get("materials_or_player", "g"))
+        return f"attach {mat} to {tgt} as material"
+
+    if bid in ("builtin:act_place_or_set_card", "act_place_or_set_card"):
+        mode = str(params.get("mode", "move_to_field"))
+        tgt = _psct_card_ref(params.get("target", "tc"))
+        if mode == "sset":
+            return f"Set {tgt} to the field"
+        if mode == "move_sequence":
+            return f"move {tgt} to another zone"
+        pos = _psct_position(params.get("position", "POS_FACEUP"))
+        loc = _psct_location_noun(params.get("location", "LOCATION_SZONE"))
+        return f"place {tgt} {pos} in the {loc}"
+
+    if bid in ("builtin:act_control_op", "act_control_op"):
+        mode = str(params.get("mode", "take"))
+        tgt = _psct_card_ref(params.get("target", "tc"))
+        if mode == "swap":
+            tgt2 = _psct_card_ref(params.get("target2", "tc2"))
+            return f"switch control of {tgt} and {tgt2}"
+        reset_txt = " until the End Phase" if params.get("phase") == "PHASE_END" else ""
+        return f"take control of {tgt}{reset_txt}"
+
+    if bid in ("builtin:act_discard_or_mill", "act_discard_or_mill"):
+        mode = str(params.get("mode", "discard_hand"))
+        player = params.get("player", "tp")
+        who = _psct_player(player)
+        who_poss = _psct_player(player, possessive=True)
+        mn = params.get("min_count", 1)
+        mx = params.get("max_count", 1)
+        if mode == "mill":
+            return f"send the top {mn} {_plural_from_expr(mn, mn, 'card')} of {who_poss} Deck to the GY"
+        cnt_txt = f"{mn}" if str(mn) == str(mx) else f"{mn} to {mx}"
+        noun = _plural_from_expr(mn, mx, "card")
+        return f"discard {cnt_txt} {noun}" if who == "you" else f"{who} discards {cnt_txt} {noun}"
+
+    if bid in ("builtin:act_lp_op", "act_lp_op"):
+        mode = str(params.get("mode", "damage"))
+        player = params.get("player", "1-tp")
+        amt = params.get("amount", 500)
+        who = _psct_player(player)
+        who_poss = _psct_player(player, possessive=True)
+        if mode == "recover":
+            return f"gain {amt} LP" if who == "you" else f"{who} gains {amt} LP"
+        if mode == "set_lp":
+            return f"{who_poss} LP becomes {amt}"
+        if mode == "pay_lp":
+            return f"pay {amt} LP" if who == "you" else f"{who} pays {amt} LP"
+        target_str = "yourself" if who == "you" else who
+        return f"inflict {amt} damage to {target_str}"
+
+    if bid in ("builtin:act_counter_op", "act_counter_op"):
+        mode = str(params.get("mode", "add"))
+        cnt = params.get("count", 1)
+        tgt = _psct_card_ref(params.get("target", "e:GetHandler()"))
+        noun = _plural_from_expr(cnt, cnt, "Counter")
+        if mode == "remove":
+            return f"remove {cnt} {noun} from {tgt}"
+        return f"place {cnt} {noun} on {tgt}"
+
+    if bid in ("builtin:act_flag_effect", "act_flag_effect"):
+        mode = str(params.get("mode", "register"))
+        scope = str(params.get("scope", "card"))
+        raw_tp = params.get("target_or_player", "e:GetHandler()")
+        tgt = _psct_player(raw_tp) if scope == "duel" else _psct_card_ref(raw_tp)
+        if mode == "reset":
+            return f"clear the lingering marker on {tgt}"
+        return f"mark {tgt} for this effect"
+
+    if bid in ("builtin:act_deck_manip", "act_deck_manip"):
+        mode = str(params.get("mode", "confirm_decktop"))
+        player = params.get("player", "tp")
+        who_poss = _psct_player(player, possessive=True)
+        toc = params.get("target_or_count", "1")
+        if mode == "sort_decktop":
+            return f"look at the top {toc} {_plural_from_expr(toc, toc, 'card')} of {who_poss} Deck, and place them on top in any order"
+        if mode == "shuffle_deck":
+            return f"shuffle {who_poss} Deck"
+        if mode == "shuffle_hand":
+            return f"shuffle {who_poss} hand"
+        if mode == "shuffle_extra":
+            return f"shuffle {who_poss} Extra Deck"
+        if mode == "confirm_cards":
+            return f"reveal {_psct_card_ref(toc)}"
+        return f"excavate the top {toc} {_plural_from_expr(toc, toc, 'card')} of {who_poss} Deck"
+
+    if bid in ("builtin:act_random_chance", "act_random_chance"):
+        mode = str(params.get("mode", "toss_coin"))
+        who = _psct_player(params.get("player", "tp"))
+        args_expr = str(params.get("args_expr", "1"))
+        if mode == "toss_dice":
+            return "roll a six-sided die" if args_expr == "1" else f"roll {args_expr} six-sided dice"
+        if mode == "announce_number":
+            return "declare a number" if who == "you" else f"{who} declares a number"
+        if mode == "announce_race":
+            return "declare 1 Monster Type" if who == "you" else f"{who} declares 1 Monster Type"
+        if mode == "announce_attribute":
+            return "declare 1 Attribute" if who == "you" else f"{who} declares 1 Attribute"
+        if mode == "announce_card":
+            return "declare 1 card name" if who == "you" else f"{who} declares 1 card name"
+        if mode == "announce_level":
+            return "declare a Level" if who == "you" else f"{who} declares a Level"
+        return "toss a coin" if args_expr == "1" else f"toss {args_expr} coins"
+
+    if bid in ("builtin:act_create_token", "act_create_token"):
+        return f"create Token ({params.get('token_code', '990000001')})"
+
+    if bid in ("builtin:act_negate_op", "act_negate_op"):
+        mode = str(params.get("mode", "activation"))
+        if mode == "attack":
+            return "negate the attack"
+        if mode == "effect":
+            return "negate that effect"
+        if mode == "related_chain":
+            return "negate that card's effects"
+        if mode == "summon":
+            return "negate the Summon"
+        return "negate the activation"
+
+    if bid in ("builtin:act_break_effect", "act_break_effect"):
+        return "then"
+
+    if bid in ("builtin:act_ui_hint", "act_ui_hint"):
+        who = _psct_player(params.get("player", "tp"))
+        target_who = "yourself" if who == "you" else who
+        if params.get("hint_type") == "client_hint":
+            return f"prompt {target_who} ({params.get('message_expr', 'HINTMSG_TARGET')})"
+        return f"prompt {target_who} to choose"
+
+    if bid in ("builtin:act_set_effect_label", "act_set_effect_label"):
+        mode = str(params.get("mode", "set_label"))
+        val = params.get("value_expr", "0")
+        if mode == "set_card_target":
+            return f"continuously target {_psct_card_ref(val)}"
+        if mode == "cancel_card_target":
+            return f"stop targeting {_psct_card_ref(val)}"
+        if mode == "set_label_object":
+            return f"remember {_psct_card_ref(val)}"
+        return f"record value ({val})"
+
+    if bid in ("builtin:act_guard_return", "act_guard_return"):
+        cond = str(params.get("condition_expr", "false"))
+        if params.get("negated"):
+            return f"stop unless {cond}"
+        return f"stop if {cond}"
+
+    if bid in ("builtin:act_bind_value", "act_bind_value"):
+        return f"set {params.get('var_name', 'val')} to {params.get('value_expr', '0')}"
+
+    if bid in ("builtin:act_group_op", "act_group_op"):
+        op = str(params.get("op", "AddCard"))
+        tgt = _psct_card_ref(params.get("target", "g"))
+        arg = _psct_card_ref(params.get("arg_expr", "tc"))
+        if op in ("GetFirst", "GetNext", "DeleteGroup", "KeepAlive", "Clear"):
+            return f"{op} on {tgt}"
+        if op == "AddCard":
+            return f"add {arg} to {tgt}"
+        if op == "RemoveCard":
+            return f"remove {arg} from {tgt}"
+        return f"{op}({arg}) on {tgt}"
+
+    if bid in ("builtin:proc_revive_limit", "proc_revive_limit"):
+        return "Must first be properly Summoned."
+
+    if bid in ("builtin:proc_card_property", "proc_card_property"):
+        method = str(params.get("method", "AddMustBeRitualSummoned"))
+        args = str(params.get("args_expr", "")).strip()
+        prop_map = {
+            "AddMustBeRitualSummoned": "Must be Ritual Summoned.",
+            "AddMustBeFusionSummoned": "Must be Fusion Summoned.",
+            "AddMustBeSynchroSummoned": "Must be Synchro Summoned.",
+            "AddMustBeXyzSummoned": "Must be Xyz Summoned.",
+            "AddMustBeLinkSummoned": "Must be Link Summoned.",
+            "EnableCounterPermit": "Can hold Counters.",
+            "SetUniqueOnField": "You can only control 1 of this card.",
+            "EnablePendulumAttribute": "Pendulum Summon enabled.",
+            "AddSetcodesRule": "Always treated as part of its archetype.",
+            "EnableUnsummonable": "Cannot be Normal Summoned/Set.",
+        }
+        if method in prop_map:
+            return prop_map[method]
+        return f"Card property: {method}({args})" if args else f"Card property: {method}"
+
+    if bid in ("builtin:proc_helper_call", "proc_helper_call"):
+        call = str(params.get("helper_call", "aux.AddEquipProcedure"))
+        helper_map = {
+            "aux.AddEquipProcedure": "Equip this card to a monster.",
+            "aux.AddUnionProcedure": "Once per turn, you can either equip this card to a monster you control, OR unequip it and Special Summon it.",
+            "aux.AddLavaGolemProcedure": "Must first be Special Summoned (from your hand) to your opponent's field by Tributing monsters they control.",
+            "aux.AddKaijuProcedure": "You can Special Summon this card (from your hand) to your opponent's field in Attack Position, by Tributing 1 monster they control.",
+            "Duel.AddCustomActivityCounter": "Tracks turn activity restrictions.",
+        }
+        return helper_map.get(call, f"Register procedure: {call}")
 
     if bid in ("builtin:act_draw_cards", "act_draw_cards"):
         cnt = int(params.get("count", 1))
@@ -3159,7 +3776,7 @@ def _capitalize_clause(text: str) -> str:
 def _lower_first_if_safe(text: str) -> str:
     if not text:
         return text
-    for keep_cap in ("Tribute", "Special Summon", "Normal Summon", "Flip Summon", "Ritual Summon", "Fusion Summon", "Synchro Summon", "Xyz Summon", "Link Summon", "FLIP", "Undying", "Transcendent", "LP"):
+    for keep_cap in ("Tribute", "Special Summon", "Normal Summon", "Flip Summon", "Ritual Summon", "Fusion Summon", "Synchro Summon", "Xyz Summon", "Link Summon", "Set ", "FLIP", "Undying", "Transcendent", "LP"):
         if text.startswith(keep_cap):
             return text
     return text[0].lower() + text[1:]
@@ -3266,18 +3883,25 @@ def _render_effect_psct(
             blocks_rendered += 1
 
     # Operations lane
-    op_parts: list[str] = []
+    op_parts: list[tuple[str, str]] = []
     trailing_sentences: list[str] = []
+    pending_conj: str | None = None
     for op in eff.operations:
-        if op.get("block_id") in ("builtin:chain_limit_neither_respond", "chain_limit_neither_respond"):
+        obid = op.get("block_id")
+        if obid in ("builtin:chain_limit_neither_respond", "chain_limit_neither_respond"):
             trailing_sentences.append(
                 "Neither player can activate cards or effects in response to this effect's activation."
             )
             blocks_rendered += 1
             continue
+        if obid in ("builtin:act_break_effect", "act_break_effect") and len(eff.operations) > 1:
+            pending_conj = "then"
+            blocks_rendered += 1
+            continue
         ot = _render_operation_step(op, registry, card_name)
         if ot:
-            conj = op.get("conjunction", "")
+            conj = pending_conj if pending_conj is not None else op.get("conjunction", "")
+            pending_conj = None
             op_parts.append((conj, ot))
             blocks_rendered += 1
 

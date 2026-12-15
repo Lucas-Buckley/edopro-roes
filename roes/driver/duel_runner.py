@@ -155,6 +155,10 @@ MSG_BATTLE = 111
 MSG_ATTACK_DISABLED = 112
 MSG_DAMAGE_STEP_START = 113
 MSG_DAMAGE_STEP_END = 114
+MSG_ANNOUNCE_RACE = 140
+MSG_ANNOUNCE_ATTRIB = 141
+MSG_ANNOUNCE_CARD = 142
+MSG_ANNOUNCE_NUMBER = 143
 
 
 def _load_bridge() -> ctypes.CDLL:
@@ -573,6 +577,32 @@ def decode_message(payload: bytes) -> dict[str, Any]:
             "loc": r.loc_info(),
             "description": r.u64(),
         }
+    if msg_id == MSG_ANNOUNCE_RACE:
+        return {
+            "msg": "ANNOUNCE_RACE",
+            "msg_id": msg_id,
+            "player": r.u8(),
+            "count": r.u8(),
+            "available": r.u64(),
+        }
+    if msg_id == MSG_ANNOUNCE_ATTRIB:
+        return {
+            "msg": "ANNOUNCE_ATTRIB",
+            "msg_id": msg_id,
+            "player": r.u8(),
+            "count": r.u8(),
+            "available": r.u32(),
+        }
+    if msg_id == MSG_ANNOUNCE_CARD:
+        player = r.u8()
+        cnt = r.u8()
+        opcodes = [r.u64() for _ in range(cnt)]
+        return {"msg": "ANNOUNCE_CARD", "msg_id": msg_id, "player": player, "opcodes": opcodes}
+    if msg_id == MSG_ANNOUNCE_NUMBER:
+        player = r.u8()
+        cnt = r.u8()
+        options = [r.u64() for _ in range(cnt)]
+        return {"msg": "ANNOUNCE_NUMBER", "msg_id": msg_id, "player": player, "options": options}
     return {"msg": f"MSG_{msg_id}", "msg_id": msg_id, "raw_hex": r.remaining().hex()}
 
 
@@ -705,6 +735,10 @@ PROMPT_MSGS = {
     "SELECT_EFFECTYN",
     "SELECT_COUNTER",
     "SELECT_SUM",
+    "ANNOUNCE_RACE",
+    "ANNOUNCE_ATTRIB",
+    "ANNOUNCE_CARD",
+    "ANNOUNCE_NUMBER",
 }
 
 
@@ -898,8 +932,24 @@ class DuelRunner:
         return struct.pack("<iI" + "I" * len(indices), 0, len(indices), *indices)
 
     @staticmethod
+    def encode_select_unselect_card(idx: int) -> bytes:
+        return struct.pack("<ii", 1, idx)
+
+    @staticmethod
     def encode_cancel_cards() -> bytes:
         return struct.pack("<i", -1)
+
+    @staticmethod
+    def encode_announce_bitmask(mask: int, wide: bool = True) -> bytes:
+        return struct.pack("<Q" if wide else "<I", mask)
+
+    @staticmethod
+    def encode_announce_card(code: int) -> bytes:
+        return struct.pack("<i", code)
+
+    @staticmethod
+    def encode_announce_number(idx: int) -> bytes:
+        return struct.pack("<i", idx)
 
     @staticmethod
     def encode_yesno(yes: bool) -> bytes:

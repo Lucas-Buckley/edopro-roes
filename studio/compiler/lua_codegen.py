@@ -61,6 +61,16 @@ _TARGET_SELECT_BLOCKS = frozenset(
     }
 )
 
+_EXPLICIT_TARGET_BLOCKS = frozenset(
+    {
+        "builtin:target_select_cards",
+        "builtin:target_check_requirement",
+        "builtin:target_operation_info",
+        "builtin:target_player_param",
+        "builtin:target_chain_limit",
+    }
+)
+
 _TARGET_ALL_BLOCKS = frozenset({"builtin:target_all_matching"})
 
 _STANDALONE_PROC_BLOCKS = frozenset(
@@ -196,15 +206,137 @@ def _lua_bool(val: Any) -> str:
     return "true" if bool(val) else "false"
 
 
+def _lua_val(val: Any, default: str = "nil") -> str:
+    if val is True:
+        return "true"
+    if val is False:
+        return "false"
+    if val is None:
+        return "nil"
+    s = str(val).strip()
+    return s if s else default
+
+
 def _format_lua_template(template: str, params: dict[str, Any]) -> str:
     lua_params = {
-        k: ("true" if v is True else "false" if v is False else v)
+        k: ("true" if v is True else "false" if v is False else "nil" if v is None else v)
         for k, v in params.items()
     }
     try:
         return template.format(**lua_params)
     except KeyError:
         return template
+
+
+def _next_sub_var(
+    var_counter: list[int] | None,
+    prefix: str,
+    requested_var: Any = "",
+) -> str:
+    req = str(requested_var or "").strip()
+    if req:
+        return _safe_id(req, prefix)
+    if var_counter is None:
+        return prefix
+    var_counter[0] += 1
+    return f"{prefix}_{var_counter[0]}"
+
+
+def _emit_subeffect_setters(
+    v: str,
+    params: dict[str, Any],
+    *,
+    is_clone: bool = False,
+) -> list[str]:
+    """Emit idiomatic EDOPro Effect setter lines for a sub-effect builder."""
+    out: list[str] = []
+    desc = str(params.get("description", "") or "").strip()
+    if desc not in ("", "0", "nil", "None"):
+        out.append(f"{v}:SetDescription({desc})")
+
+    cat = str(params.get("category", "") or "").strip()
+    if cat not in ("", "0", "nil", "None"):
+        out.append(f"{v}:SetCategory({cat})")
+
+    et = str(params.get("effect_type", "") or "").strip()
+    if et not in ("", "0", "nil", "None") and (not is_clone or params.get("effect_type")):
+        out.append(f"{v}:SetType({et})")
+
+    prop = str(params.get("property", "") or "").strip()
+    if prop not in ("", "0", "nil", "None"):
+        out.append(f"{v}:SetProperty({prop})")
+
+    code = str(params.get("code", "") or "").strip()
+    if code not in ("", "0", "nil", "None"):
+        out.append(f"{v}:SetCode({code})")
+
+    rng = str(params.get("range", "") or "").strip()
+    if rng not in ("", "0", "nil", "None"):
+        out.append(f"{v}:SetRange({rng})")
+
+    trs = params.get("target_range_self", "")
+    tro = params.get("target_range_opp", "")
+    trs_s = "" if trs is None else str(trs).strip()
+    tro_s = "" if tro is None else str(tro).strip()
+    if trs_s != "" or tro_s != "":
+        out.append(f"{v}:SetTargetRange({trs_s or '0'},{tro_s or '0'})")
+
+    ht = str(params.get("hint_timing", "") or "").strip()
+    if ht not in ("", "0", "nil", "None"):
+        out.append(f"{v}:SetHintTiming({ht})")
+
+    cl = params.get("count_limit", 0)
+    cl_s = "" if cl is None else str(cl).strip()
+    if cl_s not in ("", "0", "nil", "None"):
+        out.append(f"{v}:SetCountLimit({cl_s})")
+
+    lbl = params.get("label", "")
+    lbl_s = "" if lbl is None else str(lbl).strip()
+    if lbl_s not in ("", "0", "nil", "None"):
+        out.append(f"{v}:SetLabel({lbl_s})")
+
+    lobj = str(params.get("label_object", "") or "").strip()
+    if lobj not in ("", "0", "nil", "None"):
+        out.append(f"{v}:SetLabelObject({lobj})")
+
+    con = str(params.get("condition_expr", "") or "").strip()
+    if con not in ("", "nil", "None"):
+        out.append(f"{v}:SetCondition({con})")
+
+    cost = str(params.get("cost_expr", "") or "").strip()
+    if cost not in ("", "nil", "None"):
+        out.append(f"{v}:SetCost({cost})")
+
+    tg = str(params.get("target_expr", "") or "").strip()
+    if tg not in ("", "nil", "None"):
+        out.append(f"{v}:SetTarget({tg})")
+
+    val = params.get("value", "")
+    if val is True:
+        val_s = "true"
+    elif val is False:
+        val_s = "false"
+    elif val is None:
+        val_s = ""
+    else:
+        val_s = str(val).strip()
+    if val_s not in ("", "nil", "None"):
+        out.append(f"{v}:SetValue({val_s})")
+
+    op = str(params.get("operation_expr", "") or "").strip()
+    if op not in ("", "nil", "None"):
+        out.append(f"{v}:SetOperation({op})")
+
+    rst = str(params.get("reset", "") or "").strip()
+    if rst not in ("", "0", "nil", "None"):
+        out.append(f"{v}:SetReset({rst})")
+
+    for es in params.get("extra_setters") or []:
+        es_s = str(es).strip()
+        if es_s:
+            out.append(f"{v}:{es_s}")
+
+    return out
 
 
 def _psct_fallback_comment(params: dict[str, Any]) -> str:
@@ -750,7 +882,10 @@ def _render_condition_expr(
     if bid == "builtin:cond_turn_player":
         return f"Duel.GetTurnPlayer()=={params.get('owner', 'tp')}"
     if bid in ("builtin:cond_custom_lua", "builtin:raw_lua"):
-        return str(params.get("code", "true")).strip() or "true"
+        c_code = str(params.get("code", "true")).strip() or "true"
+        if re.fullmatch(r"aux\.[a-zA-Z_]\w*(?:Condition|Cond|Con)", c_code):
+            return f"{c_code}(e,tp,eg,ep,ev,re,r,rp)"
+        return c_code
     if bid == "builtin:expr_higher_atk_than":
         lhs = params.get("lhs", "c:GetAttack()")
         rhs = params.get("rhs", "2000")
@@ -866,10 +1001,15 @@ def _emit_step_lines(
     conj_counter: list[int],
     has_targets: bool,
     all_matching_info: tuple[str, str, str, str] | None = None,
+    var_counter: list[int] | None = None,
+    default_owner: str = "e:GetHandler()",
+    helper_sig_args: dict[str, str] | None = None,
+    is_last: bool = False,
 ) -> list[str]:
     bid = _norm_bid(step["block_id"])
     blk = _resolve_block(step["block_id"], registry, derived_map)
     params = _step_params(step, blk, port_exprs)
+    raw_params = step.get("params", {}) or {}
 
     if bid == "builtin:psct_fallback":
         return [_psct_fallback_comment(params)]
@@ -1650,21 +1790,23 @@ def _emit_step_lines(
             next_steps = branches.get("next_steps") or branches.get("next") or []
 
         first_lines: list[str] = []
-        for sub in first_steps:
+        for s_i, sub in enumerate(first_steps):
             first_lines.extend(
                 _emit_step_lines(
                     sub, eff_id, registry, derived_map, value_exprs, port_exprs,
                     filter_emitter, helper_funcs, counter, desc_counter, conj_counter,
-                    has_targets, all_matching_info,
+                    has_targets, all_matching_info, var_counter, default_owner, helper_sig_args,
+                    is_last=(s_i == len(first_steps) - 1),
                 )
             )
         next_lines: list[str] = []
-        for sub in next_steps:
+        for s_i, sub in enumerate(next_steps):
             next_lines.extend(
                 _emit_step_lines(
                     sub, eff_id, registry, derived_map, value_exprs, port_exprs,
                     filter_emitter, helper_funcs, counter, desc_counter, conj_counter,
-                    has_targets, all_matching_info,
+                    has_targets, all_matching_info, var_counter, default_owner, helper_sig_args,
+                    is_last=(s_i == len(next_steps) - 1),
                 )
             )
 
@@ -1692,45 +1834,77 @@ def _emit_step_lines(
         return lines
 
     if bid == "builtin:branch_if":
-        pre_comments: list[str] = []
-        cs = step.get("condition_socket")
-        if isinstance(cs, dict):
-            cond_expr = _render_condition_expr(
-                cs, registry, derived_map, value_exprs, port_exprs, filter_emitter, pre_comments
-            )
-        elif any(k[0] == step.get("node_id") and k[1] == "condition_socket" for k in port_exprs):
-            cond_expr = port_exprs[(step["node_id"], "condition_socket")]
-        else:
-            cond_expr = str(params.get("condition", "true"))
-        then_steps = step.get("then_steps")
-        if then_steps is None and isinstance(step.get("branches"), dict):
-            then_steps = step["branches"].get("then", [])
-        else_steps = step.get("else_steps")
-        if else_steps is None and isinstance(step.get("branches"), dict):
-            else_steps = step["branches"].get("else", [])
-        lines = pre_comments + [f"if {cond_expr} then"]
-        for sub in then_steps or []:
-            lines.extend(
-                _indent(
-                    _emit_step_lines(
-                        sub, eff_id, registry, derived_map, value_exprs, port_exprs,
-                        filter_emitter, helper_funcs, counter, desc_counter, conj_counter,
-                        has_targets, all_matching_info,
-                    )
+        def _branch_cond(bstep: dict[str, Any], bparams: dict[str, Any], p_comments: list[str]) -> str:
+            cs = bstep.get("condition_socket")
+            if isinstance(cs, dict):
+                return _render_condition_expr(
+                    cs, registry, derived_map, value_exprs, port_exprs, filter_emitter, p_comments
                 )
-            )
-        if else_steps:
-            lines.append("else")
-            for sub in else_steps:
+            if any(k[0] == bstep.get("node_id") and k[1] == "condition_socket" for k in port_exprs):
+                return port_exprs[(bstep["node_id"], "condition_socket")]
+            return str(bparams.get("condition", "true"))
+
+        lines: list[str] = []
+        cur_step: dict[str, Any] | None = step
+        cur_params = params
+        first_kw = "if"
+        while cur_step is not None:
+            pre_comments: list[str] = []
+            cond_expr = _branch_cond(cur_step, cur_params, pre_comments)
+            if pre_comments and first_kw == "elseif":
+                # Fallback to nested else -> if when pre_comments exist
+                lines.append("else")
+                nested_lines = _emit_step_lines(
+                    cur_step, eff_id, registry, derived_map, value_exprs, port_exprs,
+                    filter_emitter, helper_funcs, counter, desc_counter, conj_counter,
+                    has_targets, all_matching_info, var_counter, default_owner, helper_sig_args,
+                    is_last=True,
+                )
+                lines.extend(_indent(nested_lines))
+                break
+            lines.extend(pre_comments)
+            lines.append(f"{first_kw} {cond_expr} then")
+            then_steps = cur_step.get("then_steps")
+            if then_steps is None and isinstance(cur_step.get("branches"), dict):
+                then_steps = cur_step["branches"].get("then", [])
+            for s_i, sub in enumerate(then_steps or []):
                 lines.extend(
                     _indent(
                         _emit_step_lines(
                             sub, eff_id, registry, derived_map, value_exprs, port_exprs,
                             filter_emitter, helper_funcs, counter, desc_counter, conj_counter,
-                            has_targets, all_matching_info,
+                            has_targets, all_matching_info, var_counter, default_owner, helper_sig_args,
+                            is_last=(s_i == len(then_steps or []) - 1),
                         )
                     )
                 )
+            else_steps = cur_step.get("else_steps")
+            if else_steps is None and isinstance(cur_step.get("branches"), dict):
+                else_steps = cur_step["branches"].get("else", [])
+            if (
+                else_steps
+                and len(else_steps) == 1
+                and _norm_bid(else_steps[0].get("block_id", "")) == "builtin:branch_if"
+            ):
+                cur_step = else_steps[0]
+                cblk = _resolve_block(cur_step["block_id"], registry, derived_map)
+                cur_params = _step_params(cur_step, cblk, port_exprs)
+                first_kw = "elseif"
+                continue
+            if else_steps:
+                lines.append("else")
+                for s_i, sub in enumerate(else_steps):
+                    lines.extend(
+                        _indent(
+                            _emit_step_lines(
+                                sub, eff_id, registry, derived_map, value_exprs, port_exprs,
+                                filter_emitter, helper_funcs, counter, desc_counter, conj_counter,
+                                has_targets, all_matching_info, var_counter, default_owner, helper_sig_args,
+                                is_last=(s_i == len(else_steps) - 1),
+                            )
+                        )
+                    )
+            break
         lines.append("end")
         return lines
 
@@ -1753,12 +1927,14 @@ def _emit_step_lines(
             return []
         if len(option_specs) == 1:
             out: list[str] = []
-            for sub in option_specs[0][1]:
+            subs = option_specs[0][1]
+            for s_i, sub in enumerate(subs):
                 out.extend(
                     _emit_step_lines(
                         sub, eff_id, registry, derived_map, value_exprs, port_exprs,
                         filter_emitter, helper_funcs, counter, desc_counter, conj_counter,
-                        has_targets, all_matching_info,
+                        has_targets, all_matching_info, var_counter, default_owner, helper_sig_args,
+                        is_last=(s_i == len(subs) - 1),
                     )
                 )
             return out
@@ -1768,13 +1944,14 @@ def _emit_step_lines(
         for idx, (_pidx, sub_steps) in enumerate(option_specs):
             kw = "if" if idx == 0 else "elseif"
             lines.append(f"{kw} op=={idx} then")
-            for sub in sub_steps:
+            for s_i, sub in enumerate(sub_steps):
                 lines.extend(
                     _indent(
                         _emit_step_lines(
                             sub, eff_id, registry, derived_map, value_exprs, port_exprs,
                             filter_emitter, helper_funcs, counter, desc_counter, conj_counter,
-                            has_targets, all_matching_info,
+                            has_targets, all_matching_info, var_counter, default_owner, helper_sig_args,
+                            is_last=(s_i == len(sub_steps) - 1),
                         )
                     )
                 )
@@ -1793,18 +1970,508 @@ def _emit_step_lines(
             f"local g=Duel.GetMatchingGroup({flt},tp,{ls},{lo},nil{extra})",
             "for tc in aux.Next(g) do",
         ]
-        for sub in body_steps:
+        for s_i, sub in enumerate(body_steps):
             lines.extend(
                 _indent(
                     _emit_step_lines(
                         sub, eff_id, registry, derived_map, value_exprs, port_exprs,
                         filter_emitter, helper_funcs, counter, desc_counter, conj_counter,
-                        has_targets, all_matching_info,
+                        has_targets, all_matching_info, var_counter, default_owner, helper_sig_args,
+                        is_last=(s_i == len(body_steps) - 1),
                     )
                 )
             )
         lines.append("end")
         return lines
+
+    if bid == "builtin:loop_for_each_card":
+        var_name = str(params.get("var_name", "tc") or "tc").strip()
+        iter_expr = str(params.get("iter_expr", "aux.Next(g)") or "aux.Next(g)").strip()
+        body_steps = step.get("steps") or (
+            (step["branches"].get("steps") or step["branches"].get("body") or [])
+            if isinstance(step.get("branches"), dict)
+            else []
+        )
+        lines = [f"for {var_name} in {iter_expr} do"]
+        for s_i, sub in enumerate(body_steps):
+            lines.extend(
+                _indent(
+                    _emit_step_lines(
+                        sub, eff_id, registry, derived_map, value_exprs, port_exprs,
+                        filter_emitter, helper_funcs, counter, desc_counter, conj_counter,
+                        has_targets, all_matching_info, var_counter, default_owner, helper_sig_args,
+                        is_last=(s_i == len(body_steps) - 1),
+                    )
+                )
+            )
+        lines.append("end")
+        return lines
+
+    if bid == "builtin:loop_numeric":
+        var_name = str(params.get("var_name", "i") or "i").strip()
+        start_expr = _lua_val(params.get("start_expr", "1"), "1")
+        end_expr = _lua_val(params.get("end_expr", "1"), "1")
+        step_expr = str(params.get("step_expr", "1") or "1").strip()
+        step_part = f",{step_expr}" if step_expr not in ("", "1") else ""
+        body_steps = step.get("steps") or (
+            (step["branches"].get("steps") or step["branches"].get("body") or [])
+            if isinstance(step.get("branches"), dict)
+            else []
+        )
+        lines = [f"for {var_name}={start_expr},{end_expr}{step_part} do"]
+        for s_i, sub in enumerate(body_steps):
+            lines.extend(
+                _indent(
+                    _emit_step_lines(
+                        sub, eff_id, registry, derived_map, value_exprs, port_exprs,
+                        filter_emitter, helper_funcs, counter, desc_counter, conj_counter,
+                        has_targets, all_matching_info, var_counter, default_owner, helper_sig_args,
+                        is_last=(s_i == len(body_steps) - 1),
+                    )
+                )
+            )
+        lines.append("end")
+        return lines
+
+    # --- Universal Dynamic Sub-Effect Builders ---
+    if bid == "builtin:act_apply_card_modifier":
+        v = _next_sub_var(var_counter, "e_mod", params.get("var_name", ""))
+        owner = _lua_val(params.get("owner"), default_owner)
+        create_expr = str(params.get("create_expr", "") or "").strip()
+        head = f"local {v}={create_expr}" if create_expr else f"local {v}=Effect.CreateEffect({owner})"
+        out_l = [head] + _emit_subeffect_setters(v, params, is_clone=bool(create_expr))
+        tgt = _lua_val(params.get("target"), "tc")
+        if bool(params.get("forced", False)):
+            out_l.append(f"{tgt}:RegisterEffect({v},true)")
+        else:
+            out_l.append(f"{tgt}:RegisterEffect({v})")
+        return out_l
+
+    if bid == "builtin:act_apply_field_modifier":
+        v = _next_sub_var(var_counter, "e_fld", params.get("var_name", ""))
+        owner = _lua_val(params.get("owner"), default_owner)
+        create_expr = str(params.get("create_expr", "") or "").strip()
+        head = f"local {v}={create_expr}" if create_expr else f"local {v}=Effect.CreateEffect({owner})"
+        out_l = [head] + _emit_subeffect_setters(v, params, is_clone=bool(create_expr))
+        if params.get("register_mode") == "card":
+            tgt = _lua_val(params.get("register_target"), "c")
+            if bool(params.get("forced", False)):
+                out_l.append(f"{tgt}:RegisterEffect({v},true)")
+            else:
+                out_l.append(f"{tgt}:RegisterEffect({v})")
+        else:
+            pl = _lua_val(params.get("player"), "tp")
+            out_l.append(f"Duel.RegisterEffect({v},{pl})")
+        return out_l
+
+    if bid == "builtin:act_clone_effect_modifier":
+        v = _next_sub_var(var_counter, "e_cl", params.get("var_name", ""))
+        src_v = _lua_val(params.get("source_var"), "e1")
+        out_l = [f"local {v}={src_v}:Clone()"] + _emit_subeffect_setters(v, params, is_clone=True)
+        rmode = str(params.get("register_mode", "card") or "card").strip()
+        tgt = _lua_val(params.get("target"), "tc")
+        if rmode == "duel":
+            out_l.append(f"Duel.RegisterEffect({v},{tgt})")
+        elif rmode == "card_forced":
+            out_l.append(f"{tgt}:RegisterEffect({v},true)")
+        else:
+            out_l.append(f"{tgt}:RegisterEffect({v})")
+        return out_l
+
+    # --- Universal Game Actions ---
+    if bid == "builtin:act_select_cards":
+        mode = str(params.get("mode", "select") or "select").strip()
+        var_name = str(params.get("var_name", "g") or "").strip()
+        is_local = bool(params.get("is_local", True))
+        assign = (f"local {var_name}=" if is_local else f"{var_name}=") if var_name else ""
+        player = _lua_val(params.get("player"), "tp")
+        raw_lp = params.get("loc_player")
+        loc_player = _lua_val(raw_lp, player) if str(raw_lp or "").strip() not in ("", "nil", "None") else player
+        ls = _lua_val(params.get("loc_self"), "LOCATION_DECK")
+        lo = _lua_val(params.get("loc_opp"), "0")
+        mn = _lua_val(params.get("min_count"), "1")
+        mx = _lua_val(params.get("max_count"), "1")
+        ex = _lua_val(params.get("exclude"), "nil")
+        if mode == "first_target":
+            return [f"{assign}Duel.GetFirstTarget()"]
+        if mode == "target_cards":
+            return [f"{assign}Duel.GetTargetCards(e)"]
+        if mode == "field_group":
+            return [f"{assign}Duel.GetFieldGroup({player},{ls},{lo})"]
+        if mode == "overlay_group":
+            return [f"{assign}Duel.GetOverlayGroup({player},{ls},{lo})"]
+        if mode == "label_object":
+            return [f"{assign}e:GetLabelObject()"]
+        flt, _ = filter_emitter.resolve_filter_ref(params, default="aux.TRUE")
+        if "extra_args" in raw_params:
+            ea = _comma_prefix(str(params.get("extra_args", "") or ""))
+        else:
+            ea = filter_emitter.extra_args(flt, helper_sig_args)
+        if mode == "matching_group":
+            return [f"{assign}Duel.GetMatchingGroup({flt},{player},{ls},{lo},{ex}{ea})"]
+        out_l: list[str] = []
+        hint_msg = str(params.get("hint_msg", "") or "").strip()
+        if hint_msg not in ("", "0", "nil", "None"):
+            out_l.append(f"Duel.Hint(HINT_SELECTMSG,{player},{hint_msg})")
+        out_l.append(
+            f"{assign}Duel.SelectMatchingCard({player},{flt},{loc_player},{ls},{lo},{mn},{mx},{ex}{ea})"
+        )
+        return out_l
+
+    if bid == "builtin:act_special_summon_card":
+        tgt = _lua_val(params.get("target"), "tc")
+        st = _lua_val(params.get("sum_type"), "0")
+        sp = _lua_val(params.get("sum_player"), "tp")
+        tp_arg = _lua_val(params.get("target_player"), "tp")
+        ic = _lua_bool(params.get("ignore_cond", False))
+        il = _lua_bool(params.get("ignore_limit", False))
+        pos = _lua_val(params.get("position"), "POS_FACEUP")
+        zone = str(params.get("zone", "0xff") or "0xff").strip()
+        zone_part = f",{zone}" if zone not in ("", "0xff") else ""
+        if bool(params.get("step_only", False)):
+            out_l = [f"Duel.SpecialSummonStep({tgt},{st},{sp},{tp_arg},{ic},{il},{pos}{zone_part})"]
+            if bool(params.get("complete", True)):
+                out_l.append("Duel.SpecialSummonComplete()")
+            return out_l
+        return [f"Duel.SpecialSummon({tgt},{st},{sp},{tp_arg},{ic},{il},{pos}{zone_part})"]
+
+    if bid == "builtin:act_move_cards":
+        act = str(params.get("action", "to_grave") or "to_grave").strip()
+        tgt = _lua_val(params.get("target"), "g")
+        pl = _lua_val(params.get("player"), "nil")
+        pos_seq = _lua_val(params.get("position_or_seq"), "POS_FACEUP")
+        rsn = _lua_val(params.get("reason"), "REASON_EFFECT")
+        confirm = bool(params.get("confirm_to_opponent", False))
+        confirm_pl = _lua_val(params.get("confirm_player"), "1-tp")
+        if act == "to_hand":
+            if confirm:
+                return [
+                    f"if Duel.SendtoHand({tgt},{pl},{rsn})>0 then",
+                    f"\tDuel.ConfirmCards({confirm_pl},{tgt})",
+                    "end",
+                ]
+            return [f"Duel.SendtoHand({tgt},{pl},{rsn})"]
+        if act == "to_deck":
+            return [f"Duel.SendtoDeck({tgt},{pl},{pos_seq},{rsn})"]
+        if act == "banish":
+            return [f"Duel.Remove({tgt},{pos_seq},{rsn})"]
+        if act == "destroy":
+            return [f"Duel.Destroy({tgt},{rsn})"]
+        if act == "release":
+            return [f"Duel.Release({tgt},{rsn})"]
+        return [f"Duel.SendtoGrave({tgt},{rsn})"]
+
+    if bid == "builtin:act_change_position":
+        tgt = _lua_val(params.get("target"), "g")
+        p_atk = _lua_val(params.get("pos_atk"), "POS_FACEUP_DEFENSE")
+        if bool(params.get("short_args", False)):
+            return [f"Duel.ChangePosition({tgt},{p_atk})"]
+        p_fdatk = _lua_val(params.get("pos_facedown_atk"), "POS_FACEDOWN_DEFENSE")
+        p_def = _lua_val(params.get("pos_def"), "POS_FACEUP_ATTACK")
+        p_fddef = _lua_val(params.get("pos_facedown_def"), "POS_FACEDOWN_ATTACK")
+        no_flip = _lua_bool(params.get("no_flip", False))
+        return [f"Duel.ChangePosition({tgt},{p_atk},{p_fdatk},{p_def},{p_fddef},{no_flip})"]
+
+    if bid == "builtin:act_equip_card":
+        pl = _lua_val(params.get("player"), "tp")
+        eqc = _lua_val(params.get("equip_card"), "e:GetHandler()")
+        tgt = _lua_val(params.get("target_monster"), "tc")
+        up = _lua_bool(params.get("up", True))
+        step_f = _lua_bool(params.get("step", False))
+        return [f"Duel.Equip({pl},{eqc},{tgt},{up},{step_f})"]
+
+    if bid == "builtin:act_xyz_overlay":
+        mode = str(params.get("mode", "attach") or "attach").strip()
+        tgt = _lua_val(params.get("target"), "e:GetHandler()")
+        mats = _lua_val(params.get("materials_or_player"), "g")
+        if mode == "detach":
+            mn = _lua_val(params.get("min_count"), "1")
+            mx = _lua_val(params.get("max_count"), "1")
+            rsn = _lua_val(params.get("reason"), "REASON_EFFECT")
+            return [f"{tgt}:RemoveOverlayCard({mats},{mn},{mx},{rsn})"]
+        extra_arg = str(params.get("extra_args", "") or "").strip()
+        ea = _comma_prefix(extra_arg)
+        return [f"Duel.Overlay({tgt},{mats}{ea})"]
+
+    if bid == "builtin:act_place_or_set_card":
+        mode = str(params.get("mode", "move_to_field") or "move_to_field").strip()
+        pl = _lua_val(params.get("player"), "tp")
+        tgt = _lua_val(params.get("target"), "tc")
+        dpl = _lua_val(params.get("dest_player"), "tp")
+        loc = _lua_val(params.get("location"), "LOCATION_SZONE")
+        pos = _lua_val(params.get("position"), "POS_FACEUP")
+        en_seq = _lua_val(params.get("enabled_or_seq"), "true")
+        if mode == "sset":
+            return [f"Duel.SSet({pl},{tgt},{dpl})"]
+        if mode == "move_sequence":
+            return [f"Duel.MoveSequence({tgt},{en_seq})"]
+        extra_arg = _comma_prefix(str(params.get("extra_args", "") or ""))
+        return [f"Duel.MoveToField({tgt},{pl},{dpl},{loc},{pos},{en_seq}{extra_arg})"]
+
+    if bid == "builtin:act_control_op":
+        mode = str(params.get("mode", "take") or "take").strip()
+        tgt = _lua_val(params.get("target"), "tc")
+        tgt2 = _lua_val(params.get("target2"), "tc2")
+        ph = _lua_val(params.get("phase"), "PHASE_END")
+        rc = _lua_val(params.get("reset_count"), "1")
+        zone = _lua_val(params.get("zone"), "0xff")
+        pl = _lua_val(params.get("player"), "tp")
+        if mode == "swap":
+            return [f"Duel.SwapControl({tgt},{tgt2},{ph},{rc})"]
+        return [f"Duel.GetControl({tgt},{pl},{ph},{rc},{zone})"]
+
+    if bid == "builtin:act_discard_or_mill":
+        mode = str(params.get("mode", "discard_hand") or "discard_hand").strip()
+        pl = _lua_val(params.get("player"), "tp")
+        mn = _lua_val(params.get("min_count"), "1")
+        mx = _lua_val(params.get("max_count"), "1")
+        rsn = _lua_val(params.get("reason"), "REASON_EFFECT|REASON_DISCARD")
+        if mode == "mill":
+            return [f"Duel.DiscardDeck({pl},{mn},{rsn})"]
+        ex = _lua_val(params.get("exclude"), "nil")
+        flt, _ = filter_emitter.resolve_filter_ref(params, default="aux.TRUE")
+        if "extra_args" in raw_params:
+            ea = _comma_prefix(str(params.get("extra_args", "") or ""))
+        else:
+            ea = filter_emitter.extra_args(flt, helper_sig_args)
+        return [f"Duel.DiscardHand({pl},{flt},{mn},{mx},{rsn},{ex}{ea})"]
+
+    if bid == "builtin:act_lp_op":
+        mode = str(params.get("mode", "damage") or "damage").strip()
+        pl = _lua_val(params.get("player"), "1-tp")
+        amt = _lua_val(params.get("amount"), "500")
+        rsn = _lua_val(params.get("reason"), "REASON_EFFECT")
+        st_f = _lua_bool(params.get("step", False))
+        if mode == "recover":
+            return [f"Duel.Recover({pl},{amt},{rsn},{st_f})"]
+        if mode == "set_lp":
+            return [f"Duel.SetLP({pl},{amt})"]
+        if mode == "pay_lp":
+            return [f"Duel.PayLPCost({pl},{amt})"]
+        return [f"Duel.Damage({pl},{amt},{rsn},{st_f})"]
+
+    if bid == "builtin:act_counter_op":
+        mode = str(params.get("mode", "add") or "add").strip()
+        tgt = _lua_val(params.get("target"), "e:GetHandler()")
+        ct = _lua_val(params.get("counter_type"), "0x1e00")
+        cnt = _lua_val(params.get("count"), "1")
+        rsn = _lua_val(params.get("reason"), "REASON_EFFECT")
+        pl = _lua_val(params.get("player"), "tp")
+        if mode == "remove":
+            return [f"{tgt}:RemoveCounter({pl},{ct},{cnt},{rsn})"]
+        return [f"{tgt}:AddCounter({ct},{cnt})"]
+
+    if bid == "builtin:act_flag_effect":
+        scope = str(params.get("scope", "card") or "card").strip()
+        mode = str(params.get("mode", "register") or "register").strip()
+        tp_or_c = _lua_val(params.get("target_or_player"), "e:GetHandler()")
+        code = _lua_val(params.get("code"), "id")
+        if mode == "reset":
+            return [f"Duel.ResetFlagEffect({tp_or_c},{code})" if scope == "duel" else f"{tp_or_c}:ResetFlagEffect({code})"]
+        rst = _lua_val(params.get("reset"), "RESET_EVENT|RESETS_STANDARD")
+        prop = _lua_val(params.get("property"), "0")
+        rcnt = _lua_val(params.get("reset_count"), "1")
+        lbl = _lua_val(params.get("label"), "0")
+        lbl_part = f",{lbl}" if lbl not in ("", "0") or "label" in raw_params else ""
+        if scope == "duel":
+            return [f"Duel.RegisterFlagEffect({tp_or_c},{code},{rst},{prop},{rcnt}{lbl_part})"]
+        return [f"{tp_or_c}:RegisterFlagEffect({code},{rst},{prop},{rcnt}{lbl_part})"]
+
+    if bid == "builtin:act_deck_manip":
+        mode = str(params.get("mode", "confirm_decktop") or "confirm_decktop").strip()
+        pl = _lua_val(params.get("player"), "tp")
+        tgt_cnt = _lua_val(params.get("target_or_count"), "1")
+        if mode == "sort_decktop":
+            tpl = _lua_val(params.get("target_player"), pl)
+            return [f"Duel.SortDecktop({pl},{tpl},{tgt_cnt})"]
+        if mode == "shuffle_deck":
+            return [f"Duel.ShuffleDeck({pl})"]
+        if mode == "shuffle_hand":
+            return [f"Duel.ShuffleHand({pl})"]
+        if mode == "shuffle_extra":
+            return [f"Duel.ShuffleExtra({pl})"]
+        if mode == "confirm_cards":
+            return [f"Duel.ConfirmCards({pl},{tgt_cnt})"]
+        return [f"Duel.ConfirmDecktop({pl},{tgt_cnt})"]
+
+    if bid == "builtin:act_random_chance":
+        mode = str(params.get("mode", "toss_coin") or "toss_coin").strip()
+        pl = _lua_val(params.get("player"), "tp")
+        args_expr = str(params.get("args_expr", "") or "").strip()
+        var_name = str(params.get("var_name", "res") or "").strip()
+        is_local = bool(params.get("is_local", True))
+        assign = (f"local {var_name}=" if is_local else f"{var_name}=") if var_name else ""
+        fn_map = {
+            "toss_dice": "Duel.TossDice",
+            "announce_number": "Duel.AnnounceNumber",
+            "announce_race": "Duel.AnnounceRace",
+            "announce_attribute": "Duel.AnnounceAttribute",
+            "announce_card": "Duel.AnnounceCard",
+            "announce_level": "Duel.AnnounceLevel",
+        }
+        fn = fn_map.get(mode, "Duel.TossCoin")
+        args_part = f",{args_expr}" if args_expr else ""
+        return [f"{assign}{fn}({pl}{args_part})"]
+
+    if bid == "builtin:act_create_token":
+        var_name = str(params.get("var_name", "token") or "token").strip()
+        is_local = bool(params.get("is_local", True))
+        assign = f"local {var_name}=" if is_local else f"{var_name}="
+        pl = _lua_val(params.get("player"), "tp")
+        tcode = _lua_val(params.get("token_code"), "990000001")
+        return [f"{assign}Duel.CreateToken({pl},{tcode})"]
+
+    if bid == "builtin:act_negate_op":
+        mode = str(params.get("mode", "activation") or "activation").strip()
+        tgt = _lua_val(params.get("target_expr"), "ev")
+        rst = _lua_val(params.get("reset"), "RESET_TURN_SET")
+        if mode == "attack":
+            return ["Duel.NegateAttack()"]
+        if mode == "effect":
+            return [f"Duel.NegateEffect({tgt})"]
+        if mode == "related_chain":
+            return [f"Duel.NegateRelatedChain({tgt},{rst})"]
+        if mode == "summon":
+            return [f"Duel.NegateSummon({tgt})"]
+        return [f"Duel.NegateActivation({tgt})"]
+
+    if bid == "builtin:act_break_effect":
+        return ["Duel.BreakEffect()"]
+
+    if bid == "builtin:act_ui_hint":
+        htype = _lua_val(params.get("hint_type"), "HINT_SELECTMSG")
+        pl = _lua_val(params.get("player"), "tp")
+        msg = _lua_val(params.get("message_expr"), "HINTMSG_TARGET")
+        if htype == "client_hint":
+            card_ref = _lua_val(params.get("card"), default_owner)
+            p_arg = _lua_val(params.get("player_arg"), "nil")
+            s_flag = _lua_val(params.get("self_flag"), "1")
+            o_flag = _lua_val(params.get("opp_flag"), "0")
+            rst = _lua_val(params.get("reset"), "nil")
+            return [f"aux.RegisterClientHint({card_ref},{p_arg},{pl},{s_flag},{o_flag},{msg},{rst})"]
+        return [f"Duel.Hint({htype},{pl},{msg})"]
+
+    if bid == "builtin:act_set_effect_label":
+        mode = str(params.get("mode", "set_label") or "set_label").strip()
+        tgt = _lua_val(params.get("target"), "e")
+        val_expr = _lua_val(params.get("value_expr"), "0")
+        m_map = {
+            "set_label_object": "SetLabelObject",
+            "set_card_target": "SetCardTarget",
+            "cancel_card_target": "CancelCardTarget",
+        }
+        method = m_map.get(mode, "SetLabel")
+        return [f"{tgt}:{method}({val_expr})"]
+
+    if bid == "builtin:act_guard_return":
+        cond_expr = str(params.get("condition_expr", "false") or "false").strip()
+        ret_expr = str(params.get("return_expr", "") or "").strip()
+        neg = bool(params.get("negated", False))
+        ret_part = f" {ret_expr}" if ret_expr else ""
+        if cond_expr == "true" and not neg:
+            if is_last:
+                return [f"return{ret_part}"]
+            return [f"do return{ret_part} end"]
+        if neg:
+            return [f"if not ({cond_expr}) then return{ret_part} end"]
+        return [f"if {cond_expr} then return{ret_part} end"]
+
+    if bid == "builtin:act_bind_value":
+        var_name = str(params.get("var_name", "val") or "val").strip()
+        val_expr = str(params.get("value_expr", "") or "").strip()
+        is_local = bool(params.get("is_local", True))
+        if not val_expr and is_local:
+            return [f"local {var_name}"]
+        prefix = "local " if is_local else ""
+        return [f"{prefix}{var_name}={val_expr or '0'}"]
+
+    if bid == "builtin:act_group_op":
+        op = str(params.get("op", "AddCard") or "AddCard").strip()
+        tgt = _lua_val(params.get("target"), "g")
+        arg_expr = str(params.get("arg_expr", "") or "").strip()
+        if op in ("GetFirst", "GetNext", "DeleteGroup", "KeepAlive", "Clear") or not arg_expr:
+            return [f"{tgt}:{op}()"]
+        return [f"{tgt}:{op}({arg_expr})"]
+
+    if bid == "builtin:target_operation_info":
+        poss = bool(params.get("possible", False))
+        cidx = _lua_val(params.get("chain_index"), "0")
+        cat = _lua_val(params.get("category"), "CATEGORY_DESTROY")
+        tgs = _lua_val(params.get("targets_expr"), "g")
+        cnt = _lua_val(params.get("count_expr"), "#g")
+        pl = _lua_val(params.get("player_expr"), "0")
+        loc = _lua_val(params.get("location_expr"), "0")
+        fn_oi = "Duel.SetPossibleOperationInfo" if poss else "Duel.SetOperationInfo"
+        return [f"{fn_oi}({cidx},{cat},{tgs},{cnt},{pl},{loc})"]
+
+    if bid == "builtin:target_player_param":
+        mode = str(params.get("mode", "target_player") or "target_player").strip()
+        val_e = _lua_val(params.get("value_expr"), "tp")
+        return [f"Duel.SetTargetParam({val_e})" if mode == "target_param" else f"Duel.SetTargetPlayer({val_e})"]
+
+    if bid == "builtin:target_chain_limit":
+        lim_e = _lua_val(params.get("limit_expr"), "aux.FALSE")
+        till = bool(params.get("till_chain_end", False))
+        return [f"Duel.SetChainLimitTillChainEnd({lim_e})" if till else f"Duel.SetChainLimit({lim_e})"]
+
+    if bid == "builtin:target_check_requirement":
+        chkc_e = str(params.get("chkc_expr", "") or "").strip()
+        chk0_e = str(params.get("check_expr", "") or "").strip()
+        out_r: list[str] = []
+        if chkc_e not in ("", "nil", "None"):
+            out_r.append(f"if chkc then return {chkc_e} end")
+        if chk0_e not in ("", "nil", "None"):
+            out_r.append(f"if chk==0 then return {chk0_e} end")
+        return out_r
+
+    if bid == "builtin:target_select_cards":
+        chkc_e = str(params.get("chkc_expr", "") or "").strip()
+        chk0_e = str(params.get("chk0_expr", "") or "").strip()
+        pl = _lua_val(params.get("player"), "tp")
+        raw_lp = params.get("loc_player")
+        loc_pl = _lua_val(raw_lp, pl) if str(raw_lp or "").strip() not in ("", "nil", "None") else pl
+        ls = _lua_val(params.get("loc_self"), "0")
+        lo = _lua_val(params.get("loc_opp"), "LOCATION_ONFIELD")
+        mn = _lua_val(params.get("min_count"), "1")
+        mx = _lua_val(params.get("max_count"), "1")
+        ex = _lua_val(params.get("exclude"), "nil")
+        hmsg = str(params.get("hint_msg", "") or "").strip()
+        vname = str(params.get("var_name", "g") or "").strip()
+        is_loc = bool(params.get("is_local", True))
+        assign = (f"local {vname}=" if is_loc else f"{vname}=") if vname else ""
+        flt, _ = filter_emitter.resolve_filter_ref(params, default="aux.TRUE")
+        ea = _comma_prefix(str(params.get("extra_args", "") or "")) if "extra_args" in raw_params else filter_emitter.extra_args(flt, helper_sig_args)
+        out_ts: list[str] = []
+        if chkc_e not in ("", "nil", "None"):
+            out_ts.append(f"if chkc then return {chkc_e} end")
+        if chk0_e not in ("", "nil", "None"):
+            if "IsExistingTarget" in chk0_e:
+                out_ts.append(f"if chk==0 then return {chk0_e} end")
+            elif chk0_e == "true":
+                out_ts.append(f"if chk==0 then return Duel.IsExistingTarget({flt},{loc_pl},{ls},{lo},{mn},{ex}{ea}) end")
+            else:
+                out_ts.append(f"if chk==0 then return {chk0_e} and Duel.IsExistingTarget({flt},{loc_pl},{ls},{lo},{mn},{ex}{ea}) end")
+        if hmsg not in ("", "0", "nil", "None"):
+            out_ts.append(f"Duel.Hint(HINT_SELECTMSG,{pl},{hmsg})")
+        out_ts.append(f"{assign}Duel.SelectTarget({pl},{flt},{loc_pl},{ls},{lo},{mn},{mx},{ex}{ea})")
+        return out_ts
+
+    if bid == "builtin:proc_revive_limit":
+        return ["c:EnableReviveLimit()"]
+
+    if bid == "builtin:proc_card_property":
+        method = str(params.get("method", "AddMustBeRitualSummoned") or "AddMustBeRitualSummoned").strip()
+        args_expr = str(params.get("args_expr", "") or "").strip()
+        return [f"c:{method}({args_expr})"]
+
+    if bid == "builtin:proc_helper_call":
+        hcall = str(params.get("helper_call", "aux.AddEquipProcedure") or "aux.AddEquipProcedure").strip()
+        if bool(params.get("is_ref", False)):
+            return [hcall]
+        args_expr = str(params.get("args_expr", "") or "").strip()
+        if args_expr.startswith("{") and args_expr.endswith("}") and bool(params.get("brace_call", False)):
+            return [f"{hcall}{args_expr}"]
+        return [f"{hcall}({args_expr})"]
 
     if blk and blk.lua_template:
         return _format_lua_template(blk.lua_template, params).splitlines()
@@ -2259,6 +2926,45 @@ def _emit_modifier_effect(
     return out
 
 
+def _is_balanced_callable_expr(expr: str, prefixes: tuple[str, ...] | None = None) -> bool:
+    """Return True if expr is a dotted identifier ref (`aux.RemainFieldCost`) or single balanced call (`Fusion.SummonEffTG(...)`)."""
+    s = expr.strip()
+    if not s:
+        return False
+    if re.fullmatch(r"[a-zA-Z_]\w*(?:\.[a-zA-Z_]\w*)+", s):
+        return prefixes is None or s.startswith(prefixes)
+    m = re.match(r"^([a-zA-Z_]\w*(?:\.[a-zA-Z_]\w*)+)\(", s)
+    if not m or (prefixes is not None and not m.group(1).startswith(prefixes)):
+        return False
+    depth = 0
+    for idx in range(m.end() - 1, len(s)):
+        ch = s[idx]
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return idx == len(s) - 1
+    return False
+
+
+def _render_direct_setter_expr(step: dict[str, Any], raw_prefixes: tuple[str, ...]) -> str:
+    """If step represents a direct callable/factory ref (`proc_helper_call` or matching `raw_lua`), return its Lua expression."""
+    bid = _norm_bid(step["block_id"])
+    params = step.get("params", {}) or {}
+    if bid == "builtin:proc_helper_call" and bool(params.get("as_setter_expr", False)):
+        hcall = str(params.get("helper_call", "") or "").strip()
+        if hcall:
+            if bool(params.get("is_ref", False)):
+                return hcall
+            return f"{hcall}({str(params.get('args_expr', '') or '').strip()})"
+    if bid == "builtin:raw_lua":
+        code = str(params.get("code", "") or "").strip()
+        if _is_balanced_callable_expr(code, raw_prefixes):
+            return code
+    return ""
+
+
 def compile_program_to_lua(
     program: dict[str, Any] | VisualCardProgram,
     block_registry: BlockRegistry | None = None,
@@ -2328,18 +3034,12 @@ def compile_program_to_lua(
             if eff.raw_lua.strip() and not eff.operations:
                 init_body.extend(eff.raw_lua.strip().splitlines())
                 continue
-            if eff.operations and all(
-                _norm_bid(op["block_id"]) in (
-                    {"builtin:raw_lua", "builtin:psct_fallback"}
-                    | _STANDALONE_PROC_BLOCKS
-                    | _MODIFIER_EFFECT_BLOCKS
-                )
-                or (
-                    (_rblk := _resolve_block(op["block_id"], registry, derived_map)) is not None
-                    and _rblk.category in ("custom_mechanic", "modifier")
-                    and _norm_bid(op["block_id"]) not in _OPT_META_BLOCKS
-                )
-                for op in eff.operations
+            if (
+                eff.operations
+                and not eff.conditions
+                and not eff.costs
+                and not eff.targets
+                and not any(_norm_bid(op["block_id"]) in _TRIGGER_FRAME_BLOCKS for op in eff.operations)
             ):
                 is_card_level_only = True
         elif eff.category == "continuous" and eff.operations and all(
@@ -2349,6 +3049,9 @@ def compile_program_to_lua(
             is_card_level_only = True
 
         if is_card_level_only:
+            init_var_counter = [0]
+            init_filter_counter = [0]
+            init_desc_counter = [1]
             for op_i, op in enumerate(eff.operations):
                 op_bid = _norm_bid(op["block_id"])
                 op_blk = _resolve_block(op["block_id"], registry, derived_map)
@@ -2509,9 +3212,28 @@ def compile_program_to_lua(
                             value_exprs, port_exprs, filter_emitter, extra_funcs,
                         )
                     )
-                elif op_blk and op_blk.lua_template:
-                    rendered = _format_lua_template(op_blk.lua_template, op_params)
-                    init_body.extend(rendered.splitlines())
+                else:
+                    init_body.extend(
+                        _emit_step_lines(
+                            op,
+                            sub_eid,
+                            registry,
+                            derived_map,
+                            value_exprs,
+                            port_exprs,
+                            filter_emitter,
+                            extra_funcs,
+                            init_filter_counter,
+                            init_desc_counter,
+                            conj_counter,
+                            False,
+                            None,
+                            var_counter=init_var_counter,
+                            default_owner="c",
+                            helper_sig_args=helper_sig_args,
+                            is_last=(op_i == len(eff.operations) - 1),
+                        )
+                    )
             continue
 
         if eff.raw_lua.strip() and not (
@@ -2798,7 +3520,7 @@ def compile_program_to_lua(
                 opd_flag = True
 
         has_target_step = any(
-            _norm_bid(st["block_id"]) in _TARGET_SELECT_BLOCKS
+            _norm_bid(st["block_id"]) in (_TARGET_SELECT_BLOCKS | {"builtin:target_select_cards"})
             for st in eff.targets
         )
         if has_target_step and "EFFECT_FLAG_CARD_TARGET" not in props:
@@ -2857,175 +3579,321 @@ def compile_program_to_lua(
 
         # Cost function
         if eff.costs:
-            cost_fn = f"s.{eid}_cost"
-            init_body.append(f"{eid}:SetCost({cost_fn})")
-            chk0_parts: list[str] = []
-            pay_lines: list[str] = []
-            for cstep in eff.costs:
-                cbid = _norm_bid(cstep["block_id"])
-                cblk = _resolve_block(cstep["block_id"], registry, derived_map)
-                cparams = _step_params(cstep, cblk, port_exprs)
-                if cbid == "builtin:psct_fallback":
-                    pay_lines.append(_psct_fallback_comment(cparams))
-                elif cbid in ("builtin:cost_pay_lp", "builtin:cost_pay_fixed_lp"):
-                    amt = cparams.get("amount", 1000)
-                    chk0_parts.append(f"Duel.CheckLPCost(tp,{amt})")
-                    pay_lines.append(f"Duel.PayLPCost(tp,{amt})")
-                elif cbid == "builtin:cost_pay_half_lp":
-                    chk0_parts.append("true")
-                    pay_lines.append("Duel.PayLPCost(tp,math.floor(Duel.GetLP(tp)/2))")
-                elif cbid == "builtin:cost_discard":
-                    cnt = cparams.get("count", 1)
-                    chk0_parts.append(
-                        f"Duel.IsExistingMatchingCard(Card.IsDiscardable,tp,LOCATION_HAND,0,{cnt},e:GetHandler())"
-                    )
-                    pay_lines.append(
-                        f"Duel.DiscardHand(tp,Card.IsDiscardable,{cnt},{cnt},REASON_COST|REASON_DISCARD)"
-                    )
-                elif cbid == "builtin:cost_discard_exact":
-                    cnt = cparams.get("count", 1)
-                    flt, takes_tp = filter_emitter.resolve_filter_ref(cparams, default="Card.IsDiscardable")
-                    extra = ",tp" if takes_tp else ""
-                    chk0_parts.append(
-                        f"Duel.IsExistingMatchingCard({flt},tp,LOCATION_HAND,0,{cnt},e:GetHandler(){extra})"
-                    )
-                    pay_lines.append(
-                        f"Duel.DiscardHand(tp,{flt},{cnt},{cnt},REASON_COST|REASON_DISCARD{extra})"
-                    )
-                elif cbid == "builtin:cost_mill_deck":
-                    cnt = cparams.get("count", 1)
-                    chk0_parts.append(f"Duel.IsPlayerCanDiscardDeckAsCost(tp,{cnt})")
-                    pay_lines.append(f"Duel.DiscardDeck(tp,{cnt},REASON_COST)")
-                elif cbid == "builtin:cost_tribute_self":
-                    chk0_parts.append("e:GetHandler():IsReleasable()")
-                    pay_lines.append("Duel.Release(e:GetHandler(),REASON_COST)")
-                elif cbid == "builtin:cost_tribute_monster":
-                    cnt = cparams.get("count", 1)
-                    flt, takes_tp = filter_emitter.resolve_filter_ref(cparams, default="Card.IsReleasable")
-                    extra = ",tp" if takes_tp else ""
-                    chk0_parts.append(f"Duel.IsExistingMatchingCard({flt},tp,LOCATION_MZONE,0,{cnt},nil{extra})")
-                    pay_lines.extend(
-                        [
-                            "Duel.Hint(HINT_SELECTMSG,tp,HINTMSG_RELEASE)",
-                            f"local g=Duel.SelectMatchingCard(tp,{flt},tp,LOCATION_MZONE,0,{cnt},{cnt},nil{extra})",
-                            "Duel.Release(g,REASON_COST)",
-                        ]
-                    )
-                elif cbid == "builtin:cost_tribute_other":
-                    cnt = cparams.get("count", 1)
-                    flt, takes_tp = filter_emitter.resolve_filter_ref(cparams, default="Card.IsReleasable")
-                    extra = ",tp" if takes_tp else ""
-                    chk0_parts.append(
-                        f"Duel.IsExistingMatchingCard({flt},tp,LOCATION_MZONE,0,{cnt},e:GetHandler(){extra})"
-                    )
-                    pay_lines.extend(
-                        [
-                            "Duel.Hint(HINT_SELECTMSG,tp,HINTMSG_RELEASE)",
-                            f"local g=Duel.SelectMatchingCard(tp,{flt},tp,LOCATION_MZONE,0,{cnt},{cnt},e:GetHandler(){extra})",
-                            "Duel.Release(g,REASON_COST)",
-                        ]
-                    )
-                elif cbid == "builtin:cost_banish_self":
-                    chk0_parts.append("e:GetHandler():IsAbleToRemoveAsCost()")
-                    pay_lines.append("Duel.Remove(e:GetHandler(),POS_FACEUP,REASON_COST)")
-                elif cbid == "builtin:cost_banish_gy":
-                    cnt = cparams.get("count", 1)
-                    flt, takes_tp = filter_emitter.resolve_filter_ref(cparams, default="Card.IsAbleToRemoveAsCost")
-                    extra = ",tp" if takes_tp else ""
-                    chk0_parts.append(f"Duel.IsExistingMatchingCard({flt},tp,LOCATION_GRAVE,0,{cnt},nil{extra})")
-                    pay_lines.extend(
-                        [
-                            "Duel.Hint(HINT_SELECTMSG,tp,HINTMSG_REMOVE)",
-                            f"local g=Duel.SelectMatchingCard(tp,{flt},tp,LOCATION_GRAVE,0,{cnt},{cnt},nil{extra})",
-                            "Duel.Remove(g,POS_FACEUP,REASON_COST)",
-                        ]
-                    )
-                elif cbid == "builtin:cost_banish_hand_or_gy":
-                    cnt = cparams.get("count", 1)
-                    loc = cparams.get("location", "LOCATION_HAND|LOCATION_GRAVE")
-                    flt, takes_tp = filter_emitter.resolve_filter_ref(cparams, default="Card.IsAbleToRemoveAsCost")
-                    extra = ",tp" if takes_tp else ""
-                    chk0_parts.append(f"Duel.IsExistingMatchingCard({flt},tp,{loc},0,{cnt},nil{extra})")
-                    pay_lines.extend(
-                        [
-                            "Duel.Hint(HINT_SELECTMSG,tp,HINTMSG_REMOVE)",
-                            f"local g=Duel.SelectMatchingCard(tp,{flt},tp,{loc},0,{cnt},{cnt},nil{extra})",
-                            "Duel.Remove(g,POS_FACEUP,REASON_COST)",
-                        ]
-                    )
-                elif cbid == "builtin:cost_detach_xyz":
-                    cnt = cparams.get("count", 1)
-                    chk0_parts.append(f"e:GetHandler():CheckRemoveOverlayCard(tp,{cnt},REASON_COST)")
-                    pay_lines.append(f"e:GetHandler():RemoveOverlayCard(tp,{cnt},{cnt},REASON_COST)")
-                elif cbid == "builtin:cost_remove_counter":
-                    cid = cparams.get("counter_id", "0x1e00")
-                    cnt = cparams.get("count", 1)
-                    if cparams.get("from_field"):
-                        chk0_parts.append(f"Duel.IsCanRemoveCounter(tp,1,1,{cid},{cnt},REASON_COST)")
-                        pay_lines.append(f"Duel.RemoveCounter(tp,1,1,{cid},{cnt},REASON_COST)")
-                    else:
-                        chk0_parts.append(f"e:GetHandler():IsCanRemoveCounter(tp,{cid},{cnt},REASON_COST)")
-                        pay_lines.append(f"e:GetHandler():RemoveCounter(tp,{cid},{cnt},REASON_COST)")
-                elif cbid == "builtin:cost_reveal_hand":
-                    cnt = cparams.get("count", 1)
-                    flt, takes_tp = filter_emitter.resolve_filter_ref(cparams, default="aux.NOT(Card.IsPublic)")
-                    extra = ",tp" if takes_tp else ""
-                    chk0_parts.append(f"Duel.IsExistingMatchingCard({flt},tp,LOCATION_HAND,0,{cnt},nil{extra})")
-                    pay_lines.extend(
-                        [
-                            "Duel.Hint(HINT_SELECTMSG,tp,HINTMSG_CONFIRM)",
-                            f"local g=Duel.SelectMatchingCard(tp,{flt},tp,LOCATION_HAND,0,{cnt},{cnt},nil{extra})",
-                            "Duel.ConfirmCards(1-tp,g)",
-                            "Duel.ShuffleHand(tp)",
-                        ]
-                    )
-                elif cbid == "builtin:cost_send_field_to_gy":
-                    cnt = cparams.get("count", 1)
-                    flt, _ = filter_emitter.resolve_filter_ref(cparams, default="Card.IsAbleToGraveAsCost")
-                    extra = filter_emitter.extra_args(flt)
-                    chk0_parts.append(f"Duel.IsExistingMatchingCard({flt},tp,LOCATION_ONFIELD,0,{cnt},nil{extra})")
-                    pay_lines.extend(
-                        [
-                            "Duel.Hint(HINT_SELECTMSG,tp,HINTMSG_TOGRAVE)",
-                            f"local g=Duel.SelectMatchingCard(tp,{flt},tp,LOCATION_ONFIELD,0,{cnt},{cnt},nil{extra})",
-                            "Duel.SendtoGrave(g,REASON_COST)",
-                        ]
-                    )
-                elif cbid == "builtin:cost_discard_self":
-                    chk0_parts.append("e:GetHandler():IsDiscardable()")
-                    pay_lines.append("Duel.SendtoGrave(e:GetHandler(),REASON_COST|REASON_DISCARD)")
-                elif cbid == "builtin:cost_send_self_to_gy":
-                    chk0_parts.append("e:GetHandler():IsAbleToGraveAsCost()")
-                    pay_lines.append("Duel.SendtoGrave(e:GetHandler(),REASON_COST)")
-                elif cbid == "builtin:cost_tribute_linked_monster":
-                    cnt = cparams.get("count", 1)
-                    flt, _ = filter_emitter.resolve_filter_ref(cparams, default="aux.TRUE")
-                    chk0_parts.append(
-                        f"Duel.CheckReleaseGroupCost(tp,function(mc,g) return g:IsContains(mc) and not mc:IsStatus(STATUS_BATTLE_DESTROYED) and ({flt})(mc) end,{cnt},false,nil,nil,e:GetHandler():GetLinkedGroup())"
-                    )
-                    pay_lines.extend(
-                        [
-                            "local lg=e:GetHandler():GetLinkedGroup()",
-                            f"local g=Duel.SelectReleaseGroupCost(tp,function(mc,g) return g:IsContains(mc) and not mc:IsStatus(STATUS_BATTLE_DESTROYED) and ({flt})(mc) end,{cnt},{cnt},false,nil,nil,lg)",
-                            "Duel.Release(g,REASON_COST)",
-                        ]
-                    )
-                elif cbid == "builtin:raw_lua":
-                    raw_c = str(cparams.get("code", "")).strip()
-                    if raw_c:
-                        pay_lines.extend(raw_c.splitlines())
-                elif cblk and cblk.lua_template:
-                    pay_lines.extend(_format_lua_template(cblk.lua_template, cparams).splitlines())
-            if pay_lines and all("chk==0" not in ln for ln in pay_lines):
-                chk_expr = " and ".join(chk0_parts) if chk0_parts else "true"
-                cost_body = [f"if chk==0 then return {chk_expr} end"] + pay_lines
-            else:
-                cost_body = pay_lines or ["if chk==0 then return true end"]
-            extra_funcs.append(
-                f"function {cost_fn}(e,tp,eg,ep,ev,re,r,rp,chk)\n"
-                + "\n".join(_indent(cost_body))
-                + "\nend"
+            direct_cost = (
+                _render_direct_setter_expr(eff.costs[0], ("Cost.", "aux.", "s."))
+                if len(eff.costs) == 1
+                else ""
             )
+            if direct_cost:
+                init_body.append(f"{eid}:SetCost({direct_cost})")
+            else:
+                cost_fn = f"s.{eid}_cost"
+                init_body.append(f"{eid}:SetCost({cost_fn})")
+                chk0_parts: list[str] = []
+                implicit_pay_lines: list[str] = []
+                pay_lines: list[str] = []
+                cost_var_counter = [0]
+                cost_filter_counter = [0]
+                cost_desc_counter = [1]
+                for c_i, cstep in enumerate(eff.costs):
+                    cbid = _norm_bid(cstep["block_id"])
+                    cblk = _resolve_block(cstep["block_id"], registry, derived_map)
+                    cparams = _step_params(cstep, cblk, port_exprs)
+                    craw = cstep.get("params", {}) or {}
+                    if cbid == "builtin:psct_fallback":
+                        pay_lines.append(_psct_fallback_comment(cparams))
+                    elif cbid in ("builtin:cost_pay_lp", "builtin:cost_pay_fixed_lp"):
+                        amt = cparams.get("amount", 1000)
+                        chk0_parts.append(f"Duel.CheckLPCost(tp,{amt})")
+                        implicit_pay_lines.append(f"Duel.PayLPCost(tp,{amt})")
+                    elif cbid == "builtin:cost_pay_half_lp":
+                        chk0_parts.append("true")
+                        implicit_pay_lines.append("Duel.PayLPCost(tp,math.floor(Duel.GetLP(tp)/2))")
+                    elif cbid == "builtin:cost_discard":
+                        cnt = cparams.get("count", 1)
+                        chk0_parts.append(
+                            f"Duel.IsExistingMatchingCard(Card.IsDiscardable,tp,LOCATION_HAND,0,{cnt},e:GetHandler())"
+                        )
+                        implicit_pay_lines.append(
+                            f"Duel.DiscardHand(tp,Card.IsDiscardable,{cnt},{cnt},REASON_COST|REASON_DISCARD)"
+                        )
+                    elif cbid == "builtin:cost_discard_exact":
+                        cnt = cparams.get("count", 1)
+                        flt, takes_tp = filter_emitter.resolve_filter_ref(cparams, default="Card.IsDiscardable")
+                        extra = ",tp" if takes_tp else ""
+                        chk0_parts.append(
+                            f"Duel.IsExistingMatchingCard({flt},tp,LOCATION_HAND,0,{cnt},e:GetHandler(){extra})"
+                        )
+                        implicit_pay_lines.append(
+                            f"Duel.DiscardHand(tp,{flt},{cnt},{cnt},REASON_COST|REASON_DISCARD{extra})"
+                        )
+                    elif cbid == "builtin:cost_mill_deck":
+                        cnt = cparams.get("count", 1)
+                        chk0_parts.append(f"Duel.IsPlayerCanDiscardDeckAsCost(tp,{cnt})")
+                        implicit_pay_lines.append(f"Duel.DiscardDeck(tp,{cnt},REASON_COST)")
+                    elif cbid == "builtin:cost_tribute_self":
+                        chk0_parts.append("e:GetHandler():IsReleasable()")
+                        implicit_pay_lines.append("Duel.Release(e:GetHandler(),REASON_COST)")
+                    elif cbid == "builtin:cost_tribute_monster":
+                        cnt = cparams.get("count", 1)
+                        flt, takes_tp = filter_emitter.resolve_filter_ref(cparams, default="Card.IsReleasable")
+                        extra = ",tp" if takes_tp else ""
+                        chk0_parts.append(f"Duel.IsExistingMatchingCard({flt},tp,LOCATION_MZONE,0,{cnt},nil{extra})")
+                        implicit_pay_lines.extend(
+                            [
+                                "Duel.Hint(HINT_SELECTMSG,tp,HINTMSG_RELEASE)",
+                                f"local g=Duel.SelectMatchingCard(tp,{flt},tp,LOCATION_MZONE,0,{cnt},{cnt},nil{extra})",
+                                "Duel.Release(g,REASON_COST)",
+                            ]
+                        )
+                    elif cbid == "builtin:cost_tribute_other":
+                        cnt = cparams.get("count", 1)
+                        flt, takes_tp = filter_emitter.resolve_filter_ref(cparams, default="Card.IsReleasable")
+                        extra = ",tp" if takes_tp else ""
+                        chk0_parts.append(
+                            f"Duel.IsExistingMatchingCard({flt},tp,LOCATION_MZONE,0,{cnt},e:GetHandler(){extra})"
+                        )
+                        implicit_pay_lines.extend(
+                            [
+                                "Duel.Hint(HINT_SELECTMSG,tp,HINTMSG_RELEASE)",
+                                f"local g=Duel.SelectMatchingCard(tp,{flt},tp,LOCATION_MZONE,0,{cnt},{cnt},e:GetHandler(){extra})",
+                                "Duel.Release(g,REASON_COST)",
+                            ]
+                        )
+                    elif cbid == "builtin:cost_banish_self":
+                        chk0_parts.append("e:GetHandler():IsAbleToRemoveAsCost()")
+                        implicit_pay_lines.append("Duel.Remove(e:GetHandler(),POS_FACEUP,REASON_COST)")
+                    elif cbid == "builtin:cost_banish_gy":
+                        cnt = cparams.get("count", 1)
+                        flt, takes_tp = filter_emitter.resolve_filter_ref(cparams, default="Card.IsAbleToRemoveAsCost")
+                        extra = ",tp" if takes_tp else ""
+                        chk0_parts.append(f"Duel.IsExistingMatchingCard({flt},tp,LOCATION_GRAVE,0,{cnt},nil{extra})")
+                        implicit_pay_lines.extend(
+                            [
+                                "Duel.Hint(HINT_SELECTMSG,tp,HINTMSG_REMOVE)",
+                                f"local g=Duel.SelectMatchingCard(tp,{flt},tp,LOCATION_GRAVE,0,{cnt},{cnt},nil{extra})",
+                                "Duel.Remove(g,POS_FACEUP,REASON_COST)",
+                            ]
+                        )
+                    elif cbid == "builtin:cost_banish_hand_or_gy":
+                        cnt = cparams.get("count", 1)
+                        loc = cparams.get("location", "LOCATION_HAND|LOCATION_GRAVE")
+                        flt, takes_tp = filter_emitter.resolve_filter_ref(cparams, default="Card.IsAbleToRemoveAsCost")
+                        extra = ",tp" if takes_tp else ""
+                        chk0_parts.append(f"Duel.IsExistingMatchingCard({flt},tp,{loc},0,{cnt},nil{extra})")
+                        implicit_pay_lines.extend(
+                            [
+                                "Duel.Hint(HINT_SELECTMSG,tp,HINTMSG_REMOVE)",
+                                f"local g=Duel.SelectMatchingCard(tp,{flt},tp,{loc},0,{cnt},{cnt},nil{extra})",
+                                "Duel.Remove(g,POS_FACEUP,REASON_COST)",
+                            ]
+                        )
+                    elif cbid == "builtin:cost_detach_xyz":
+                        cnt = cparams.get("count", 1)
+                        chk0_parts.append(f"e:GetHandler():CheckRemoveOverlayCard(tp,{cnt},REASON_COST)")
+                        implicit_pay_lines.append(f"e:GetHandler():RemoveOverlayCard(tp,{cnt},{cnt},REASON_COST)")
+                    elif cbid == "builtin:cost_remove_counter":
+                        cid = cparams.get("counter_id", "0x1e00")
+                        cnt = cparams.get("count", 1)
+                        if cparams.get("from_field"):
+                            chk0_parts.append(f"Duel.IsCanRemoveCounter(tp,1,1,{cid},{cnt},REASON_COST)")
+                            implicit_pay_lines.append(f"Duel.RemoveCounter(tp,1,1,{cid},{cnt},REASON_COST)")
+                        else:
+                            chk0_parts.append(f"e:GetHandler():IsCanRemoveCounter(tp,{cid},{cnt},REASON_COST)")
+                            implicit_pay_lines.append(f"e:GetHandler():RemoveCounter(tp,{cid},{cnt},REASON_COST)")
+                    elif cbid == "builtin:cost_reveal_hand":
+                        cnt = cparams.get("count", 1)
+                        flt, takes_tp = filter_emitter.resolve_filter_ref(cparams, default="aux.NOT(Card.IsPublic)")
+                        extra = ",tp" if takes_tp else ""
+                        chk0_parts.append(f"Duel.IsExistingMatchingCard({flt},tp,LOCATION_HAND,0,{cnt},nil{extra})")
+                        implicit_pay_lines.extend(
+                            [
+                                "Duel.Hint(HINT_SELECTMSG,tp,HINTMSG_CONFIRM)",
+                                f"local g=Duel.SelectMatchingCard(tp,{flt},tp,LOCATION_HAND,0,{cnt},{cnt},nil{extra})",
+                                "Duel.ConfirmCards(1-tp,g)",
+                                "Duel.ShuffleHand(tp)",
+                            ]
+                        )
+                    elif cbid == "builtin:cost_send_field_to_gy":
+                        cnt = cparams.get("count", 1)
+                        flt, _ = filter_emitter.resolve_filter_ref(cparams, default="Card.IsAbleToGraveAsCost")
+                        extra = filter_emitter.extra_args(flt)
+                        chk0_parts.append(f"Duel.IsExistingMatchingCard({flt},tp,LOCATION_ONFIELD,0,{cnt},nil{extra})")
+                        implicit_pay_lines.extend(
+                            [
+                                "Duel.Hint(HINT_SELECTMSG,tp,HINTMSG_TOGRAVE)",
+                                f"local g=Duel.SelectMatchingCard(tp,{flt},tp,LOCATION_ONFIELD,0,{cnt},{cnt},nil{extra})",
+                                "Duel.SendtoGrave(g,REASON_COST)",
+                            ]
+                        )
+                    elif cbid == "builtin:cost_discard_self":
+                        chk0_parts.append("e:GetHandler():IsDiscardable()")
+                        implicit_pay_lines.append("Duel.SendtoGrave(e:GetHandler(),REASON_COST|REASON_DISCARD)")
+                    elif cbid == "builtin:cost_send_self_to_gy":
+                        chk0_parts.append("e:GetHandler():IsAbleToGraveAsCost()")
+                        implicit_pay_lines.append("Duel.SendtoGrave(e:GetHandler(),REASON_COST)")
+                    elif cbid == "builtin:cost_tribute_linked_monster":
+                        cnt = cparams.get("count", 1)
+                        flt, _ = filter_emitter.resolve_filter_ref(cparams, default="aux.TRUE")
+                        chk0_parts.append(
+                            f"Duel.CheckReleaseGroupCost(tp,function(mc,g) return g:IsContains(mc) and not mc:IsStatus(STATUS_BATTLE_DESTROYED) and ({flt})(mc) end,{cnt},false,nil,nil,e:GetHandler():GetLinkedGroup())"
+                        )
+                        implicit_pay_lines.extend(
+                            [
+                                "local lg=e:GetHandler():GetLinkedGroup()",
+                                f"local g=Duel.SelectReleaseGroupCost(tp,function(mc,g) return g:IsContains(mc) and not mc:IsStatus(STATUS_BATTLE_DESTROYED) and ({flt})(mc) end,{cnt},{cnt},false,nil,nil,lg)",
+                                "Duel.Release(g,REASON_COST)",
+                            ]
+                        )
+                    elif cbid == "builtin:cost_check_and_pay":
+                        chk0 = str(cparams.get("chk0_expr", "") or "").strip()
+                        if chk0 not in ("", "__NONE__") and not any("chk==0" in ln for ln in pay_lines):
+                            pay_lines.append(f"if chk==0 then return {chk0} end")
+                        akind = str(cparams.get("action_kind", "pay_lp") or "pay_lp").strip()
+                        if akind != "none":
+                            pl = _lua_val(cparams.get("player"), "tp")
+                            tex = _lua_val(cparams.get("target_expr"), "nil")
+                            ls = _lua_val(cparams.get("loc_self"), "LOCATION_HAND")
+                            lo = _lua_val(cparams.get("loc_opp"), "0")
+                            mn = _lua_val(cparams.get("min_count"), "1")
+                            mx = _lua_val(cparams.get("max_count"), "1")
+                            rsn = _lua_val(cparams.get("reason"), "REASON_COST")
+                            amt = _lua_val(cparams.get("amount_expr"), "500")
+                            flt, _ = filter_emitter.resolve_filter_ref(cparams, default="aux.TRUE")
+                            ea = _comma_prefix(str(cparams.get("extra_args", "") or "")) if "extra_args" in craw else filter_emitter.extra_args(flt, helper_sig_args)
+                            if akind == "discard":
+                                pay_lines.append(f"Duel.DiscardHand({pl},{flt},{mn},{mx},{rsn},{tex}{ea})")
+                            elif akind == "release":
+                                if bool(cparams.get("direct_target", False)):
+                                    pay_lines.append(f"Duel.Release({tex},{rsn})")
+                                else:
+                                    pay_lines.extend([
+                                        f"Duel.Hint(HINT_SELECTMSG,{pl},HINTMSG_RELEASE)",
+                                        f"local g=Duel.SelectMatchingCard({pl},{flt},{pl},{ls},{lo},{mn},{mx},{tex}{ea})",
+                                        f"Duel.Release(g,{rsn})",
+                                    ])
+                            elif akind == "to_grave":
+                                if bool(cparams.get("direct_target", False)):
+                                    pay_lines.append(f"Duel.SendtoGrave({tex},{rsn})")
+                                else:
+                                    pay_lines.extend([
+                                        f"Duel.Hint(HINT_SELECTMSG,{pl},HINTMSG_TOGRAVE)",
+                                        f"local g=Duel.SelectMatchingCard({pl},{flt},{pl},{ls},{lo},{mn},{mx},{tex}{ea})",
+                                        f"Duel.SendtoGrave(g,{rsn})",
+                                    ])
+                            elif akind == "remove":
+                                if bool(cparams.get("direct_target", False)):
+                                    pay_lines.append(f"Duel.Remove({tex},POS_FACEUP,{rsn})")
+                                else:
+                                    pay_lines.extend([
+                                        f"Duel.Hint(HINT_SELECTMSG,{pl},HINTMSG_REMOVE)",
+                                        f"local g=Duel.SelectMatchingCard({pl},{flt},{pl},{ls},{lo},{mn},{mx},{tex}{ea})",
+                                        f"Duel.Remove(g,POS_FACEUP,{rsn})",
+                                    ])
+                            elif akind == "detach":
+                                pay_lines.append(f"e:GetHandler():RemoveOverlayCard({pl},{mn},{mx},{rsn})")
+                            elif akind == "remove_counter":
+                                pay_lines.append(f"e:GetHandler():RemoveCounter({pl},{amt},{mn},{rsn})")
+                            elif akind == "confirm":
+                                pay_lines.extend([
+                                    f"Duel.Hint(HINT_SELECTMSG,{pl},HINTMSG_CONFIRM)",
+                                    f"local g=Duel.SelectMatchingCard({pl},{flt},{pl},{ls},{lo},{mn},{mx},{tex}{ea})",
+                                    f"Duel.ConfirmCards(1-{pl},g)",
+                                ])
+                            elif akind == "mill":
+                                pay_lines.append(f"Duel.DiscardDeck({pl},{mn},{rsn})")
+                            else:
+                                pay_lines.append(f"Duel.PayLPCost({pl},{amt})")
+                    elif cbid == "builtin:cost_activity_lock":
+                        ak = str(cparams.get("activity_kind", "spsummon") or "spsummon").strip()
+                        cid = _lua_val(cparams.get("counter_id"), "id")
+                        chk0_o = str(cparams.get("chk0_expr", "") or "").strip()
+                        lcode = _lua_val(cparams.get("lock_code"), "EFFECT_CANNOT_SPECIAL_SUMMON")
+                        ltex = str(cparams.get("lock_target_expr", "1") or "1").strip()
+                        desc = str(cparams.get("description", "0") or "0").strip()
+                        if not any("chk==0" in ln for ln in pay_lines):
+                            if chk0_o:
+                                pay_lines.append(f"if chk==0 then return {chk0_o} end")
+                            elif ak == "attack":
+                                pay_lines.append("if chk==0 then return Duel.GetActivityCount(tp,ACTIVITY_ATTACK)==0 end")
+                            elif ak == "battle_phase":
+                                pay_lines.append("if chk==0 then return Duel.GetActivityCount(tp,ACTIVITY_BATTLE_PHASE)==0 end")
+                            elif ak == "spsummon":
+                                pay_lines.append("if chk==0 then return Duel.GetActivityCount(tp,ACTIVITY_SPSUMMON)==0 end")
+                            elif ak in ("custom", "custom_spsummon"):
+                                pay_lines.append(f"if chk==0 then return Duel.GetCustomActivityCount({cid},tp,ACTIVITY_SPSUMMON)==0 end")
+                            else:
+                                pay_lines.append(f"if chk==0 then return Duel.GetCustomActivityCount({cid},tp,ACTIVITY_CHAIN)==0 end")
+                        elock = _next_sub_var(cost_var_counter, "e_lock", cparams.get("var_name", ""))
+                        prop = _lua_val(cparams.get("property"), "EFFECT_FLAG_PLAYER_TARGET|EFFECT_FLAG_OATH|EFFECT_FLAG_CLIENT_HINT")
+                        pay_lines.extend([
+                            f"local {elock}=Effect.CreateEffect(e:GetHandler())",
+                            f"{elock}:SetType(EFFECT_TYPE_FIELD)",
+                            f"{elock}:SetProperty({prop})",
+                            f"{elock}:SetCode({lcode})",
+                            f"{elock}:SetTargetRange(1,0)",
+                        ])
+                        if desc not in ("", "0", "nil", "None"):
+                            pay_lines.append(f"{elock}:SetDescription({desc})")
+                        if ltex not in ("", "1", "nil", "None"):
+                            pay_lines.append(f"{elock}:SetTarget({ltex})")
+                        pay_lines.extend([
+                            f"{elock}:SetReset(RESET_PHASE|PHASE_END)",
+                            f"Duel.RegisterEffect({elock},tp)",
+                        ])
+                    elif cbid == "builtin:cost_set_label":
+                        chk0 = str(cparams.get("chk0_expr", "") or "").strip()
+                        if chk0 not in ("", "__NONE__") and not any("chk==0" in ln for ln in pay_lines):
+                            pay_lines.append(f"if chk==0 then return {chk0} end")
+                        lval = _lua_val(cparams.get("label_value"), "1")
+                        pay_lines.append(f"e:SetLabel({lval})")
+                    elif cbid == "builtin:raw_lua":
+                        raw_c = str(cparams.get("code", "")).strip()
+                        if raw_c:
+                            pay_lines.extend(raw_c.splitlines())
+                    else:
+                        pay_lines.extend(
+                            _emit_step_lines(
+                                cstep,
+                                eid,
+                                registry,
+                                derived_map,
+                                value_exprs,
+                                port_exprs,
+                                filter_emitter,
+                                extra_funcs,
+                                cost_filter_counter,
+                                cost_desc_counter,
+                                conj_counter,
+                                False,
+                                None,
+                                var_counter=cost_var_counter,
+                                default_owner="e:GetHandler()",
+                                helper_sig_args=helper_sig_args,
+                                is_last=(c_i == len(eff.costs) - 1),
+                            )
+                        )
+                has_inline_chk0 = any("chk==0" in ln for ln in pay_lines)
+                chk_expr = (
+                    " and ".join(f"({e})" if " or " in e else e for e in chk0_parts)
+                    if chk0_parts
+                    else "true"
+                )
+                if has_inline_chk0:
+                    cost_body = (
+                        ([f"if chk==0 and not ({chk_expr}) then return false end"] if chk0_parts else [])
+                        + pay_lines
+                        + implicit_pay_lines
+                    )
+                elif implicit_pay_lines or pay_lines:
+                    cost_body = [f"if chk==0 then return {chk_expr} end"] + implicit_pay_lines + pay_lines
+                else:
+                    cost_body = ["if chk==0 then return true end"]
+                extra_funcs.append(
+                    f"function {cost_fn}(e,tp,eg,ep,ev,re,r,rp,chk)\n"
+                    + "\n".join(_indent(cost_body))
+                    + "\nend"
+                )
 
         # Inspect non-targeting matching group in eff.targets if present
         all_matching_info: tuple[str, str, str, str] | None = None
@@ -3046,7 +3914,8 @@ def compile_program_to_lua(
         filter_counter = [0]
         desc_base = (eff.description_index or 0) + 1
         desc_counter = [desc_base]
-        for op_step in op_steps_filtered:
+        op_var_counter = [0]
+        for op_i, op_step in enumerate(op_steps_filtered):
             op_lines.extend(
                 _emit_step_lines(
                     op_step,
@@ -3062,79 +3931,199 @@ def compile_program_to_lua(
                     conj_counter,
                     has_target_step,
                     all_matching_info,
+                    var_counter=op_var_counter,
+                    default_owner="e:GetHandler()",
+                    helper_sig_args=helper_sig_args,
+                    is_last=(op_i == len(op_steps_filtered) - 1),
                 )
             )
 
         # Target function
-        need_tg = bool(eff.targets) or bool(op_steps_filtered) or bool(chain_limit_steps)
+        need_tg = (
+            bool(eff.targets)
+            or bool(chain_limit_steps)
+            or (bool(op_steps_filtered) and eff.category != "continuous")
+        )
         if need_tg:
-            tg_fn = f"s.{eid}_tg"
-            init_body.append(f"{eid}:SetTarget({tg_fn})")
-            tg_chk0: list[str] = []
-            tg_body: list[str] = []
-            raw_tg_override: list[str] = []
-
-            for tstep in eff.targets:
-                tbid = _norm_bid(tstep["block_id"])
-                tblk = _resolve_block(tstep["block_id"], registry, derived_map)
-                tparams = _step_params(tstep, tblk, port_exprs)
-                if tbid == "builtin:raw_lua":
-                    code = str(tparams.get("code", "")).strip()
-                    if code:
-                        raw_tg_override.extend(code.splitlines())
-                elif tbid == "builtin:psct_fallback":
-                    tg_body.append(_psct_fallback_comment(tparams))
-                elif tbid in _TARGET_SELECT_BLOCKS:
-                    ls = tparams.get("location_self", "0")
-                    lo = tparams.get("location_opp", "LOCATION_ONFIELD")
-                    mn = tparams.get("min_count", 1)
-                    mx = tparams.get("max_count", 1)
-                    cat = tparams.get("category", "CATEGORY_DESTROY")
-                    default_flt = "Card.IsFaceup" if tbid == "builtin:target_select_banished" else "aux.TRUE"
-                    flt, _ = filter_emitter.resolve_filter_ref(tparams, default=default_flt)
-                    ex_arg = "e:GetHandler()" if tparams.get("exclude_self") else "nil"
-                    extra = filter_emitter.extra_args(flt, helper_sig_args)
-                    if cat == "CATEGORY_SPECIAL_SUMMON":
-                        tg_chk0.append(
-                            f"Duel.GetLocationCount(tp,LOCATION_MZONE)>0 and Duel.IsExistingTarget({flt},tp,{ls},{lo},{mn},{ex_arg}{extra})"
-                        )
-                    else:
-                        tg_chk0.append(f"Duel.IsExistingTarget({flt},tp,{ls},{lo},{mn},{ex_arg}{extra})")
-                    tg_body.append("Duel.Hint(HINT_SELECTMSG,tp,HINTMSG_TARGET)")
-                    tg_body.append(f"local g=Duel.SelectTarget(tp,{flt},tp,{ls},{lo},{mn},{mx},{ex_arg}{extra})")
-                    tg_body.append(f"Duel.SetOperationInfo(0,{cat},g,#g,0,0)")
-                elif tbid == "builtin:target_all_matching":
-                    ls = tparams.get("location_self", "LOCATION_ONFIELD")
-                    lo = tparams.get("location_opp", "LOCATION_ONFIELD")
-                    cat = tparams.get("category", "CATEGORY_DESTROY")
-                    flt, takes_tp = filter_emitter.resolve_filter_ref(tparams, default="aux.TRUE")
-                    extra = ",tp" if takes_tp else ""
-                    tg_chk0.append(f"Duel.IsExistingMatchingCard({flt},tp,{ls},{lo},1,nil{extra})")
-                    tg_body.append(f"local g=Duel.GetMatchingGroup({flt},tp,{ls},{lo},nil{extra})")
-                    tg_body.append(f"Duel.SetOperationInfo(0,{cat},g,#g,0,0)")
-
-            for cl_params in chain_limit_steps:
-                lfn = cl_params.get("limit_fn", "aux.FALSE")
-                tg_body.append(f"Duel.SetChainLimit({lfn})")
-
-            if raw_tg_override:
-                tg_lines = raw_tg_override
-            else:
-                first_th_fn = f"s.{eid}_thfilter"
-                for op_step in op_steps_filtered:
-                    cks, ifs = _step_target_info(
-                        op_step, eid, registry, derived_map, port_exprs,
-                        filter_emitter, first_th_fn, has_target_step,
-                    )
-                    tg_chk0.extend(cks)
-                    tg_body.extend(ifs)
-                chk_expr = " and ".join(tg_chk0) if tg_chk0 else "true"
-                tg_lines = [f"if chk==0 then return {chk_expr} end"] + tg_body
-
-            tg_sig = f"function {tg_fn}(e,tp,eg,ep,ev,re,r,rp,chk,chkc)" if has_target_step else f"function {tg_fn}(e,tp,eg,ep,ev,re,r,rp,chk)"
-            extra_funcs.append(
-                f"{tg_sig}\n" + "\n".join(_indent(tg_lines)) + "\nend"
+            direct_tg = (
+                _render_direct_setter_expr(
+                    eff.targets[0],
+                    ("Fusion.", "Ritual.", "Synchro.", "Xyz.", "Link.", "Pendulum.", "aux.", "Target.", "s."),
+                )
+                if len(eff.targets) == 1
+                else ""
             )
+            if direct_tg:
+                init_body.append(f"{eid}:SetTarget({direct_tg})")
+            else:
+                tg_fn = f"s.{eid}_tg"
+                init_body.append(f"{eid}:SetTarget({tg_fn})")
+                tg_chk0: list[str] = []
+                tg_body: list[str] = []
+                tg_var_counter = [0]
+                tg_filter_counter = [0]
+                tg_desc_counter = [1]
+                has_explicit_target_blocks = any(
+                    _norm_bid(st["block_id"]) in _EXPLICIT_TARGET_BLOCKS
+                    or _norm_bid(st["block_id"]) not in (
+                        _TARGET_SELECT_BLOCKS
+                        | {"builtin:target_all_matching", "builtin:chain_limit_neither_respond", "builtin:psct_fallback", "builtin:raw_lua"}
+                    )
+                    for st in eff.targets
+                )
+                all_raw_tg = bool(eff.targets) and all(
+                    _norm_bid(st["block_id"]) == "builtin:raw_lua" for st in eff.targets
+                )
+
+                for t_i, tstep in enumerate(eff.targets):
+                    tbid = _norm_bid(tstep["block_id"])
+                    tblk = _resolve_block(tstep["block_id"], registry, derived_map)
+                    tparams = _step_params(tstep, tblk, port_exprs)
+                    traw = tstep.get("params", {}) or {}
+                    if tbid == "builtin:raw_lua":
+                        code = str(tparams.get("code", "")).strip()
+                        if code:
+                            tg_body.extend(code.splitlines())
+                    elif tbid == "builtin:psct_fallback":
+                        tg_body.append(_psct_fallback_comment(tparams))
+                    elif tbid in _TARGET_SELECT_BLOCKS:
+                        ls = tparams.get("location_self", "0")
+                        lo = tparams.get("location_opp", "LOCATION_ONFIELD")
+                        mn = tparams.get("min_count", 1)
+                        mx = tparams.get("max_count", 1)
+                        cat = tparams.get("category", "CATEGORY_DESTROY")
+                        default_flt = "Card.IsFaceup" if tbid == "builtin:target_select_banished" else "aux.TRUE"
+                        flt, _ = filter_emitter.resolve_filter_ref(tparams, default=default_flt)
+                        ex_arg = "e:GetHandler()" if tparams.get("exclude_self") else "nil"
+                        extra = filter_emitter.extra_args(flt, helper_sig_args)
+                        if cat == "CATEGORY_SPECIAL_SUMMON":
+                            tg_chk0.append(
+                                f"Duel.GetLocationCount(tp,LOCATION_MZONE)>0 and Duel.IsExistingTarget({flt},tp,{ls},{lo},{mn},{ex_arg}{extra})"
+                            )
+                        else:
+                            tg_chk0.append(f"Duel.IsExistingTarget({flt},tp,{ls},{lo},{mn},{ex_arg}{extra})")
+                        tg_body.append("Duel.Hint(HINT_SELECTMSG,tp,HINTMSG_TARGET)")
+                        tg_body.append(f"local g=Duel.SelectTarget(tp,{flt},tp,{ls},{lo},{mn},{mx},{ex_arg}{extra})")
+                        tg_body.append(f"Duel.SetOperationInfo(0,{cat},g,#g,0,0)")
+                    elif tbid == "builtin:target_all_matching":
+                        ls = tparams.get("location_self", "LOCATION_ONFIELD")
+                        lo = tparams.get("location_opp", "LOCATION_ONFIELD")
+                        cat = tparams.get("category", "CATEGORY_DESTROY")
+                        flt, takes_tp = filter_emitter.resolve_filter_ref(tparams, default="aux.TRUE")
+                        extra = ",tp" if takes_tp else ""
+                        tg_chk0.append(f"Duel.IsExistingMatchingCard({flt},tp,{ls},{lo},1,nil{extra})")
+                        tg_body.append(f"local g=Duel.GetMatchingGroup({flt},tp,{ls},{lo},nil{extra})")
+                        tg_body.append(f"Duel.SetOperationInfo(0,{cat},g,#g,0,0)")
+                    elif tbid == "builtin:target_select_cards":
+                        chkc_e = str(tparams.get("chkc_expr", "") or "").strip()
+                        chk0_e = str(tparams.get("chk0_expr", "") or "").strip()
+                        pl = _lua_val(tparams.get("player"), "tp")
+                        raw_lp = tparams.get("loc_player")
+                        loc_pl = _lua_val(raw_lp, pl) if str(raw_lp or "").strip() not in ("", "nil", "None") else pl
+                        ls = _lua_val(tparams.get("loc_self"), "0")
+                        lo = _lua_val(tparams.get("loc_opp"), "LOCATION_ONFIELD")
+                        mn = _lua_val(tparams.get("min_count"), "1")
+                        mx = _lua_val(tparams.get("max_count"), "1")
+                        ex = _lua_val(tparams.get("exclude"), "nil")
+                        hmsg = str(tparams.get("hint_msg", "") or "").strip()
+                        vname = str(tparams.get("var_name", "g") or "").strip()
+                        is_loc = bool(tparams.get("is_local", True))
+                        assign = (f"local {vname}=" if is_loc else f"{vname}=") if vname else ""
+                        flt, _ = filter_emitter.resolve_filter_ref(tparams, default="aux.TRUE")
+                        ea = _comma_prefix(str(tparams.get("extra_args", "") or "")) if "extra_args" in traw else filter_emitter.extra_args(flt, helper_sig_args)
+                        if chkc_e not in ("", "nil", "None"):
+                            tg_body.append(f"if chkc then return {chkc_e} end")
+                        if chk0_e not in ("", "nil", "None"):
+                            if "IsExistingTarget" in chk0_e:
+                                tg_body.append(f"if chk==0 then return {chk0_e} end")
+                            elif chk0_e == "true":
+                                tg_body.append(f"if chk==0 then return Duel.IsExistingTarget({flt},{loc_pl},{ls},{lo},{mn},{ex}{ea}) end")
+                            else:
+                                tg_body.append(f"if chk==0 then return {chk0_e} and Duel.IsExistingTarget({flt},{loc_pl},{ls},{lo},{mn},{ex}{ea}) end")
+                        if hmsg not in ("", "0", "nil", "None"):
+                            tg_body.append(f"Duel.Hint(HINT_SELECTMSG,{pl},{hmsg})")
+                        tg_body.append(f"{assign}Duel.SelectTarget({pl},{flt},{loc_pl},{ls},{lo},{mn},{mx},{ex}{ea})")
+                    elif tbid == "builtin:target_check_requirement":
+                        chkc_e = str(tparams.get("chkc_expr", "") or "").strip()
+                        chk0_e = str(tparams.get("check_expr", "") or "").strip()
+                        if chkc_e not in ("", "nil", "None"):
+                            tg_body.append(f"if chkc then return {chkc_e} end")
+                        if chk0_e not in ("", "nil", "None"):
+                            tg_body.append(f"if chk==0 then return {chk0_e} end")
+                    elif tbid == "builtin:target_operation_info":
+                        poss = bool(tparams.get("possible", False))
+                        cidx = _lua_val(tparams.get("chain_index"), "0")
+                        cat = _lua_val(tparams.get("category"), "CATEGORY_DESTROY")
+                        tgs = _lua_val(tparams.get("targets_expr"), "g")
+                        cnt = _lua_val(tparams.get("count_expr"), "#g")
+                        pl = _lua_val(tparams.get("player_expr"), "0")
+                        loc = _lua_val(tparams.get("location_expr"), "0")
+                        fn_oi = "Duel.SetPossibleOperationInfo" if poss else "Duel.SetOperationInfo"
+                        tg_body.append(f"{fn_oi}({cidx},{cat},{tgs},{cnt},{pl},{loc})")
+                    elif tbid == "builtin:target_player_param":
+                        mode = str(tparams.get("mode", "target_player") or "target_player").strip()
+                        val_e = _lua_val(tparams.get("value_expr"), "tp")
+                        tg_body.append(f"Duel.SetTargetParam({val_e})" if mode == "target_param" else f"Duel.SetTargetPlayer({val_e})")
+                    elif tbid == "builtin:target_chain_limit":
+                        lim_e = _lua_val(tparams.get("limit_expr"), "aux.FALSE")
+                        till = bool(tparams.get("till_chain_end", False))
+                        tg_body.append(f"Duel.SetChainLimitTillChainEnd({lim_e})" if till else f"Duel.SetChainLimit({lim_e})")
+                    elif tbid == "builtin:chain_limit_neither_respond":
+                        pass
+                    else:
+                        tg_body.extend(
+                            _emit_step_lines(
+                                tstep,
+                                eid,
+                                registry,
+                                derived_map,
+                                value_exprs,
+                                port_exprs,
+                                filter_emitter,
+                                extra_funcs,
+                                tg_filter_counter,
+                                tg_desc_counter,
+                                conj_counter,
+                                has_target_step,
+                                all_matching_info,
+                                var_counter=tg_var_counter,
+                                default_owner="e:GetHandler()",
+                                helper_sig_args=helper_sig_args,
+                                is_last=(t_i == len(eff.targets) - 1),
+                            )
+                        )
+
+                for cl_params in chain_limit_steps:
+                    lfn = cl_params.get("limit_fn", "aux.FALSE")
+                    tg_body.append(f"Duel.SetChainLimit({lfn})")
+
+                if all_raw_tg:
+                    tg_lines = tg_body
+                else:
+                    if not has_explicit_target_blocks:
+                        first_th_fn = f"s.{eid}_thfilter"
+                        for op_step in op_steps_filtered:
+                            cks, ifs = _step_target_info(
+                                op_step, eid, registry, derived_map, port_exprs,
+                                filter_emitter, first_th_fn, has_target_step,
+                            )
+                            tg_chk0.extend(cks)
+                            tg_body.extend(ifs)
+                    if any("chk==0" in ln for ln in tg_body):
+                        tg_lines = tg_body
+                    else:
+                        chk_expr = " and ".join(tg_chk0) if tg_chk0 else "true"
+                        tg_lines = [f"if chk==0 then return {chk_expr} end"] + tg_body
+
+                has_chkc_ref = has_target_step or any(re.search(r"\bchkc\b", ln) for ln in tg_lines)
+                tg_sig = (
+                    f"function {tg_fn}(e,tp,eg,ep,ev,re,r,rp,chk,chkc)"
+                    if has_chkc_ref
+                    else f"function {tg_fn}(e,tp,eg,ep,ev,re,r,rp,chk)"
+                )
+                extra_funcs.append(
+                    f"{tg_sig}\n" + "\n".join(_indent(tg_lines)) + "\nend"
+                )
 
         for fn_code in op_helper_funcs:
             fn_sig = fn_code.splitlines()[0]
@@ -3142,7 +4131,17 @@ def compile_program_to_lua(
                 seen_helper_fns.add(fn_sig)
                 extra_funcs.append(fn_code)
 
-        if op_lines:
+        direct_op = (
+            _render_direct_setter_expr(
+                op_steps_filtered[0],
+                ("Fusion.", "Ritual.", "Synchro.", "Xyz.", "Link.", "Pendulum.", "aux.", "Operation."),
+            )
+            if len(op_steps_filtered) == 1
+            else ""
+        )
+        if direct_op:
+            init_body.append(f"{eid}:SetOperation({direct_op})")
+        elif op_lines:
             op_fn = f"s.{eid}_op"
             init_body.append(f"{eid}:SetOperation({op_fn})")
             extra_funcs.append(

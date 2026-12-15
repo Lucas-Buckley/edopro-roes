@@ -3277,6 +3277,1140 @@ BUILTIN_BLOCKS: tuple[BlockDefinition, ...] = (
         psct_template="Gains {per_monster} ATK for each monster this card points to.",
         description="Continuously increases this Link Monster's ATK per matching monster it points to.",
     ),
+    # =========================================================================
+    # Universal Semantic Preset Block Library
+    # =========================================================================
+    # --- Dynamic Sub-Effect Builders ---
+    _b(
+        "act_apply_card_modifier",
+        "Apply Card Modifier Sub-Effect",
+        "action",
+        "linear_block",
+        inputs=[
+            {"name": "effect_type", "type": "effect_type", "default": "EFFECT_TYPE_SINGLE"},
+            {"name": "code", "type": "effect_code", "default": "EFFECT_UPDATE_ATTACK"},
+            {"name": "value", "type": "any", "default": "0"},
+            {"name": "property", "type": "lua_expr", "default": "0"},
+            {"name": "range", "type": "location", "default": "0"},
+            {"name": "reset", "type": "reset", "default": "RESET_EVENT|RESETS_STANDARD"},
+            {"name": "target", "type": "card_ref", "default": "tc"},
+            {"name": "description", "type": "lua_expr", "default": "0"},
+            {"name": "condition_expr", "type": "lua_expr", "default": "nil"},
+            {"name": "forced", "type": "bool", "default": False},
+        ],
+        lua_template=(
+            "local e_mod=Effect.CreateEffect(e:GetHandler())\n"
+            "e_mod:SetType({effect_type})\n"
+            "e_mod:SetCode({code})\n"
+            "e_mod:SetValue({value})\n"
+            "if {property}~=0 then e_mod:SetProperty({property}) end\n"
+            "if {range}~=0 then e_mod:SetRange({range}) end\n"
+            "if {reset}~=0 then e_mod:SetReset({reset}) end\n"
+            "if {description}~=0 then e_mod:SetDescription({description}) end\n"
+            "if {condition_expr}~=nil then e_mod:SetCondition({condition_expr}) end\n"
+            "{target}:RegisterEffect(e_mod,{forced})"
+        ),
+        defaults={
+            "effect_type": "EFFECT_TYPE_SINGLE",
+            "code": "EFFECT_UPDATE_ATTACK",
+            "value": "0",
+            "property": "0",
+            "range": "0",
+            "reset": "RESET_EVENT|RESETS_STANDARD",
+            "target": "tc",
+            "description": "0",
+            "condition_expr": "nil",
+            "forced": False,
+        },
+        psct_template="apply modifier {code} ({value}) to {target}",
+        description="Creates and registers a SINGLE or EQUIP sub-effect modifier onto a target card.",
+    ),
+    _b(
+        "act_apply_field_modifier",
+        "Apply Field / Lingering Modifier",
+        "action",
+        "linear_block",
+        inputs=[
+            {"name": "effect_type", "type": "effect_type", "default": "EFFECT_TYPE_FIELD"},
+            {"name": "code", "type": "effect_code", "default": "EFFECT_CANNOT_SPECIAL_SUMMON"},
+            {"name": "property", "type": "lua_expr", "default": "EFFECT_FLAG_PLAYER_TARGET"},
+            {"name": "target_range_self", "type": "location", "default": "1"},
+            {"name": "target_range_opp", "type": "location", "default": "0"},
+            {"name": "target_expr", "type": "lua_expr", "default": "nil"},
+            {"name": "value", "type": "any", "default": "1"},
+            {"name": "condition_expr", "type": "lua_expr", "default": "nil"},
+            {"name": "operation_expr", "type": "lua_expr", "default": "nil"},
+            {"name": "reset", "type": "reset", "default": "RESET_PHASE|PHASE_END"},
+            {"name": "player", "type": "player", "default": "tp"},
+            {"name": "description", "type": "lua_expr", "default": "0"},
+            {"name": "count_limit", "type": "int", "default": 0},
+            {"name": "label", "type": "lua_expr", "default": "0"},
+        ],
+        lua_template=(
+            "local e_fld=Effect.CreateEffect(e:GetHandler())\n"
+            "e_fld:SetType({effect_type})\n"
+            "if {code}~=0 then e_fld:SetCode({code}) end\n"
+            "if {property}~=0 then e_fld:SetProperty({property}) end\n"
+            "e_fld:SetTargetRange({target_range_self},{target_range_opp})\n"
+            "if {target_expr}~=nil then e_fld:SetTarget({target_expr}) end\n"
+            "e_fld:SetValue({value})\n"
+            "if {condition_expr}~=nil then e_fld:SetCondition({condition_expr}) end\n"
+            "if {operation_expr}~=nil then e_fld:SetOperation({operation_expr}) end\n"
+            "if {reset}~=0 then e_fld:SetReset({reset}) end\n"
+            "if {description}~=0 then e_fld:SetDescription({description}) end\n"
+            "if {count_limit}>0 then e_fld:SetCountLimit({count_limit}) end\n"
+            "if {label}~=0 then e_fld:SetLabel({label}) end\n"
+            "Duel.RegisterEffect(e_fld,{player})"
+        ),
+        defaults={
+            "effect_type": "EFFECT_TYPE_FIELD",
+            "code": "EFFECT_CANNOT_SPECIAL_SUMMON",
+            "property": "EFFECT_FLAG_PLAYER_TARGET",
+            "target_range_self": "1",
+            "target_range_opp": "0",
+            "target_expr": "nil",
+            "value": "1",
+            "condition_expr": "nil",
+            "operation_expr": "nil",
+            "reset": "RESET_PHASE|PHASE_END",
+            "player": "tp",
+            "description": "0",
+            "count_limit": 0,
+            "label": "0",
+        },
+        psct_template="register field effect {code} for {player}",
+        description="Creates and registers a FIELD, FIELD+CONTINUOUS, or FIELD+TRIGGER sub-effect via Duel.RegisterEffect.",
+    ),
+    _b(
+        "act_clone_effect_modifier",
+        "Clone and Register Sub-Effect",
+        "action",
+        "linear_block",
+        inputs=[
+            {"name": "source_var", "type": "string", "default": "e1"},
+            {"name": "code", "type": "effect_code", "default": "EFFECT_UPDATE_DEFENSE"},
+            {"name": "value", "type": "any", "default": "0"},
+            {"name": "property", "type": "lua_expr", "default": "0"},
+            {"name": "target", "type": "card_ref", "default": "tc"},
+            {"name": "register_mode", "type": "string", "default": "card"},
+        ],
+        lua_template=(
+            "local e_cl={source_var}:Clone()\n"
+            "if {code}~=0 then e_cl:SetCode({code}) end\n"
+            "e_cl:SetValue({value})\n"
+            "if {property}~=0 then e_cl:SetProperty({property}) end\n"
+            'if "{register_mode}"=="duel" then\n'
+            "\tDuel.RegisterEffect(e_cl,{target})\n"
+            'elseif "{register_mode}"=="card_forced" then\n'
+            "\t{target}:RegisterEffect(e_cl,true)\n"
+            "else\n"
+            "\t{target}:RegisterEffect(e_cl)\n"
+            "end"
+        ),
+        defaults={
+            "source_var": "e1",
+            "code": "EFFECT_UPDATE_DEFENSE",
+            "value": "0",
+            "property": "0",
+            "target": "tc",
+            "register_mode": "card",
+        },
+        psct_template="clone {source_var} as {code} onto {target}",
+        description="Clones an existing sub-effect with updated code/value/property and registers it onto a card or duel.",
+    ),
+    # --- Universal Yu-Gi-Oh! Game Actions ---
+    _b(
+        "act_select_cards",
+        "Select or Gather Cards",
+        "action",
+        "linear_block",
+        inputs=[
+            {"name": "var_name", "type": "string", "default": "g"},
+            {"name": "player", "type": "player", "default": "tp"},
+            {"name": "filter_expr", "type": "lua_expr", "default": "aux.TRUE"},
+            {"name": "loc_self", "type": "location", "default": "LOCATION_DECK"},
+            {"name": "loc_opp", "type": "location", "default": "0"},
+            {"name": "min_count", "type": "int", "default": 1},
+            {"name": "max_count", "type": "int", "default": 1},
+            {"name": "exclude", "type": "lua_expr", "default": "nil"},
+            {"name": "extra_args", "type": "lua_expr", "default": ""},
+            {"name": "hint_msg", "type": "lua_expr", "default": "HINTMSG_SELECT"},
+            {"name": "mode", "type": "string", "default": "select"},
+        ],
+        lua_template=(
+            "local {var_name}\n"
+            'if "{mode}"=="matching_group" then\n'
+            "\t{var_name}=Duel.GetMatchingGroup({filter_expr},{player},{loc_self},{loc_opp},{exclude}{extra_args})\n"
+            'elseif "{mode}"=="first_target" then\n'
+            "\t{var_name}=Duel.GetFirstTarget()\n"
+            'elseif "{mode}"=="target_cards" then\n'
+            "\t{var_name}=Duel.GetTargetCards(e)\n"
+            'elseif "{mode}"=="field_group" then\n'
+            "\t{var_name}=Duel.GetFieldGroup({player},{loc_self},{loc_opp})\n"
+            'elseif "{mode}"=="overlay_group" then\n'
+            "\t{var_name}=Duel.GetOverlayGroup({player},{loc_self},{loc_opp})\n"
+            'elseif "{mode}"=="label_object" then\n'
+            "\t{var_name}=e:GetLabelObject()\n"
+            "else\n"
+            "\tDuel.Hint(HINT_SELECTMSG,{player},{hint_msg})\n"
+            "\t{var_name}=Duel.SelectMatchingCard({player},{filter_expr},{player},{loc_self},{loc_opp},{min_count},{max_count},{exclude}{extra_args})\n"
+            "end"
+        ),
+        defaults={
+            "var_name": "g",
+            "player": "tp",
+            "filter_expr": "aux.TRUE",
+            "loc_self": "LOCATION_DECK",
+            "loc_opp": "0",
+            "min_count": 1,
+            "max_count": 1,
+            "exclude": "nil",
+            "extra_args": "",
+            "hint_msg": "HINTMSG_SELECT",
+            "mode": "select",
+        },
+        psct_template="choose {min_count} to {max_count} matching card(s)",
+        description="Selects or gathers card(s) via SelectMatchingCard, GetMatchingGroup, GetFirstTarget, GetTargetCards, GetFieldGroup, GetOverlayGroup, or GetLabelObject.",
+    ),
+    _b(
+        "act_special_summon_card",
+        "Special Summon Card(s) (Generalized)",
+        "action",
+        "linear_block",
+        inputs=[
+            {"name": "target", "type": "card_ref", "default": "tc"},
+            {"name": "sum_type", "type": "summon_type", "default": "0"},
+            {"name": "sum_player", "type": "player", "default": "tp"},
+            {"name": "target_player", "type": "player", "default": "tp"},
+            {"name": "ignore_cond", "type": "bool", "default": False},
+            {"name": "ignore_limit", "type": "bool", "default": False},
+            {"name": "position", "type": "position", "default": "POS_FACEUP"},
+            {"name": "step_only", "type": "bool", "default": False},
+            {"name": "zone", "type": "lua_expr", "default": "0xff"},
+            {"name": "complete", "type": "bool", "default": True},
+        ],
+        lua_template=(
+            "if {step_only} then\n"
+            "\tDuel.SpecialSummonStep({target},{sum_type},{sum_player},{target_player},{ignore_cond},{ignore_limit},{position},{zone})\n"
+            "\tif {complete} then Duel.SpecialSummonComplete() end\n"
+            "else\n"
+            "\tDuel.SpecialSummon({target},{sum_type},{sum_player},{target_player},{ignore_cond},{ignore_limit},{position},{zone})\n"
+            "end"
+        ),
+        defaults={
+            "target": "tc",
+            "sum_type": "0",
+            "sum_player": "tp",
+            "target_player": "tp",
+            "ignore_cond": False,
+            "ignore_limit": False,
+            "position": "POS_FACEUP",
+            "step_only": False,
+            "zone": "0xff",
+            "complete": True,
+        },
+        psct_template="Special Summon {target} in {position}",
+        description="Generalized Special Summon or SpecialSummonStep with full summon type, player, ignore flags, position, and zone control.",
+    ),
+    _b(
+        "act_move_cards",
+        "Move Card(s) Between Zones",
+        "action",
+        "linear_block",
+        inputs=[
+            {"name": "action", "type": "string", "default": "to_grave"},
+            {"name": "target", "type": "card_ref", "default": "g"},
+            {"name": "player", "type": "player", "default": "nil"},
+            {"name": "position_or_seq", "type": "lua_expr", "default": "POS_FACEUP"},
+            {"name": "reason", "type": "reason", "default": "REASON_EFFECT"},
+            {"name": "confirm_to_opponent", "type": "bool", "default": False},
+        ],
+        lua_template=(
+            'if "{action}"=="to_hand" then\n'
+            "\tif Duel.SendtoHand({target},{player},{reason})>0 and {confirm_to_opponent} then\n"
+            "\t\tDuel.ConfirmCards(1-tp,{target})\n"
+            "\tend\n"
+            'elseif "{action}"=="to_deck" then\n'
+            "\tDuel.SendtoDeck({target},{player},{position_or_seq},{reason})\n"
+            'elseif "{action}"=="banish" then\n'
+            "\tDuel.Remove({target},{position_or_seq},{reason})\n"
+            'elseif "{action}"=="destroy" then\n'
+            "\tDuel.Destroy({target},{reason})\n"
+            'elseif "{action}"=="release" then\n'
+            "\tDuel.Release({target},{reason})\n"
+            "else\n"
+            "\tDuel.SendtoGrave({target},{reason})\n"
+            "end"
+        ),
+        defaults={
+            "action": "to_grave",
+            "target": "g",
+            "player": "nil",
+            "position_or_seq": "POS_FACEUP",
+            "reason": "REASON_EFFECT",
+            "confirm_to_opponent": False,
+        },
+        psct_template="move {target} ({action})",
+        description="Moves card(s) via SendtoHand, SendtoGrave, SendtoDeck, Remove, Destroy, or Release.",
+    ),
+    _b(
+        "act_change_position",
+        "Change Card Position (Generalized)",
+        "action",
+        "linear_block",
+        inputs=[
+            {"name": "target", "type": "card_ref", "default": "g"},
+            {"name": "pos_atk", "type": "position", "default": "POS_FACEUP_DEFENSE"},
+            {"name": "pos_facedown_atk", "type": "position", "default": "POS_FACEDOWN_DEFENSE"},
+            {"name": "pos_def", "type": "position", "default": "POS_FACEUP_ATTACK"},
+            {"name": "pos_facedown_def", "type": "position", "default": "POS_FACEDOWN_ATTACK"},
+            {"name": "no_flip", "type": "bool", "default": False},
+        ],
+        lua_template="Duel.ChangePosition({target},{pos_atk},{pos_facedown_atk},{pos_def},{pos_facedown_def},{no_flip})",
+        defaults={
+            "target": "g",
+            "pos_atk": "POS_FACEUP_DEFENSE",
+            "pos_facedown_atk": "POS_FACEDOWN_DEFENSE",
+            "pos_def": "POS_FACEUP_ATTACK",
+            "pos_facedown_def": "POS_FACEDOWN_ATTACK",
+            "no_flip": False,
+        },
+        psct_template="change the battle position of {target}",
+        description="Changes battle position(s) of card(s) with full position mapping and no_flip control.",
+    ),
+    _b(
+        "act_equip_card",
+        "Equip Card (Generalized)",
+        "action",
+        "linear_block",
+        inputs=[
+            {"name": "player", "type": "player", "default": "tp"},
+            {"name": "equip_card", "type": "card_ref", "default": "e:GetHandler()"},
+            {"name": "target_monster", "type": "card_ref", "default": "tc"},
+            {"name": "up", "type": "bool", "default": True},
+            {"name": "step", "type": "bool", "default": False},
+        ],
+        lua_template="Duel.Equip({player},{equip_card},{target_monster},{up},{step})",
+        defaults={
+            "player": "tp",
+            "equip_card": "e:GetHandler()",
+            "target_monster": "tc",
+            "up": True,
+            "step": False,
+        },
+        psct_template="equip {equip_card} to {target_monster}",
+        description="Equips a card to a monster with explicit face-up and step options.",
+    ),
+    _b(
+        "act_xyz_overlay",
+        "Xyz Material Attach / Detach",
+        "action",
+        "linear_block",
+        inputs=[
+            {"name": "mode", "type": "string", "default": "attach"},
+            {"name": "target", "type": "card_ref", "default": "e:GetHandler()"},
+            {"name": "materials_or_player", "type": "lua_expr", "default": "g"},
+            {"name": "min_count", "type": "int", "default": 1},
+            {"name": "max_count", "type": "int", "default": 1},
+            {"name": "reason", "type": "reason", "default": "REASON_EFFECT"},
+        ],
+        lua_template=(
+            'if "{mode}"=="detach" then\n'
+            "\t{target}:RemoveOverlayCard({materials_or_player},{min_count},{max_count},{reason})\n"
+            "else\n"
+            "\tDuel.Overlay({target},{materials_or_player})\n"
+            "end"
+        ),
+        defaults={
+            "mode": "attach",
+            "target": "e:GetHandler()",
+            "materials_or_player": "g",
+            "min_count": 1,
+            "max_count": 1,
+            "reason": "REASON_EFFECT",
+        },
+        psct_template="{mode} Xyz Material(s) on {target}",
+        description="Attaches Xyz Materials via Duel.Overlay or detaches via RemoveOverlayCard.",
+    ),
+    _b(
+        "act_place_or_set_card",
+        "Place, Set, or Move Card Sequence",
+        "action",
+        "linear_block",
+        inputs=[
+            {"name": "mode", "type": "string", "default": "move_to_field"},
+            {"name": "player", "type": "player", "default": "tp"},
+            {"name": "target", "type": "card_ref", "default": "tc"},
+            {"name": "dest_player", "type": "player", "default": "tp"},
+            {"name": "location", "type": "location", "default": "LOCATION_SZONE"},
+            {"name": "position", "type": "position", "default": "POS_FACEUP"},
+            {"name": "enabled_or_seq", "type": "lua_expr", "default": "true"},
+        ],
+        lua_template=(
+            'if "{mode}"=="sset" then\n'
+            "\tDuel.SSet({player},{target},{dest_player})\n"
+            'elseif "{mode}"=="move_sequence" then\n'
+            "\tDuel.MoveSequence({target},{enabled_or_seq})\n"
+            "else\n"
+            "\tDuel.MoveToField({target},{player},{dest_player},{location},{position},{enabled_or_seq})\n"
+            "end"
+        ),
+        defaults={
+            "mode": "move_to_field",
+            "player": "tp",
+            "target": "tc",
+            "dest_player": "tp",
+            "location": "LOCATION_SZONE",
+            "position": "POS_FACEUP",
+            "enabled_or_seq": "true",
+        },
+        psct_template="place or Set {target} on the field",
+        description="Moves a card onto the field (MoveToField), Sets it (SSet), or changes its zone sequence (MoveSequence).",
+    ),
+    _b(
+        "act_control_op",
+        "Take or Swap Control",
+        "action",
+        "linear_block",
+        inputs=[
+            {"name": "mode", "type": "string", "default": "take"},
+            {"name": "target", "type": "card_ref", "default": "tc"},
+            {"name": "target2", "type": "card_ref", "default": "tc2"},
+            {"name": "phase", "type": "phase", "default": "PHASE_END"},
+            {"name": "reset_count", "type": "int", "default": 1},
+            {"name": "zone", "type": "lua_expr", "default": "0xff"},
+        ],
+        lua_template=(
+            'if "{mode}"=="swap" then\n'
+            "\tDuel.SwapControl({target},{target2},{phase},{reset_count})\n"
+            "else\n"
+            "\tDuel.GetControl({target},tp,{phase},{reset_count},{zone})\n"
+            "end"
+        ),
+        defaults={
+            "mode": "take",
+            "target": "tc",
+            "target2": "tc2",
+            "phase": "PHASE_END",
+            "reset_count": 1,
+            "zone": "0xff",
+        },
+        psct_template="take or swap control of {target}",
+        description="Takes control of a monster (Duel.GetControl) or swaps control of two monsters (Duel.SwapControl).",
+    ),
+    _b(
+        "act_discard_or_mill",
+        "Discard from Hand or Mill Deck",
+        "action",
+        "linear_block",
+        inputs=[
+            {"name": "mode", "type": "string", "default": "discard_hand"},
+            {"name": "player", "type": "player", "default": "tp"},
+            {"name": "filter_expr", "type": "lua_expr", "default": "aux.TRUE"},
+            {"name": "min_count", "type": "int", "default": 1},
+            {"name": "max_count", "type": "int", "default": 1},
+            {"name": "reason", "type": "reason", "default": "REASON_EFFECT|REASON_DISCARD"},
+            {"name": "exclude", "type": "lua_expr", "default": "nil"},
+        ],
+        lua_template=(
+            'if "{mode}"=="mill" then\n'
+            "\tDuel.DiscardDeck({player},{min_count},{reason})\n"
+            "else\n"
+            "\tDuel.DiscardHand({player},{filter_expr},{min_count},{max_count},{reason},{exclude})\n"
+            "end"
+        ),
+        defaults={
+            "mode": "discard_hand",
+            "player": "tp",
+            "filter_expr": "aux.TRUE",
+            "min_count": 1,
+            "max_count": 1,
+            "reason": "REASON_EFFECT|REASON_DISCARD",
+            "exclude": "nil",
+        },
+        psct_template="discard or mill {min_count} card(s)",
+        description="Discards from hand (Duel.DiscardHand) or sends top cards of Deck to GY (Duel.DiscardDeck).",
+    ),
+    _b(
+        "act_lp_op",
+        "Modify Life Points",
+        "action",
+        "linear_block",
+        inputs=[
+            {"name": "mode", "type": "string", "default": "damage"},
+            {"name": "player", "type": "player", "default": "1-tp"},
+            {"name": "amount", "type": "int_expr", "default": 500},
+            {"name": "reason", "type": "reason", "default": "REASON_EFFECT"},
+            {"name": "step", "type": "bool", "default": False},
+        ],
+        lua_template=(
+            'if "{mode}"=="recover" then\n'
+            "\tDuel.Recover({player},{amount},{reason},{step})\n"
+            'elseif "{mode}"=="set_lp" then\n'
+            "\tDuel.SetLP({player},{amount})\n"
+            'elseif "{mode}"=="pay_lp" then\n'
+            "\tDuel.PayLPCost({player},{amount})\n"
+            "else\n"
+            "\tDuel.Damage({player},{amount},{reason},{step})\n"
+            "end"
+        ),
+        defaults={
+            "mode": "damage",
+            "player": "1-tp",
+            "amount": 500,
+            "reason": "REASON_EFFECT",
+            "step": False,
+        },
+        psct_template="{mode} {amount} LP for {player}",
+        description="Inflicts damage, recovers LP, sets LP, or pays LP cost.",
+    ),
+    _b(
+        "act_counter_op",
+        "Add or Remove Counters",
+        "action",
+        "linear_block",
+        inputs=[
+            {"name": "mode", "type": "string", "default": "add"},
+            {"name": "target", "type": "card_ref", "default": "e:GetHandler()"},
+            {"name": "counter_type", "type": "hex", "default": "0x1e00"},
+            {"name": "count", "type": "int_expr", "default": 1},
+            {"name": "reason", "type": "reason", "default": "REASON_EFFECT"},
+        ],
+        lua_template=(
+            'if "{mode}"=="remove" then\n'
+            "\t{target}:RemoveCounter(tp,{counter_type},{count},{reason})\n"
+            "else\n"
+            "\t{target}:AddCounter({counter_type},{count})\n"
+            "end"
+        ),
+        defaults={
+            "mode": "add",
+            "target": "e:GetHandler()",
+            "counter_type": "0x1e00",
+            "count": 1,
+            "reason": "REASON_EFFECT",
+        },
+        psct_template="{mode} {count} Counter(s) on {target}",
+        description="Adds or removes counters on a card.",
+    ),
+    _b(
+        "act_flag_effect",
+        "Register or Reset Flag Effect",
+        "action",
+        "linear_block",
+        inputs=[
+            {"name": "scope", "type": "string", "default": "card"},
+            {"name": "target_or_player", "type": "lua_expr", "default": "e:GetHandler()"},
+            {"name": "code", "type": "lua_expr", "default": "id"},
+            {"name": "reset", "type": "reset", "default": "RESET_EVENT|RESETS_STANDARD"},
+            {"name": "property", "type": "lua_expr", "default": "0"},
+            {"name": "reset_count", "type": "int", "default": 1},
+            {"name": "label", "type": "lua_expr", "default": "0"},
+            {"name": "mode", "type": "string", "default": "register"},
+        ],
+        lua_template=(
+            'if "{scope}"=="duel" then\n'
+            '\tif "{mode}"=="reset" then\n'
+            "\t\tDuel.ResetFlagEffect({target_or_player},{code})\n"
+            "\telse\n"
+            "\t\tDuel.RegisterFlagEffect({target_or_player},{code},{reset},{property},{reset_count},{label})\n"
+            "\tend\n"
+            "else\n"
+            '\tif "{mode}"=="reset" then\n'
+            "\t\t{target_or_player}:ResetFlagEffect({code})\n"
+            "\telse\n"
+            "\t\t{target_or_player}:RegisterFlagEffect({code},{reset},{property},{reset_count},{label})\n"
+            "\tend\n"
+            "end"
+        ),
+        defaults={
+            "scope": "card",
+            "target_or_player": "e:GetHandler()",
+            "code": "id",
+            "reset": "RESET_EVENT|RESETS_STANDARD",
+            "property": "0",
+            "reset_count": 1,
+            "label": "0",
+            "mode": "register",
+        },
+        psct_template="{mode} flag effect {code}",
+        description="Registers or resets a card or player flag effect.",
+    ),
+    _b(
+        "act_deck_manip",
+        "Deck / Hand / Extra Manipulation",
+        "action",
+        "linear_block",
+        inputs=[
+            {"name": "mode", "type": "string", "default": "confirm_decktop"},
+            {"name": "player", "type": "player", "default": "tp"},
+            {"name": "target_or_count", "type": "lua_expr", "default": "1"},
+        ],
+        lua_template=(
+            'if "{mode}"=="sort_decktop" then\n'
+            "\tDuel.SortDecktop({player},{player},{target_or_count})\n"
+            'elseif "{mode}"=="shuffle_deck" then\n'
+            "\tDuel.ShuffleDeck({player})\n"
+            'elseif "{mode}"=="shuffle_hand" then\n'
+            "\tDuel.ShuffleHand({player})\n"
+            'elseif "{mode}"=="shuffle_extra" then\n'
+            "\tDuel.ShuffleExtra({player})\n"
+            'elseif "{mode}"=="confirm_cards" then\n'
+            "\tDuel.ConfirmCards({player},{target_or_count})\n"
+            "else\n"
+            "\tDuel.ConfirmDecktop({player},{target_or_count})\n"
+            "end"
+        ),
+        defaults={
+            "mode": "confirm_decktop",
+            "player": "tp",
+            "target_or_count": "1",
+        },
+        psct_template="{mode} for {player}",
+        description="Confirms, sorts, or shuffles the Deck, Hand, Extra Deck, or revealed cards.",
+    ),
+    _b(
+        "act_random_chance",
+        "Coin, Dice, or Player Declaration",
+        "action",
+        "linear_block",
+        inputs=[
+            {"name": "mode", "type": "string", "default": "toss_coin"},
+            {"name": "player", "type": "player", "default": "tp"},
+            {"name": "args_expr", "type": "lua_expr", "default": "1"},
+            {"name": "var_name", "type": "string", "default": "res"},
+        ],
+        lua_template=(
+            "local {var_name}\n"
+            'if "{mode}"=="toss_dice" then\n'
+            "\t{var_name}=Duel.TossDice({player},{args_expr})\n"
+            'elseif "{mode}"=="announce_number" then\n'
+            "\t{var_name}=Duel.AnnounceNumber({player},{args_expr})\n"
+            'elseif "{mode}"=="announce_race" then\n'
+            "\t{var_name}=Duel.AnnounceRace({player},{args_expr})\n"
+            'elseif "{mode}"=="announce_attribute" then\n'
+            "\t{var_name}=Duel.AnnounceAttribute({player},{args_expr})\n"
+            'elseif "{mode}"=="announce_card" then\n'
+            "\t{var_name}=Duel.AnnounceCard({player},{args_expr})\n"
+            'elseif "{mode}"=="announce_level" then\n'
+            "\t{var_name}=Duel.AnnounceLevel({player},{args_expr})\n"
+            "else\n"
+            "\t{var_name}=Duel.TossCoin({player},{args_expr})\n"
+            "end"
+        ),
+        defaults={
+            "mode": "toss_coin",
+            "player": "tp",
+            "args_expr": "1",
+            "var_name": "res",
+        },
+        psct_template="perform {mode} for {player}",
+        description="Tosses coins, rolls dice, or prompts player to announce a number, Type, Attribute, card name, or Level.",
+    ),
+    _b(
+        "act_create_token",
+        "Create Token Card",
+        "action",
+        "linear_block",
+        inputs=[
+            {"name": "var_name", "type": "string", "default": "token"},
+            {"name": "player", "type": "player", "default": "tp"},
+            {"name": "token_code", "type": "card_code", "default": "990000001"},
+        ],
+        lua_template="local {var_name}=Duel.CreateToken({player},{token_code})",
+        defaults={"var_name": "token", "player": "tp", "token_code": "990000001"},
+        psct_template="create Token {token_code}",
+        description="Creates a Monster Token object bound to a local variable via Duel.CreateToken.",
+    ),
+    _b(
+        "act_negate_op",
+        "Negate Attack / Activation / Effect / Summon",
+        "action",
+        "linear_block",
+        inputs=[
+            {"name": "mode", "type": "string", "default": "activation"},
+            {"name": "target_expr", "type": "lua_expr", "default": "ev"},
+            {"name": "reset", "type": "reset", "default": "RESET_TURN_SET"},
+        ],
+        lua_template=(
+            'if "{mode}"=="attack" then\n'
+            "\tDuel.NegateAttack()\n"
+            'elseif "{mode}"=="effect" then\n'
+            "\tDuel.NegateEffect({target_expr})\n"
+            'elseif "{mode}"=="related_chain" then\n'
+            "\tDuel.NegateRelatedChain({target_expr},{reset})\n"
+            'elseif "{mode}"=="summon" then\n'
+            "\tDuel.NegateSummon({target_expr})\n"
+            "else\n"
+            "\tDuel.NegateActivation({target_expr})\n"
+            "end"
+        ),
+        defaults={
+            "mode": "activation",
+            "target_expr": "ev",
+            "reset": "RESET_TURN_SET",
+        },
+        psct_template="negate {mode}",
+        description="Negates an attack, chain activation, chain effect, related chain, or inherent summon.",
+    ),
+    _b(
+        "act_break_effect",
+        "Break Effect (PSCT 'then')",
+        "action",
+        "linear_block",
+        inputs=[],
+        lua_template="Duel.BreakEffect()",
+        defaults={},
+        psct_template="then",
+        description="Inserts a Duel.BreakEffect() timing separation between sequential resolution steps.",
+    ),
+    _b(
+        "act_ui_hint",
+        "Show UI / Selection Hint",
+        "action",
+        "linear_block",
+        inputs=[
+            {"name": "hint_type", "type": "lua_expr", "default": "HINT_SELECTMSG"},
+            {"name": "player", "type": "player", "default": "tp"},
+            {"name": "message_expr", "type": "lua_expr", "default": "HINTMSG_TARGET"},
+        ],
+        lua_template=(
+            'if "{hint_type}"=="client_hint" then\n'
+            "\taux.RegisterClientHint(e:GetHandler(),nil,{player},1,0,{message_expr},nil)\n"
+            "else\n"
+            "\tDuel.Hint({hint_type},{player},{message_expr})\n"
+            "end"
+        ),
+        defaults={
+            "hint_type": "HINT_SELECTMSG",
+            "player": "tp",
+            "message_expr": "HINTMSG_TARGET",
+        },
+        psct_template="display hint to {player}",
+        description="Displays a Duel.Hint prompt or registers a client hint via aux.RegisterClientHint.",
+    ),
+    _b(
+        "act_set_effect_label",
+        "Set Effect Label or Card Target",
+        "action",
+        "linear_block",
+        inputs=[
+            {"name": "mode", "type": "string", "default": "set_label"},
+            {"name": "target", "type": "card_ref", "default": "e"},
+            {"name": "value_expr", "type": "lua_expr", "default": "0"},
+        ],
+        lua_template=(
+            'if "{mode}"=="set_label_object" then\n'
+            "\t{target}:SetLabelObject({value_expr})\n"
+            'elseif "{mode}"=="set_card_target" then\n'
+            "\t{target}:SetCardTarget({value_expr})\n"
+            'elseif "{mode}"=="cancel_card_target" then\n'
+            "\t{target}:CancelCardTarget({value_expr})\n"
+            "else\n"
+            "\t{target}:SetLabel({value_expr})\n"
+            "end"
+        ),
+        defaults={
+            "mode": "set_label",
+            "target": "e",
+            "value_expr": "0",
+        },
+        psct_template="track {value_expr} on {target}",
+        description="Stores an integer label or object on an Effect, or sets/cancels a persistent Card target.",
+    ),
+    _b(
+        "act_guard_return",
+        "Early-Exit Guard Return",
+        "action",
+        "linear_block",
+        inputs=[
+            {"name": "condition_expr", "type": "lua_expr", "default": "false"},
+            {"name": "return_expr", "type": "lua_expr", "default": ""},
+            {"name": "negated", "type": "bool", "default": False},
+        ],
+        lua_template=(
+            "if {negated} then\n"
+            "\tif not ({condition_expr}) then return {return_expr} end\n"
+            "else\n"
+            "\tif {condition_expr} then return {return_expr} end\n"
+            "end"
+        ),
+        defaults={
+            "condition_expr": "false",
+            "return_expr": "",
+            "negated": False,
+        },
+        psct_template="if {condition_expr} holds, stop",
+        description="Early-exit guard that returns from the current callback when the condition (or its negation) holds.",
+    ),
+    _b(
+        "act_bind_value",
+        "Bind Local Value",
+        "action",
+        "linear_block",
+        inputs=[
+            {"name": "var_name", "type": "string", "default": "val"},
+            {"name": "value_expr", "type": "lua_expr", "default": "0"},
+            {"name": "kind", "type": "string", "default": "value"},
+        ],
+        lua_template="local {var_name}={value_expr}",
+        defaults={"var_name": "val", "value_expr": "0", "kind": "value"},
+        psct_template="compute {var_name} as {value_expr}",
+        description="Binds a structured local card, group, count, flag, or value expression.",
+    ),
+    _b(
+        "act_group_op",
+        "Group / Card Collection Operation",
+        "action",
+        "linear_block",
+        inputs=[
+            {"name": "op", "type": "string", "default": "AddCard"},
+            {"name": "target", "type": "card_ref", "default": "g"},
+            {"name": "arg_expr", "type": "lua_expr", "default": "tc"},
+        ],
+        lua_template=(
+            'if "{op}"=="GetFirst" or "{op}"=="GetNext" or "{op}"=="DeleteGroup" or "{op}"=="KeepAlive" or "{op}"=="Clear" then\n'
+            "\t{target}:{op}()\n"
+            "else\n"
+            "\t{target}:{op}({arg_expr})\n"
+            "end"
+        ),
+        defaults={"op": "AddCard", "target": "g", "arg_expr": "tc"},
+        psct_template="{op} on {target}",
+        description="Applies a Group or Card collection operation such as AddCard, RemoveCard, Merge, Sub, Filter, or Clear.",
+    ),
+    # --- Structured Visual Loops ---
+    _b(
+        "loop_for_each_card",
+        "For Each Card in Iterator",
+        "branch",
+        "branch_node",
+        inputs=[
+            {"name": "var_name", "type": "string", "default": "tc"},
+            {"name": "iter_expr", "type": "lua_expr", "default": "aux.Next(g)"},
+        ],
+        branches=[{"name": "steps"}],
+        lua_template="for {var_name} in {iter_expr} do\nend",
+        defaults={"var_name": "tc", "iter_expr": "aux.Next(g)"},
+        psct_template="for each {var_name} in {iter_expr}, {steps}",
+        description="Iterates over each card yielded by an iterator expression such as aux.Next(g) or g:Iter().",
+    ),
+    _b(
+        "loop_numeric",
+        "Numeric For Loop",
+        "branch",
+        "branch_node",
+        inputs=[
+            {"name": "var_name", "type": "string", "default": "i"},
+            {"name": "start_expr", "type": "int_expr", "default": "1"},
+            {"name": "end_expr", "type": "int_expr", "default": "1"},
+            {"name": "step_expr", "type": "int_expr", "default": "1"},
+        ],
+        branches=[{"name": "steps"}],
+        lua_template="for {var_name}={start_expr},{end_expr},{step_expr} do\nend",
+        defaults={
+            "var_name": "i",
+            "start_expr": "1",
+            "end_expr": "1",
+            "step_expr": "1",
+        },
+        psct_template="repeat from {start_expr} to {end_expr}: {steps}",
+        description="Repeats nested steps over a numeric range with explicit start, end, and step.",
+    ),
+    # --- Generalized Target & Cost Blocks ---
+    _b(
+        "target_select_cards",
+        "Select Target Card(s) (Generalized)",
+        "target",
+        "linear_block",
+        inputs=[
+            {"name": "var_name", "type": "string", "default": "g"},
+            {"name": "player", "type": "player", "default": "tp"},
+            {"name": "filter_expr", "type": "lua_expr", "default": "aux.TRUE"},
+            {"name": "loc_self", "type": "location", "default": "0"},
+            {"name": "loc_opp", "type": "location", "default": "LOCATION_ONFIELD"},
+            {"name": "min_count", "type": "int", "default": 1},
+            {"name": "max_count", "type": "int", "default": 1},
+            {"name": "exclude", "type": "lua_expr", "default": "nil"},
+            {"name": "extra_args", "type": "lua_expr", "default": ""},
+            {"name": "hint_msg", "type": "lua_expr", "default": "HINTMSG_TARGET"},
+            {"name": "chkc_expr", "type": "lua_expr", "default": "true"},
+            {"name": "chk0_expr", "type": "lua_expr", "default": "true"},
+        ],
+        lua_template=(
+            "if chkc then return {chkc_expr} end\n"
+            "if chk==0 then return {chk0_expr} and Duel.IsExistingTarget({filter_expr},{player},{loc_self},{loc_opp},{min_count},{exclude}{extra_args}) end\n"
+            "Duel.Hint(HINT_SELECTMSG,{player},{hint_msg})\n"
+            "local {var_name}=Duel.SelectTarget({player},{filter_expr},{player},{loc_self},{loc_opp},{min_count},{max_count},{exclude}{extra_args})"
+        ),
+        defaults={
+            "var_name": "g",
+            "player": "tp",
+            "filter_expr": "aux.TRUE",
+            "loc_self": "0",
+            "loc_opp": "LOCATION_ONFIELD",
+            "min_count": 1,
+            "max_count": 1,
+            "exclude": "nil",
+            "extra_args": "",
+            "hint_msg": "HINTMSG_TARGET",
+            "chkc_expr": "true",
+            "chk0_expr": "true",
+        },
+        psct_template="target {min_count} to {max_count} matching card(s)",
+        description="Generalized targeting block supporting custom chkc/chk==0 checks, exclusions, extra args, and hint messages.",
+    ),
+    _b(
+        "target_check_requirement",
+        "Target Legality / chkc Requirement",
+        "target",
+        "linear_block",
+        inputs=[
+            {"name": "check_expr", "type": "lua_expr", "default": "true"},
+            {"name": "chkc_expr", "type": "lua_expr", "default": "false"},
+        ],
+        lua_template=(
+            "if chkc then return {chkc_expr} end\n"
+            "if chk==0 then return {check_expr} end"
+        ),
+        defaults={"check_expr": "true", "chkc_expr": "false"},
+        psct_template="verify activation legality",
+        description="Emits chkc and chk==0 legality checks inside an effect's target callback.",
+    ),
+    _b(
+        "target_operation_info",
+        "Set Operation Info / Possible Info",
+        "target",
+        "linear_block",
+        inputs=[
+            {"name": "possible", "type": "bool", "default": False},
+            {"name": "chain_index", "type": "int", "default": 0},
+            {"name": "category", "type": "category", "default": "CATEGORY_DESTROY"},
+            {"name": "targets_expr", "type": "lua_expr", "default": "g"},
+            {"name": "count_expr", "type": "int_expr", "default": "#g"},
+            {"name": "player_expr", "type": "player", "default": "0"},
+            {"name": "location_expr", "type": "location", "default": "0"},
+        ],
+        lua_template=(
+            "if {possible} then\n"
+            "\tDuel.SetPossibleOperationInfo({chain_index},{category},{targets_expr},{count_expr},{player_expr},{location_expr})\n"
+            "else\n"
+            "\tDuel.SetOperationInfo({chain_index},{category},{targets_expr},{count_expr},{player_expr},{location_expr})\n"
+            "end"
+        ),
+        defaults={
+            "possible": False,
+            "chain_index": 0,
+            "category": "CATEGORY_DESTROY",
+            "targets_expr": "g",
+            "count_expr": "#g",
+            "player_expr": "0",
+            "location_expr": "0",
+        },
+        psct_template="declare operation info ({category})",
+        description="Declares Duel.SetOperationInfo or Duel.SetPossibleOperationInfo for the effect.",
+    ),
+    _b(
+        "target_player_param",
+        "Set Target Player or Parameter",
+        "target",
+        "linear_block",
+        inputs=[
+            {"name": "mode", "type": "string", "default": "target_player"},
+            {"name": "value_expr", "type": "lua_expr", "default": "tp"},
+        ],
+        lua_template=(
+            'if "{mode}"=="target_param" then\n'
+            "\tDuel.SetTargetParam({value_expr})\n"
+            "else\n"
+            "\tDuel.SetTargetPlayer({value_expr})\n"
+            "end"
+        ),
+        defaults={"mode": "target_player", "value_expr": "tp"},
+        psct_template="set {mode} to {value_expr}",
+        description="Sets Duel.SetTargetPlayer or Duel.SetTargetParam inside a target callback.",
+    ),
+    _b(
+        "target_chain_limit",
+        "Target Chain Response Limit",
+        "target",
+        "linear_block",
+        inputs=[
+            {"name": "limit_expr", "type": "lua_expr", "default": "aux.FALSE"},
+            {"name": "till_chain_end", "type": "bool", "default": False},
+        ],
+        lua_template=(
+            "if {till_chain_end} then\n"
+            "\tDuel.SetChainLimitTillChainEnd({limit_expr})\n"
+            "else\n"
+            "\tDuel.SetChainLimit({limit_expr})\n"
+            "end"
+        ),
+        defaults={"limit_expr": "aux.FALSE", "till_chain_end": False},
+        psct_template="restrict chain responses",
+        description="Applies Duel.SetChainLimit or Duel.SetChainLimitTillChainEnd during targeting.",
+    ),
+    _b(
+        "cost_check_and_pay",
+        "Check and Pay Cost (Generalized)",
+        "cost",
+        "linear_block",
+        inputs=[
+            {"name": "chk0_expr", "type": "lua_expr", "default": "true"},
+            {"name": "action_kind", "type": "string", "default": "pay_lp"},
+            {"name": "target_expr", "type": "lua_expr", "default": "nil"},
+            {"name": "player", "type": "player", "default": "tp"},
+            {"name": "loc_self", "type": "location", "default": "LOCATION_HAND"},
+            {"name": "loc_opp", "type": "location", "default": "0"},
+            {"name": "min_count", "type": "int", "default": 1},
+            {"name": "max_count", "type": "int", "default": 1},
+            {"name": "filter_expr", "type": "lua_expr", "default": "aux.TRUE"},
+            {"name": "reason", "type": "reason", "default": "REASON_COST"},
+            {"name": "amount_expr", "type": "int_expr", "default": 500},
+        ],
+        lua_template=(
+            "if chk==0 then return {chk0_expr} end\n"
+            'if "{action_kind}"=="discard" then\n'
+            "\tDuel.DiscardHand({player},{filter_expr},{min_count},{max_count},{reason},{target_expr})\n"
+            'elseif "{action_kind}"=="release" then\n'
+            "\tlocal g=Duel.SelectMatchingCard({player},{filter_expr},{player},{loc_self},{loc_opp},{min_count},{max_count},{target_expr})\n"
+            "\tDuel.Release(g,{reason})\n"
+            'elseif "{action_kind}"=="to_grave" then\n'
+            "\tlocal g=Duel.SelectMatchingCard({player},{filter_expr},{player},{loc_self},{loc_opp},{min_count},{max_count},{target_expr})\n"
+            "\tDuel.SendtoGrave(g,{reason})\n"
+            'elseif "{action_kind}"=="remove" then\n'
+            "\tlocal g=Duel.SelectMatchingCard({player},{filter_expr},{player},{loc_self},{loc_opp},{min_count},{max_count},{target_expr})\n"
+            "\tDuel.Remove(g,POS_FACEUP,{reason})\n"
+            'elseif "{action_kind}"=="detach" then\n'
+            "\te:GetHandler():RemoveOverlayCard({player},{min_count},{max_count},{reason})\n"
+            'elseif "{action_kind}"=="remove_counter" then\n'
+            "\te:GetHandler():RemoveCounter({player},{amount_expr},{min_count},{reason})\n"
+            'elseif "{action_kind}"=="confirm" then\n'
+            "\tlocal g=Duel.SelectMatchingCard({player},{filter_expr},{player},{loc_self},{loc_opp},{min_count},{max_count},{target_expr})\n"
+            "\tDuel.ConfirmCards(1-{player},g)\n"
+            'elseif "{action_kind}"=="mill" then\n'
+            "\tDuel.DiscardDeck({player},{min_count},{reason})\n"
+            "else\n"
+            "\tDuel.PayLPCost({player},{amount_expr})\n"
+            "end"
+        ),
+        defaults={
+            "chk0_expr": "true",
+            "action_kind": "pay_lp",
+            "target_expr": "nil",
+            "player": "tp",
+            "loc_self": "LOCATION_HAND",
+            "loc_opp": "0",
+            "min_count": 1,
+            "max_count": 1,
+            "filter_expr": "aux.TRUE",
+            "reason": "REASON_COST",
+            "amount_expr": 500,
+        },
+        psct_template="pay cost ({action_kind})",
+        description="Generalized cost block combining a chk==0 legality check with LP, discard, Tribute, GY, banish, detach, counter, confirm, or mill cost payment.",
+    ),
+    _b(
+        "cost_activity_lock",
+        "Activity / Oath Restriction Cost",
+        "cost",
+        "linear_block",
+        inputs=[
+            {"name": "activity_kind", "type": "string", "default": "spsummon"},
+            {"name": "counter_id", "type": "lua_expr", "default": "id"},
+            {"name": "lock_code", "type": "effect_code", "default": "EFFECT_CANNOT_SPECIAL_SUMMON"},
+            {"name": "lock_target_expr", "type": "lua_expr", "default": "1"},
+            {"name": "description", "type": "lua_expr", "default": "0"},
+        ],
+        lua_template=(
+            "if chk==0 then\n"
+            '\tif "{activity_kind}"=="attack" then\n'
+            "\t\treturn Duel.GetActivityCount(tp,ACTIVITY_ATTACK)==0\n"
+            '\telseif "{activity_kind}"=="spsummon" then\n'
+            "\t\treturn Duel.GetActivityCount(tp,ACTIVITY_SPSUMMON)==0\n"
+            '\telseif "{activity_kind}"=="custom" then\n'
+            "\t\treturn Duel.GetCustomActivityCount({counter_id},tp,ACTIVITY_CUSTOM)==0\n"
+            "\telse\n"
+            "\t\treturn Duel.GetCustomActivityCount({counter_id},tp,ACTIVITY_CHAIN)==0\n"
+            "\tend\n"
+            "end\n"
+            "local e_lock=Effect.CreateEffect(e:GetHandler())\n"
+            "e_lock:SetType(EFFECT_TYPE_FIELD)\n"
+            "e_lock:SetProperty(EFFECT_FLAG_PLAYER_TARGET|EFFECT_FLAG_OATH|EFFECT_FLAG_CLIENT_HINT)\n"
+            "e_lock:SetCode({lock_code})\n"
+            "e_lock:SetTargetRange(1,0)\n"
+            "if {description}~=0 then e_lock:SetDescription({description}) end\n"
+            "if {lock_target_expr}~=1 then e_lock:SetTarget({lock_target_expr}) end\n"
+            "e_lock:SetReset(RESET_PHASE|PHASE_END)\n"
+            "Duel.RegisterEffect(e_lock,tp)"
+        ),
+        defaults={
+            "activity_kind": "spsummon",
+            "counter_id": "id",
+            "lock_code": "EFFECT_CANNOT_SPECIAL_SUMMON",
+            "lock_target_expr": "1",
+            "description": "0",
+        },
+        psct_template="apply turn oath restriction ({activity_kind})",
+        description="Enforces an activity count check at chk==0 and registers an oath lock for the rest of the turn.",
+    ),
+    _b(
+        "cost_set_label",
+        "Set Label in Cost",
+        "cost",
+        "linear_block",
+        inputs=[
+            {"name": "label_value", "type": "lua_expr", "default": "1"},
+            {"name": "chk0_expr", "type": "lua_expr", "default": "true"},
+        ],
+        lua_template=(
+            "if chk==0 then return {chk0_expr} end\n"
+            "e:SetLabel({label_value})"
+        ),
+        defaults={"label_value": "1", "chk0_expr": "true"},
+        psct_template="record cost state ({label_value})",
+        description="Records a numeric or bitmask label on the effect during cost payment.",
+    ),
+    # --- Card-Level Setup & Procedure Blocks ---
+    _b(
+        "proc_revive_limit",
+        "Enable Revive Limit",
+        "modifier",
+        "linear_block",
+        inputs=[],
+        lua_template="c:EnableReviveLimit()",
+        defaults={},
+        psct_template="Must first be properly Summoned.",
+        description="Marks this card with c:EnableReviveLimit() in initial_effect.",
+    ),
+    _b(
+        "proc_card_property",
+        "Card Initialization Method Call",
+        "modifier",
+        "linear_block",
+        inputs=[
+            {"name": "method", "type": "string", "default": "AddMustBeRitualSummoned"},
+            {"name": "args_expr", "type": "lua_expr", "default": ""},
+        ],
+        lua_template="c:{method}({args_expr})",
+        defaults={"method": "AddMustBeRitualSummoned", "args_expr": ""},
+        psct_template="configure card property {method}",
+        description="Calls a card-level setup method such as EnableCounterPermit, SetUniqueOnField, AddSetcodesRule, or AddMustBeRitualSummoned on c.",
+    ),
+    _b(
+        "proc_helper_call",
+        "Card Initialization Helper Call",
+        "modifier",
+        "linear_block",
+        inputs=[
+            {"name": "helper_call", "type": "string", "default": "aux.AddEquipProcedure"},
+            {"name": "args_expr", "type": "lua_expr", "default": "c"},
+        ],
+        lua_template="{helper_call}({args_expr})",
+        defaults={"helper_call": "aux.AddEquipProcedure", "args_expr": "c"},
+        psct_template="register procedure {helper_call}",
+        description="Calls a global/auxiliary card setup helper such as aux.AddEquipProcedure, aux.AddLavaGolemProcedure, or Duel.AddCustomActivityCounter.",
+    ),
 )
 
 

@@ -336,9 +336,43 @@ def verify_card_in_engine(
                 if mtype == "SELECT_UNSELECT_CARD":
                     if msg.get("finishable") or msg.get("cancelable"):
                         return r.encode_cancel_cards()
-                    return r.encode_select_cards([0])
-                if mtype == "SELECT_PLACE":
+                    return r.encode_select_unselect_card(0)
+                if mtype in ("SELECT_PLACE", "SELECT_DISFIELD"):
                     return r.encode_select_place_first(msg)
+                if mtype == "SELECT_POSITION":
+                    positions = int(msg.get("positions", 1))
+                    for bit in (1, 4, 2, 8):
+                        if positions & bit:
+                            return r.encode_position(bit)
+                    return r.encode_position(1)
+                if mtype == "ANNOUNCE_RACE":
+                    avail = int(msg.get("available", 1))
+                    cnt = max(1, int(msg.get("count", 1)))
+                    mask = 0
+                    picked = 0
+                    for b in range(64):
+                        if avail & (1 << b):
+                            mask |= 1 << b
+                            picked += 1
+                            if picked >= cnt:
+                                break
+                    return r.encode_announce_bitmask(mask or 1, wide=True)
+                if mtype == "ANNOUNCE_ATTRIB":
+                    avail = int(msg.get("available", 1))
+                    cnt = max(1, int(msg.get("count", 1)))
+                    mask = 0
+                    picked = 0
+                    for b in range(32):
+                        if avail & (1 << b):
+                            mask |= 1 << b
+                            picked += 1
+                            if picked >= cnt:
+                                break
+                    return r.encode_announce_bitmask(mask or 1, wide=False)
+                if mtype == "ANNOUNCE_CARD":
+                    return r.encode_announce_card(990999901)
+                if mtype == "ANNOUNCE_NUMBER":
+                    return r.encode_announce_number(0)
                 if mtype == "SELECT_CHAIN":
                     return r.encode_pass_chain()
                 if mtype in ("SELECT_YESNO", "SELECT_EFFECTYN"):
