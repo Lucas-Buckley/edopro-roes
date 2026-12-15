@@ -110,3 +110,41 @@ jobs:
           export PKG_CONFIG_PATH="/opt/homebrew/lib/pkgconfig:/opt/homebrew/opt/libgit2/lib/pkgconfig:/opt/homebrew/opt/libevent/lib/pkgconfig:/opt/homebrew/opt/freetype/lib/pkgconfig:/opt/homebrew/opt/sqlite/lib/pkgconfig:/opt/homebrew/opt/curl/lib/pkgconfig:${PKG_CONFIG_PATH:-}"
           meson setup build-macos -Dbuildtype=release -Dsound=miniaudio
           ninja -C build-macos
+
+  client-build-windows:
+    runs-on: windows-2022
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - name: Checkout repository with submodules
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Set up MSYS2 MinGW-w64 toolchain and dependencies
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: true
+          install: >-
+            mingw-w64-x86_64-gcc
+            mingw-w64-x86_64-meson
+            mingw-w64-x86_64-ninja
+            mingw-w64-x86_64-pkgconf
+            mingw-w64-x86_64-cmake
+            mingw-w64-x86_64-freetype
+            mingw-w64-x86_64-libgit2
+            mingw-w64-x86_64-libevent
+            mingw-w64-x86_64-nlohmann-json
+            mingw-w64-x86_64-fmt
+            mingw-w64-x86_64-curl
+            mingw-w64-x86_64-sqlite3
+            mingw-w64-x86_64-libpng
+            mingw-w64-x86_64-libjpeg-turbo
+
+      - name: Configure and compile EDOPro Windows client
+        run: |
+          meson setup build-win -Dbuildtype=release
+          ninja -C build-win

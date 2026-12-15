@@ -5,6 +5,9 @@
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <windows.h>
 #include <objbase.h>
 #include <shellapi.h>
@@ -15,6 +18,8 @@
 #include <mutex>
 #include <string>
 #include <vector>
+
+#include "utils.h"
 
 namespace {
 
@@ -287,7 +292,7 @@ void EnsureComApartmentInitialized() {
 	if(!ole32)
 		ole32 = LoadLibraryW(L"ole32.dll");
 	if(ole32) {
-		auto pCoInitEx = reinterpret_cast<PFN_CoInitializeEx>(GetProcAddress(ole32, "CoInitializeEx"));
+		auto pCoInitEx = function_cast<PFN_CoInitializeEx>(GetProcAddress(ole32, "CoInitializeEx"));
 		if(pCoInitEx) {
 			pCoInitEx(nullptr, COINIT_APARTMENTTHREADED);
 		}
@@ -319,7 +324,7 @@ bool EnsureWebView2LoaderLoaded() {
 	}
 	if(!g_webView2Loader)
 		return false;
-	g_createEnvFn = reinterpret_cast<PFN_CreateCoreWebView2EnvironmentWithOptions>(
+	g_createEnvFn = function_cast<PFN_CreateCoreWebView2EnvironmentWithOptions>(
 		GetProcAddress(g_webView2Loader, "CreateCoreWebView2EnvironmentWithOptions"));
 	return g_createEnvFn != nullptr;
 }
@@ -609,7 +614,7 @@ LRESULT CALLBACK StudioContainerWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
 		}
 		case WM_DRAWITEM: {
 			const auto* dis = reinterpret_cast<const DRAWITEMSTRUCT*>(lParam);
-			if(dis && dis->CtlID == kCloseButtonId) {
+			if(dis && dis->CtlID == static_cast<UINT>(kCloseButtonId)) {
 				const bool pressed = (dis->itemState & ODS_SELECTED) != 0;
 				const COLORREF fillCol = pressed ? RGB(52, 65, 87) : RGB(36, 45, 61);
 				HBRUSH fillBrush = CreateSolidBrush(fillCol);

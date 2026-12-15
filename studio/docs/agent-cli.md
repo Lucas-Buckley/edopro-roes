@@ -77,6 +77,26 @@ studio.cli mechanics list --json
 studio.cli mechanics save <creator_id>/<pack_id> --json-file <mechanics.json> --json
 ```
 
+## Official Card Explorer & Corpus Benchmark
+
+Inspect official Yu-Gi-Oh! cards from `cards.cdb` + `CardScripts`, measure 3-way **PSCT ↔ Visual Blocks ↔ Lua** coverage, clone official cards into a custom workspace pack, or run the corpus benchmark directly:
+
+```bash
+studio.cli official search [--query <text_or_passcode>] [--type <monster|spell|trap|fusion|ritual|synchro|xyz|link|pendulum>] [--attribute <mask>] [--race <mask>] [--staples-only] [--limit 30] [--offset 0] --json
+studio.cli official inspect <passcode> --json
+studio.cli official clone <passcode> --workspace <creator_id>/<pack_id> [--name <new_name>] --json
+studio.cli official benchmark [--limit <n>] [--staples-only] [--verify-ocgcore] --json
+
+# Standalone corpus benchmark runner (scans all official CardScripts by default)
+python3 -m studio.compiler.corpus_benchmark [--staples-only] [--verify-ocgcore] [--limit <n>] [--json]
+```
+
+Equivalent local HTTP API endpoints (`studio/server.py`):
+- `GET /api/official/search?q=<query>&type=<type>&attribute=<mask>&race=<mask>&staples_only=<bool>&limit=<n>&offset=<n>`
+- `GET /api/official/card/<passcode>`
+- `GET /api/official/benchmark?limit=<n>&staples_only=<bool>&verify_ocgcore=<bool>`
+- `POST /api/official/clone` (`{"passcode": <int>, "workspace_key": "<creator_id>/<pack_id>", "new_name": "<optional>"}`)
+
 ## Publishing & Zero-Upkeep Rooms
 
 ```bash

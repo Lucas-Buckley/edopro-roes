@@ -205,6 +205,10 @@ endif
 
 if host_machine.system() == 'windows'
 	edopro_deps += cpp.find_library('ws2_32')
+	edopro_deps += cpp.find_library('shell32')
+	edopro_deps += cpp.find_library('gdi32')
+	edopro_deps += cpp.find_library('user32')
+	edopro_deps += cpp.find_library('ole32')
 elif host_machine.system() == 'darwin'
 	edopro_deps += dependency('appleframeworks', modules: 'Foundation')
 	if host_machine.subsystem() == 'macos'
