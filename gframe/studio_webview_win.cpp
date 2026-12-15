@@ -1029,6 +1029,9 @@ bool StudioWebView::Navigate(const std::string& url) {
 	return Open(url, titleCopy);
 }
 
+void StudioWebView::PumpEvents() {
+}
+
 } // namespace ygo
 
 #endif // _WIN32

@@ -11,6 +11,7 @@ public:
 	static void Close();
 	static bool IsOpen();
 	static bool Navigate(const std::string& url);
+	static void PumpEvents();
 };
 
 } // namespace ygo

@@ -1790,6 +1790,19 @@ bool ClientField::OnCommonEvent(const irr::SEvent& event, bool& stopPropagation)
 		stopPropagation = true;
 		return true;
 	}
+	if(StudioWebView::IsOpen()) {
+		switch(event.EventType) {
+		case irr::EET_GUI_EVENT:
+		case irr::EET_MOUSE_INPUT_EVENT:
+		case irr::EET_KEY_INPUT_EVENT:
+		case irr::EET_TOUCH_INPUT_EVENT:
+		case irr::EET_JOYSTICK_INPUT_EVENT:
+			stopPropagation = true;
+			return true;
+		default:
+			break;
+		}
+	}
 	switch(event.EventType) {
 	case irr::EET_GUI_EVENT: {
 		auto id = event.GUIEvent.Caller->getID();

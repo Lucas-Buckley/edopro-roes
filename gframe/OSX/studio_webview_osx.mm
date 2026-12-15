@@ -61,6 +61,32 @@ NSString* ToNSString(const std::string& str) {
 	return YES;
 }
 
+- (BOOL)performKeyEquivalent:(NSEvent*)event {
+	if([super performKeyEquivalent:event])
+		return YES;
+	if(([event modifierFlags] & NSEventModifierFlagDeviceIndependentFlagsMask) == NSEventModifierFlagCommand) {
+		NSString* chars = [event charactersIgnoringModifiers];
+		SEL action = nullptr;
+		if([chars isEqualToString:@"a"])
+			action = @selector(selectAll:);
+		else if([chars isEqualToString:@"c"])
+			action = @selector(copy:);
+		else if([chars isEqualToString:@"v"])
+			action = @selector(paste:);
+		else if([chars isEqualToString:@"x"])
+			action = @selector(cut:);
+		else if([chars isEqualToString:@"z"])
+			action = @selector(undo:);
+		if(action && [self tryToPerform:action with:nil])
+			return YES;
+	} else if(([event modifierFlags] & NSEventModifierFlagDeviceIndependentFlagsMask) == (NSEventModifierFlagCommand | NSEventModifierFlagShift)) {
+		NSString* chars = [[event charactersIgnoringModifiers] lowercaseString];
+		if([chars isEqualToString:@"z"] && [self tryToPerform:@selector(redo:) with:nil])
+			return YES;
+	}
+	return NO;
+}
+
 @end
 
 @interface StudioWebViewController : NSObject <WKUIDelegate, WKNavigationDelegate, NSWindowDelegate> {
@@ -590,6 +616,27 @@ bool StudioWebView::Navigate(const std::string& url) {
 	});
 
 	return true;
+}
+
+void StudioWebView::PumpEvents() {
+	if(!IsOpen() || !NSApp || ![NSThread isMainThread])
+		return;
+	@autoreleasepool {
+		bool dispatchedAny = false;
+		while(IsOpen()) {
+			NSEvent* event = [NSApp nextEventMatchingMask:NSEventMaskAny
+			                                    untilDate:[NSDate distantPast]
+			                                       inMode:NSDefaultRunLoopMode
+			                                      dequeue:YES];
+			if(!event)
+				break;
+			[NSApp sendEvent:event];
+			dispatchedAny = true;
+		}
+		if(dispatchedAny) {
+			[NSApp updateWindows];
+		}
+	}
 }
 
 } // namespace ygo
