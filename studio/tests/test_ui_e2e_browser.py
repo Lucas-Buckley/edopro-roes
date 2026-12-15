@@ -1625,6 +1625,11 @@ class StudioBrowserE2ETests(unittest.TestCase):
             room_page_text = str(cdp.eval_js("document.body.innerText"))
             self.assertIn("Joining Network Requirements", room_page_text)
             self.assertIn("never need UPnP", room_page_text)
+            self.assertIn("Built-in P2P", room_page_text)
+            cdp.wait_js(
+                "document.body.innerText.includes('Built-in P2P: Ready')",
+                desc="Reachability discovery reports Built-in P2P: Ready",
+            )
             swept_room = cdp.assert_all_visible_inputs_editable("Play & Host Room page")
             self.assertGreaterEqual(swept_room, 6)
 
@@ -1670,9 +1675,10 @@ class StudioBrowserE2ETests(unittest.TestCase):
                 desc="Inspect Room Code button",
             )
             cdp.wait_js(
-                "document.body.innerText.includes('Sync & Prepare to Join') && "
+                "document.body.innerText.includes('Sync, Connect P2P & Prepare') && "
+                "document.body.innerText.includes('Built-in Encrypted P2P') && "
                 "document.body.innerText.includes('UI Test Room')",
-                desc="Decoded room displays dynamic joiner transport guidance",
+                desc="Decoded room displays dynamic joiner transport guidance and Built-in P2P prepare action",
             )
             cdp.click_element(
                 _find_button_by_text("Stop Hosting"),
@@ -1707,6 +1713,34 @@ class StudioBrowserE2ETests(unittest.TestCase):
                 desc="Option 5A LAN override enabled",
             )
 
+            # Configure Built-in P2P Tunnel Mode + Custom Relay URLs in Studio Settings
+            cdp.wait_js(
+                "Boolean(document.querySelector('#settings-p2p-tunnel-mode')) && "
+                "Boolean(document.querySelector('#settings-p2p-relay-urls'))",
+                desc="P2P tunnel mode and relay settings rendered",
+            )
+            cdp.eval_js(
+                "(() => {"
+                "const sel = document.querySelector('#settings-p2p-tunnel-mode');"
+                "const setter = Object.getOwnPropertyDescriptor(window.HTMLSelectElement.prototype, 'value').set;"
+                "setter.call(sel, 'always');"
+                "sel.dispatchEvent(new Event('change', { bubbles: true }));"
+                "})()"
+            )
+            cdp.type_into(
+                "document.querySelector('#settings-p2p-relay-urls')",
+                "https://relay.custom-e2e.invalid/",
+                desc="Custom P2P Relay URLs input",
+            )
+            cdp.click_element(
+                _find_button_by_text("Save Relay Settings"),
+                desc="Save P2P Relay Settings button",
+            )
+            cdp.wait_js(
+                "document.body.innerText.includes('P2P relay settings saved')",
+                desc="P2P relay settings saved toast",
+            )
+
             cdp.reload()
             cdp.wait_js(
                 "Boolean(document.querySelector('nav.nav-list button.nav-item'))",
@@ -1723,6 +1757,11 @@ class StudioBrowserE2ETests(unittest.TestCase):
             self.assertIn(
                 "LAN Override ON",
                 str(cdp.eval_js("document.body.innerText")),
+            )
+            cdp.wait_js(
+                "document.querySelector('#settings-p2p-tunnel-mode')?.value === 'always' && "
+                "document.querySelector('#settings-p2p-relay-urls')?.value === 'https://relay.custom-e2e.invalid/'",
+                desc="P2P tunnel mode and custom relay URLs persisted across reload",
             )
 
             # Final zero-error assertions

@@ -94,12 +94,16 @@ export interface WorkspacePackSummary {
   updated_at?: string;
 }
 
+export type P2PTunnelMode = "auto" | "always" | "off";
+
 export interface StudioSettings {
   conflict_policy: ConflictPolicy;
   allow_vanilla_lan_override: boolean;
   auto_subscribe_followed_creators: string[];
   github_oauth_client_id: string;
   github_app_client_id: string;
+  p2p_tunnel_mode?: P2PTunnelMode;
+  p2p_relay_urls?: string[];
 }
 
 export interface FollowedCreatorEntry {
@@ -125,6 +129,8 @@ export interface SettingsPatch {
   auto_subscribe_followed_creators?: string[];
   github_oauth_client_id?: string;
   github_app_client_id?: string;
+  p2p_tunnel_mode?: P2PTunnelMode;
+  p2p_relay_urls?: string[] | string;
 }
 
 export interface CatalogPackItem {
@@ -511,11 +517,39 @@ export interface DiscoveredEndpoint {
   reachable_by: string;
 }
 
+export interface P2PTunnelDiscovery {
+  available: boolean;
+  installed: boolean;
+  path?: string | null;
+  backend: string;
+  version?: string | null;
+  mode: P2PTunnelMode;
+  custom_relays: string[];
+  relay_summary: string;
+  reason?: string | null;
+}
+
+export interface P2PJoinTunnelStatus {
+  ok?: boolean;
+  active: boolean;
+  running: boolean;
+  pid: number | null;
+  host: string | null;
+  port: number | null;
+  listen: string | null;
+  remote_endpoint_id: string | null;
+  relays: string[];
+  started_at: number | null;
+  ticket_preview: string | null;
+  backend: string;
+}
+
 export interface EndpointsDiscovery {
   ok?: boolean;
   port: number;
   endpoints: DiscoveredEndpoint[];
   primary_endpoint: DiscoveredEndpoint;
+  p2p_tunnel?: P2PTunnelDiscovery;
   tailscale: {
     available: boolean;
     ip: string | null;
@@ -556,6 +590,7 @@ export interface DecodedRoomPayload {
   host_display_name: string;
   transport_hint: string;
   required_packs: RoomRequiredPack[];
+  p2p_ticket?: string;
 }
 
 export interface RoomStatusResponse {
@@ -571,6 +606,19 @@ export interface RoomStatusResponse {
   process_pid: number | null;
   process_running: boolean;
   tunnel_url: string | null;
+  p2p_ticket?: string | null;
+  p2p_tunnel?: {
+    active: boolean;
+    running: boolean;
+    pid: number | null;
+    ticket: string | null;
+    endpoint_id: string | null;
+    relays: string[];
+    custom_relays: string[];
+    error: string | null;
+    backend: string;
+  };
+  join_tunnel?: P2PJoinTunnelStatus;
   guidance_note: string | null;
   room_info: DecodedRoomPayload | null;
   discovery?: EndpointsDiscovery;
@@ -589,6 +637,8 @@ export interface HostRoomRequest {
   host_override?: string;
   transport_hint_override?: string;
   use_quick_tunnel?: boolean;
+  use_p2p_tunnel?: boolean | null;
+  p2p_no_default_relay?: boolean;
 }
 
 export interface BlockDescriptor {
@@ -1036,6 +1086,23 @@ export const studioApi = {
       "/api/room/decode",
       { code }
     ),
+
+  startRoomJoinTunnel: (req: {
+    ticket?: string;
+    code?: string;
+    listen?: string;
+    no_default_relay?: boolean;
+  }) => requestJson<P2PJoinTunnelStatus>("POST", "/api/room/join-tunnel", req),
+
+  stopRoomJoinTunnel: () =>
+    requestJson<{ ok: boolean; was_active: boolean; stopped: boolean }>(
+      "POST",
+      "/api/room/join-tunnel/stop",
+      {}
+    ),
+
+  getRoomJoinTunnelStatus: () =>
+    requestJson<P2PJoinTunnelStatus>("GET", "/api/room/join-tunnel/status"),
 
   // Creator Workspace, Cards, Visual Studio, Mechanics & Publishing
   listWorkspace: () =>

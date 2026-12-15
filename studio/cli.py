@@ -11,7 +11,12 @@ from typing import Any
 from studio.core.match_cache import TrustRequiredError
 from studio.core.paths import DEFAULT_PROFILE
 from studio.core.remapper import ConflictError, ConflictPromptRequired
-from studio.core.schemas import ART_FALLBACK_MODES, ART_PRIVACY_MODES, CONFLICT_POLICIES
+from studio.core.schemas import (
+    ART_FALLBACK_MODES,
+    ART_PRIVACY_MODES,
+    CONFLICT_POLICIES,
+    P2P_TUNNEL_MODES,
+)
 from studio.core.sync_engine import SecurityError
 from studio.publish.art_vault import ArtVaultError
 from studio.publish.github_auth import GitHubAuthError
@@ -224,6 +229,17 @@ def _build_parser() -> argparse.ArgumentParser:
     p_pset.add_argument("--policy", choices=CONFLICT_POLICIES, default=None)
     p_pset.add_argument("--oauth-client-id", default=None)
     p_pset.add_argument("--github-app-client-id", default=None)
+    p_pset.add_argument(
+        "--p2p-tunnel-mode",
+        choices=P2P_TUNNEL_MODES,
+        default=None,
+        help="Built-in P2P tunnel mode (auto|always|off)",
+    )
+    p_pset.add_argument(
+        "--p2p-relay-urls",
+        default=None,
+        help="Comma-separated custom P2P relay URLs (empty string resets to default public relays)",
+    )
 
     # catalog
     p_cat = sub.add_parser("catalog", parents=[common], help="Fetch or subscribe to multi-pack creator catalogs")
@@ -480,12 +496,22 @@ def _build_parser() -> argparse.ArgumentParser:
     p_rhost.add_argument("--display-name", default="")
     p_rhost.add_argument("--no-upnp", action="store_true")
     p_rhost.add_argument("--quick-tunnel", action="store_true")
+    p_rhost.add_argument("--p2p", action="store_true", help="Force built-in encrypted P2P tunnel on")
+    p_rhost.add_argument("--no-p2p", action="store_true", help="Disable built-in P2P tunnel for this room")
+    p_rhost.add_argument("--no-default-relay", action="store_true", help="Disable public default relays")
     p_rhost.add_argument("--include-packs", action="store_true")
     sp_room.add_parser("stop", parents=[common], help="Stop active hosted room")
     p_rstat = sp_room.add_parser("status", parents=[common], help="Show hosted room status")
     p_rstat.add_argument("--probe-port", type=int, default=None)
     p_rdec = sp_room.add_parser("decode", parents=[common], help="Decode an EDOPRO-ROOM- invite code")
     p_rdec.add_argument("code")
+    p_rj = sp_room.add_parser("join-tunnel", parents=[common], help="Connect a local join P2P tunnel to an invite code or ticket")
+    p_rj.add_argument("--code", default=None)
+    p_rj.add_argument("--ticket", default=None)
+    p_rj.add_argument("--listen", default="127.0.0.1:0")
+    p_rj.add_argument("--no-default-relay", action="store_true")
+    sp_room.add_parser("join-stop", parents=[common], help="Stop active client P2P join tunnel")
+    sp_room.add_parser("join-status", parents=[common], help="Show client P2P join tunnel status")
 
     # official
     p_off = sub.add_parser("official", parents=[common], help="Search, inspect, clone, and benchmark official EDOPro cards")
@@ -585,6 +611,10 @@ def _dispatch(service: StudioService, args: argparse.Namespace) -> dict[str, Any
                 patch["github_oauth_client_id"] = args.oauth_client_id
             if args.github_app_client_id is not None:
                 patch["github_app_client_id"] = args.github_app_client_id
+            if args.p2p_tunnel_mode is not None:
+                patch["p2p_tunnel_mode"] = args.p2p_tunnel_mode
+            if args.p2p_relay_urls is not None:
+                patch["p2p_relay_urls"] = args.p2p_relay_urls
             if not patch:
                 return service.settings_get()
             return service.settings_update(patch)
@@ -827,6 +857,13 @@ def _dispatch(service: StudioService, args: argparse.Namespace) -> dict[str, Any
     if cmd == "room":
         rc = args.room_cmd
         if rc == "host":
+            use_p2p: bool | None = None
+            if args.p2p and not args.no_p2p:
+                use_p2p = True
+            elif args.no_p2p and not args.p2p:
+                use_p2p = False
+            elif args.p2p and args.no_p2p:
+                raise ValueError("--p2p and --no-p2p cannot be combined")
             return service.room_host_start(
                 port=args.port,
                 room_name=args.name,
@@ -836,6 +873,8 @@ def _dispatch(service: StudioService, args: argparse.Namespace) -> dict[str, Any
                 include_subscribed_packs=args.include_packs,
                 try_upnp=not args.no_upnp,
                 use_quick_tunnel=args.quick_tunnel,
+                use_p2p_tunnel=use_p2p,
+                p2p_no_default_relay=args.no_default_relay,
             )
         if rc == "stop":
             return service.room_host_stop()
@@ -843,6 +882,17 @@ def _dispatch(service: StudioService, args: argparse.Namespace) -> dict[str, Any
             return service.room_status(probe_port=args.probe_port)
         if rc == "decode":
             return service.room_decode(args.code)
+        if rc == "join-tunnel":
+            return service.room_join_tunnel_start(
+                ticket=args.ticket,
+                code=args.code,
+                listen=args.listen,
+                no_default_relay=args.no_default_relay,
+            )
+        if rc == "join-stop":
+            return service.room_join_tunnel_stop()
+        if rc == "join-status":
+            return service.room_join_tunnel_status()
 
     if cmd == "official":
         oc = args.official_cmd

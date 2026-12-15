@@ -43,6 +43,7 @@ from studio.core.remapper import apply_conflict_policy
 from studio.core.schemas import (
     ART_PRIVACY_MODES,
     CONFLICT_POLICIES,
+    P2P_TUNNEL_MODES,
     CREATOR_CATALOG_SCHEMA_VERSION,
     STUDIO_SETTINGS_DEFAULTS,
     STUDIO_STATE_SCHEMA_VERSION,
@@ -136,7 +137,38 @@ def _default_settings() -> dict[str, Any]:
         ),
         "github_oauth_client_id": str(STUDIO_SETTINGS_DEFAULTS["github_oauth_client_id"]),
         "github_app_client_id": str(STUDIO_SETTINGS_DEFAULTS["github_app_client_id"]),
+        "p2p_tunnel_mode": str(STUDIO_SETTINGS_DEFAULTS["p2p_tunnel_mode"]),
+        "p2p_relay_urls": list(STUDIO_SETTINGS_DEFAULTS["p2p_relay_urls"]),
     }
+
+
+def normalize_p2p_relay_urls(raw: Any, *, strict: bool = True) -> list[str]:
+    """Validate and normalize custom P2P relay URLs from a string or sequence."""
+    if raw is None:
+        return []
+    if isinstance(raw, str):
+        tokens = [t.strip() for t in re.split(r"[\s,;]+", raw) if t.strip()]
+    elif isinstance(raw, (list, tuple)):
+        tokens = [str(item or "").strip() for item in raw if str(item or "").strip()]
+    else:
+        if strict:
+            raise ValueError("p2p_relay_urls must be a list of URLs or comma-separated string")
+        return []
+
+    out: list[str] = []
+    seen: set[str] = set()
+    for token in tokens:
+        parsed = urllib.parse.urlparse(token)
+        if parsed.scheme not in ("https", "http") or not parsed.netloc:
+            if strict:
+                raise ValueError(
+                    f"Invalid P2P relay URL {token!r}: must start with https:// or http:// and include a host"
+                )
+            continue
+        if token not in seen:
+            seen.add(token)
+            out.append(token)
+    return out
 
 
 def _default_state() -> dict[str, Any]:
@@ -207,6 +239,15 @@ def _normalize_settings(
             settings["github_app_client_id"] = str(
                 raw_settings.get("github_app_client_id") or ""
             ).strip()
+        if "p2p_tunnel_mode" in raw_settings:
+            raw_mode = str(raw_settings.get("p2p_tunnel_mode") or "").strip().lower()
+            if raw_mode in P2P_TUNNEL_MODES:
+                settings["p2p_tunnel_mode"] = raw_mode
+        if "p2p_relay_urls" in raw_settings:
+            settings["p2p_relay_urls"] = normalize_p2p_relay_urls(
+                raw_settings.get("p2p_relay_urls"),
+                strict=False,
+            )
         raw_auto = raw_settings.get("auto_subscribe_followed_creators")
         if isinstance(raw_auto, list):
             settings["auto_subscribe_followed_creators"] = sorted(
@@ -2312,6 +2353,15 @@ def update_settings(profile: Path | str, patch: dict[str, Any]) -> dict[str, Any
                 settings[key] = raw_id.strip()
             else:
                 raise ValueError(f"{key} must be a string")
+
+    if "p2p_tunnel_mode" in patch:
+        mode = str(patch["p2p_tunnel_mode"] or "").strip().lower()
+        if mode not in P2P_TUNNEL_MODES:
+            raise ValueError(f"p2p_tunnel_mode must be one of {P2P_TUNNEL_MODES}, got {mode!r}")
+        settings["p2p_tunnel_mode"] = mode
+
+    if "p2p_relay_urls" in patch:
+        settings["p2p_relay_urls"] = normalize_p2p_relay_urls(patch["p2p_relay_urls"], strict=True)
 
     if "auto_subscribe_followed_creators" in patch:
         raw_list = patch["auto_subscribe_followed_creators"]

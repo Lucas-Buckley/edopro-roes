@@ -17,6 +17,7 @@ STUDIO_STATE_SCHEMA_VERSION = 1
 CONFLICT_POLICIES = ("auto_remap", "prefer_existing", "prefer_incoming", "prompt")
 ART_PRIVACY_MODES = ("public", "private_vault")
 ART_FALLBACK_MODES = ("procedural", "none")
+P2P_TUNNEL_MODES = ("auto", "always", "off")
 
 STUDIO_SETTINGS_DEFAULTS: dict[str, Any] = {
     "conflict_policy": "auto_remap",
@@ -24,6 +25,8 @@ STUDIO_SETTINGS_DEFAULTS: dict[str, Any] = {
     "auto_subscribe_followed_creators": [],
     "github_oauth_client_id": "",
     "github_app_client_id": "",
+    "p2p_tunnel_mode": "auto",
+    "p2p_relay_urls": [],
 }
 
 BLOCK_CATEGORIES = (

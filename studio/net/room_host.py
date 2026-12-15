@@ -18,7 +18,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-from studio.net import upnp
+from studio.net import p2p_tunnel, upnp
 
 ROOM_CODE_PREFIX = "EDOPRO-ROOM-"
 _ROOM_CODE_VERSION = 1
@@ -149,45 +149,77 @@ def _build_guidance(
     tailscale_ip: str | None,
     upnp_res: dict[str, Any],
     cloudflared_info: dict[str, Any],
+    p2p_info: dict[str, Any] | None = None,
 ) -> tuple[str, list[str], str]:
     upnp_ok = bool(upnp_res.get("ok"))
     upnp_method = upnp_res.get("method")
+    p2p_available = bool(isinstance(p2p_info, dict) and p2p_info.get("available"))
+    p2p_mode = str(p2p_info.get("mode") if isinstance(p2p_info, dict) else "auto")
+    p2p_enabled = p2p_available and p2p_mode != "off"
+    p2p_primary = p2p_enabled and (p2p_mode == "always" or not upnp_ok)
     notes: list[str] = []
 
-    if upnp_ok and upnp_res.get("external_ip"):
-        badge = "UPnP Mapped" if upnp_method == "upnp" else "NAT-PMP Mapped"
+    if p2p_primary:
+        badge = "Built-in P2P Ready"
+        custom_relays = (
+            list(p2p_info.get("custom_relays") or [])
+            if isinstance(p2p_info, dict)
+            else []
+        )
+        relay_desc = (
+            f"custom relay(s): {', '.join(custom_relays)}"
+            if custom_relays
+            else "automatic hole punching with default multi-region public relay fallback"
+        )
         notes.append(
-            f"{badge}: {upnp_res['external_ip']}:{upnp_res['external_port']} "
+            f"Built-in Encrypted P2P Ready ({relay_desc}): friends can join from any network with zero router or VPN setup."
+        )
+
+    if upnp_ok and upnp_res.get("external_ip"):
+        upnp_label = "UPnP Mapped" if upnp_method == "upnp" else "NAT-PMP Mapped"
+        if not p2p_primary:
+            badge = upnp_label
+        notes.append(
+            f"{upnp_label}: {upnp_res['external_ip']}:{upnp_res['external_port']} "
             "is directly reachable by internet friends."
         )
     elif upnp_ok:
-        badge = "UPnP Mapped" if upnp_method == "upnp" else "NAT-PMP Mapped"
-        notes.append(f"{badge} (router did not report external IP).")
-    elif tailscale_ip:
-        badge = "Tailscale Ready"
-    else:
-        badge = "LAN Only"
+        upnp_label = "UPnP Mapped" if upnp_method == "upnp" else "NAT-PMP Mapped"
+        if not p2p_primary:
+            badge = upnp_label
+        notes.append(f"{upnp_label} (router did not report external IP).")
+    elif not p2p_primary:
+        if tailscale_ip:
+            badge = "Tailscale Ready"
+        else:
+            badge = "LAN Only"
 
     if tailscale_ip:
         notes.append(
             f"Tailscale Ready ({tailscale_ip}): friends on your Tailnet can join without port forwarding."
         )
 
-    if not upnp_ok and not tailscale_ip:
+    if p2p_available and p2p_mode == "off":
+        notes.append(
+            "Built-in P2P Tunnel is disabled in Studio Settings; enable Auto or Always for zero-setup internet play."
+        )
+    elif not p2p_primary and not upnp_ok and not tailscale_ip:
         if cloudflared_info.get("available"):
             notes.append(
-                "LAN Only — enable Tailscale or start Quick Tunnel (cloudflared detected) for internet friends."
+                "LAN Only — enable Built-in P2P, Tailscale, or Quick Tunnel (cloudflared detected) for internet friends."
             )
         else:
             notes.append(
-                "LAN Only — enable Tailscale or Quick Tunnel for internet friends."
+                "LAN Only — enable Built-in P2P, Tailscale, or Quick Tunnel for internet friends."
             )
-    elif not upnp_ok and tailscale_ip:
+    elif not p2p_primary and not upnp_ok and tailscale_ip:
         notes.append(
-            "For friends outside your Tailnet, enable UPnP on your router or start a Quick Tunnel."
+            "For friends outside your Tailnet, enable Built-in P2P, UPnP on your router, or start a Quick Tunnel."
         )
 
-    if upnp_ok and tailscale_ip:
+    if p2p_primary:
+        primary_note = "Built-in Encrypted P2P Ready — zero router/VPN setup needed for friends"
+    elif upnp_ok and tailscale_ip:
         primary_note = f"{badge} & Tailscale Ready"
     elif upnp_ok:
         primary_note = badge
@@ -202,6 +234,9 @@ def _build_guidance(
 def discover_best_endpoints(
     port: int = 7911,
     try_upnp: bool = True,
+    *,
+    p2p_tunnel_mode: str = "auto",
+    p2p_relay_urls: list[str] | None = None,
 ) -> dict[str, Any]:
     """Discover ordered friend-reachable endpoints and guidance notes for a room port."""
     valid_port = _validate_port(port)
@@ -209,6 +244,10 @@ def discover_best_endpoints(
     tailscale_ip, tailscale_bin = _detect_tailscale_ipv4()
     cloudflared_info = _detect_cloudflared_status()
     lan_ip = _detect_lan_ipv4()
+    p2p_info = p2p_tunnel.detect_p2p_tunnel_status(
+        custom_relays=p2p_relay_urls,
+        p2p_tunnel_mode=p2p_tunnel_mode,
+    )
 
     if try_upnp:
         upnp_res = upnp.try_forward_port(
@@ -226,6 +265,31 @@ def discover_best_endpoints(
         }
 
     endpoints: list[dict[str, Any]] = []
+    p2p_primary = bool(
+        p2p_info.get("available")
+        and (
+            p2p_info.get("mode") == "always"
+            or (p2p_info.get("mode") == "auto" and not upnp_res.get("ok"))
+        )
+    )
+    direct_fallback_host = str(
+        (upnp_res.get("external_ip") if upnp_res.get("ok") else None)
+        or tailscale_ip
+        or (lan_ip if lan_ip != "127.0.0.1" else "127.0.0.1")
+    )
+    if p2p_primary:
+        endpoints.append(
+            {
+                "kind": "p2p_iroh",
+                "host": direct_fallback_host,
+                "port": valid_port,
+                "transport_hint": "p2p_iroh",
+                "scope": "internet",
+                "label": "Built-in P2P Ready",
+                "reachable_by": "Any internet friend (built-in encrypted P2P)",
+            }
+        )
+
     if upnp_res.get("ok") and upnp_res.get("external_ip"):
         method = str(upnp_res.get("method") or "upnp")
         endpoints.append(
@@ -282,12 +346,14 @@ def discover_best_endpoints(
         tailscale_ip=tailscale_ip,
         upnp_res=upnp_res,
         cloudflared_info=cloudflared_info,
+        p2p_info=p2p_info,
     )
 
     return {
         "port": valid_port,
         "endpoints": endpoints,
         "primary_endpoint": endpoints[0],
+        "p2p_tunnel": p2p_info,
         "tailscale": {
             "available": bool(tailscale_ip),
             "ip": tailscale_ip,
@@ -345,7 +411,7 @@ def _normalize_room_payload(payload: dict[str, Any]) -> dict[str, Any]:
 
     port = _validate_port(payload.get("port"))
 
-    return {
+    normalized = {
         "host": host,
         "port": port,
         "room_name": _validate_str_field(payload, "room_name"),
@@ -355,12 +421,16 @@ def _normalize_room_payload(payload: dict[str, Any]) -> dict[str, Any]:
         "transport_hint": _validate_str_field(payload, "transport_hint", default="lan"),
         "required_packs": _validate_required_packs(payload.get("required_packs")),
     }
+    p2p_ticket = _validate_str_field(payload, "p2p_ticket").strip()
+    if p2p_ticket:
+        normalized["p2p_ticket"] = p2p_ticket
+    return normalized
 
 
 def encode_room_code(payload: dict[str, Any]) -> str:
     """Validate, zlib-compress, and base64url-encode a room invite payload."""
     normalized = _normalize_room_payload(payload)
-    wire = {
+    wire: dict[str, Any] = {
         "v": _ROOM_CODE_VERSION,
         "h": normalized["host"],
         "p": normalized["port"],
@@ -379,6 +449,8 @@ def encode_room_code(payload: dict[str, Any]) -> str:
             for pack in normalized["required_packs"]
         ],
     }
+    if normalized.get("p2p_ticket"):
+        wire["pt"] = normalized["p2p_ticket"]
     raw_json = json.dumps(wire, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
     compressed = zlib.compress(raw_json, level=9)
     encoded = base64.urlsafe_b64encode(compressed).rstrip(b"=").decode("ascii")
@@ -447,7 +519,7 @@ def decode_room_code(code: str) -> dict[str, Any]:
             }
         )
 
-    reconstructed = {
+    reconstructed: dict[str, Any] = {
         "host": wire.get("h"),
         "port": wire.get("p"),
         "room_name": wire.get("n"),
@@ -457,24 +529,12 @@ def decode_room_code(code: str) -> dict[str, Any]:
         "transport_hint": wire.get("th"),
         "required_packs": required_packs,
     }
+    if wire.get("pt"):
+        reconstructed["p2p_ticket"] = wire.get("pt")
     return _normalize_room_payload(reconstructed)
 
 
-def _terminate_process(proc: subprocess.Popen[Any] | None, wait_timeout: float = 2.0) -> bool:
-    if proc is None:
-        return False
-    if proc.poll() is not None:
-        return True
-    try:
-        proc.terminate()
-        proc.wait(timeout=wait_timeout)
-        return True
-    except subprocess.TimeoutExpired:
-        proc.kill()
-        proc.wait(timeout=wait_timeout)
-        return True
-    except OSError:
-        return False
+_terminate_process = p2p_tunnel.terminate_process
 
 
 def _start_cloudflared_tunnel(
@@ -530,6 +590,12 @@ class RoomHostManager:
         self.process: subprocess.Popen[Any] | None = None
         self.tunnel_process: subprocess.Popen[Any] | None = None
         self.tunnel_url: str | None = None
+        self.p2p_process: subprocess.Popen[Any] | None = None
+        self.p2p_ticket: str | None = None
+        self.p2p_endpoint_id: str | None = None
+        self.p2p_relays: list[str] = []
+        self.p2p_custom_relays: list[str] = []
+        self.p2p_error: str | None = None
 
     def __enter__(self) -> RoomHostManager:
         return self
@@ -554,6 +620,11 @@ class RoomHostManager:
         edopro_cwd: str | Path | None = None,
         use_quick_tunnel: bool = False,
         tunnel_timeout: float = 5.0,
+        use_p2p_tunnel: bool | None = None,
+        p2p_tunnel_mode: str = "auto",
+        p2p_relay_urls: list[str] | None = None,
+        p2p_no_default_relay: bool = False,
+        p2p_timeout: float = 10.0,
     ) -> dict[str, Any]:
         """Start hosting a room, discovering endpoints and generating an invite code."""
         if self.active:
@@ -561,11 +632,74 @@ class RoomHostManager:
 
         valid_port = _validate_port(port)
         validated_packs = _validate_required_packs(required_packs)
-        discovery = discover_best_endpoints(port=valid_port, try_upnp=try_upnp)
+        effective_p2p_mode = (
+            p2p_tunnel_mode
+            if use_p2p_tunnel is None
+            else ("always" if use_p2p_tunnel else "off")
+        )
+        discovery = discover_best_endpoints(
+            port=valid_port,
+            try_upnp=try_upnp,
+            p2p_tunnel_mode=effective_p2p_mode,
+            p2p_relay_urls=p2p_relay_urls,
+        )
 
-        endpoints = copy.deepcopy(discovery["endpoints"])
+        # Strip tentative pre-start P2P placeholder until the live tunnel succeeds.
+        endpoints = [ep for ep in copy.deepcopy(discovery["endpoints"]) if ep.get("kind") != "p2p_iroh"]
         upnp_res = discovery.get("upnp")
         upnp_mapping = upnp_res if isinstance(upnp_res, dict) and upnp_res.get("ok") else None
+
+        p2p_proc: subprocess.Popen[Any] | None = None
+        p2p_ticket: str | None = None
+        p2p_endpoint_id: str | None = None
+        p2p_relays: list[str] = []
+        p2p_custom_relays: list[str] = list(p2p_relay_urls or [])
+        p2p_error: str | None = None
+
+        p2p_info = discovery.get("p2p_tunnel") or {}
+        should_run_p2p = bool(
+            p2p_info.get("available")
+            and (
+                effective_p2p_mode == "always"
+                or (effective_p2p_mode == "auto" and not upnp_mapping)
+            )
+        )
+        if should_run_p2p:
+            p2p_res = p2p_tunnel.start_p2p_host_tunnel(
+                valid_port,
+                relay_urls=p2p_relay_urls,
+                no_default_relay=p2p_no_default_relay,
+                timeout_sec=p2p_timeout,
+            )
+            if p2p_res.get("ok") and p2p_res.get("ticket"):
+                p2p_proc = p2p_res.get("process")
+                p2p_ticket = str(p2p_res["ticket"])
+                p2p_endpoint_id = str(p2p_res.get("endpoint_id") or "")
+                p2p_relays = list(p2p_res.get("relays") or [])
+                p2p_custom_relays = list(p2p_res.get("custom_relays") or p2p_custom_relays)
+                direct_fallback = str(
+                    (upnp_res.get("external_ip") if isinstance(upnp_res, dict) and upnp_res.get("ok") else None)
+                    or ((discovery.get("tailscale") or {}).get("ip"))
+                    or discovery.get("lan_ip")
+                    or "127.0.0.1"
+                )
+                endpoints.insert(
+                    0,
+                    {
+                        "kind": "p2p_iroh",
+                        "host": direct_fallback,
+                        "port": valid_port,
+                        "transport_hint": "p2p_iroh",
+                        "scope": "internet",
+                        "label": "Built-in P2P Ready",
+                        "reachable_by": "Any internet friend (built-in encrypted P2P)",
+                    },
+                )
+            else:
+                p2p_error = str(p2p_res.get("error") or "Built-in P2P tunnel failed to start")
+                discovery["endpoints"] = copy.deepcopy(endpoints)
+                if endpoints:
+                    discovery["primary_endpoint"] = endpoints[0]
 
         tunnel_proc: subprocess.Popen[Any] | None = None
         tunnel_host: str | None = None
@@ -591,6 +725,19 @@ class RoomHostManager:
                     discovery["cloudflared"]["tunnel_url"] = tunnel_host
                     discovery["cloudflared"]["status"] = "active"
 
+        if not endpoints:
+            endpoints.append(
+                {
+                    "kind": "loopback",
+                    "host": "127.0.0.1",
+                    "port": valid_port,
+                    "transport_hint": "loopback",
+                    "scope": "local",
+                    "label": "Localhost",
+                    "reachable_by": "This machine only",
+                }
+            )
+
         proc: subprocess.Popen[Any] | None = None
         if edopro_binary is not None:
             resolved = self._resolve_binary(edopro_binary)
@@ -604,6 +751,7 @@ class RoomHostManager:
                 )
             except Exception:
                 _terminate_process(tunnel_proc)
+                _terminate_process(p2p_proc)
                 if upnp_mapping:
                     upnp.close_port_mapping(upnp_mapping)
                 raise
@@ -617,7 +765,7 @@ class RoomHostManager:
             else ("custom" if host_override else str(primary["transport_hint"]))
         )
 
-        room_payload = {
+        room_payload: dict[str, Any] = {
             "host": chosen_host,
             "port": chosen_port,
             "room_name": room_name,
@@ -627,11 +775,14 @@ class RoomHostManager:
             "transport_hint": chosen_hint,
             "required_packs": validated_packs,
         }
+        if p2p_ticket:
+            room_payload["p2p_ticket"] = p2p_ticket
         try:
             code = encode_room_code(room_payload)
         except Exception:
             _terminate_process(proc)
             _terminate_process(tunnel_proc)
+            _terminate_process(p2p_proc)
             if upnp_mapping:
                 upnp.close_port_mapping(upnp_mapping)
             raise
@@ -649,6 +800,12 @@ class RoomHostManager:
         self.process = proc
         self.tunnel_process = tunnel_proc
         self.tunnel_url = tunnel_host
+        self.p2p_process = p2p_proc
+        self.p2p_ticket = p2p_ticket
+        self.p2p_endpoint_id = p2p_endpoint_id
+        self.p2p_relays = p2p_relays
+        self.p2p_custom_relays = p2p_custom_relays
+        self.p2p_error = p2p_error
 
         return self.status()
 
@@ -678,6 +835,7 @@ class RoomHostManager:
         guidance_note = (
             self.discovery.get("guidance_note") if isinstance(self.discovery, dict) else None
         )
+        p2p_running = self.p2p_process is not None and self.p2p_process.poll() is None
         return {
             "active": self.active,
             "room_code": self.room_code,
@@ -690,6 +848,18 @@ class RoomHostManager:
             "process_pid": self.process.pid if self.process is not None else None,
             "process_running": self.is_process_running(),
             "tunnel_url": self.tunnel_url,
+            "p2p_ticket": self.p2p_ticket,
+            "p2p_tunnel": {
+                "active": bool(self.p2p_ticket and p2p_running),
+                "running": p2p_running,
+                "pid": self.p2p_process.pid if (self.p2p_process is not None and p2p_running) else None,
+                "ticket": self.p2p_ticket,
+                "endpoint_id": self.p2p_endpoint_id,
+                "relays": copy.deepcopy(self.p2p_relays),
+                "custom_relays": copy.deepcopy(self.p2p_custom_relays),
+                "error": self.p2p_error,
+                "backend": "iroh",
+            },
             "guidance_note": guidance_note,
             "room_info": copy.deepcopy(self.room_info),
         }
@@ -703,6 +873,7 @@ class RoomHostManager:
 
         proc_stopped = _terminate_process(self.process)
         tunnel_stopped = _terminate_process(self.tunnel_process)
+        p2p_stopped = _terminate_process(self.p2p_process)
 
         self.active = False
         self.room_code = None
@@ -716,6 +887,12 @@ class RoomHostManager:
         self.process = None
         self.tunnel_process = None
         self.tunnel_url = None
+        self.p2p_process = None
+        self.p2p_ticket = None
+        self.p2p_endpoint_id = None
+        self.p2p_relays = []
+        self.p2p_custom_relays = []
+        self.p2p_error = None
 
         return {
             "ok": True,
@@ -723,6 +900,7 @@ class RoomHostManager:
             "upnp_closed": upnp_closed,
             "process_stopped": proc_stopped,
             "tunnel_stopped": tunnel_stopped,
+            "p2p_stopped": p2p_stopped,
         }
 
 

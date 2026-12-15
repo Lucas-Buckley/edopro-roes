@@ -99,6 +99,14 @@ jobs:
           cache: npm
           cache-dependency-path: studio/web/package-lock.json
 
+      - name: Set up Rust toolchain for built-in P2P tunnel
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust P2P tunnel dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: studio/tunnel
+
       - name: Install native build dependencies for headless ocgcore
         run: |
           sudo apt-get update
@@ -117,6 +125,12 @@ jobs:
           python3.12 tools/setup_deps.py build
           python3.12 tools/build_cdb.py
           python3.12 tools/pack_publish.py
+
+      - name: Build and test built-in Rust P2P tunnel
+        run: |
+          cargo test --manifest-path studio/tunnel/Cargo.toml
+          cargo build --release --manifest-path studio/tunnel/Cargo.toml
+          ./studio/tunnel/target/release/edopro-tunnel probe
 
       - name: Build Studio web frontend
         working-directory: studio/web

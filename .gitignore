@@ -57,6 +57,7 @@ roes/local/
 # EDOPro Custom Studio local/build artifacts
 studio/build/
 studio/local/
+studio/tunnel/target/
 studio/web/node_modules/
 studio/web/dist/
 **/__pycache__/

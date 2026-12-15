@@ -35,6 +35,7 @@ import {
   type ConflictReport,
   type ConflictsResponse,
   type FollowedCreatorEntry,
+  type P2PTunnelMode,
   type PackInfoResponse,
   type PackSubscription,
   type StudioSettings,
@@ -194,6 +195,8 @@ export function PacksPage({
       status?.settings?.auto_subscribe_followed_creators || [],
     github_oauth_client_id: status?.settings?.github_oauth_client_id || "",
     github_app_client_id: status?.settings?.github_app_client_id || "",
+    p2p_tunnel_mode: status?.settings?.p2p_tunnel_mode || "auto",
+    p2p_relay_urls: status?.settings?.p2p_relay_urls || [],
   });
   const [followedCreators, setFollowedCreators] = useState<
     Record<string, FollowedCreatorEntry>
@@ -203,6 +206,9 @@ export function PacksPage({
   );
   const [appClientIdDraft, setAppClientIdDraft] = useState(
     status?.settings?.github_app_client_id || ""
+  );
+  const [p2pRelaysDraft, setP2pRelaysDraft] = useState(
+    (status?.settings?.p2p_relay_urls || []).join(", ")
   );
 
   useEffect(() => {
@@ -216,6 +222,7 @@ export function PacksPage({
         setFollowedCreators(res.followed_creators || {});
         setOauthClientIdDraft(res.settings.github_oauth_client_id || "");
         setAppClientIdDraft(res.settings.github_app_client_id || "");
+        setP2pRelaysDraft((res.settings.p2p_relay_urls || []).join(", "));
       } catch {
         // Fall back to status values if /api/settings is temporarily unreachable
       } finally {
@@ -1106,6 +1113,92 @@ export function PacksPage({
                 >
                   <Save size={13} />
                   <span>{savingSettings ? "Saving..." : "Save Client IDs"}</span>
+                </button>
+              </div>
+            </div>
+
+            {/* Built-in P2P Tunnel Settings */}
+            <div
+              style={{
+                paddingTop: 12,
+                borderTop: "1px solid var(--border-subtle)",
+                display: "flex",
+                flexDirection: "column",
+                gap: 10,
+              }}
+            >
+              <div className="grid-2">
+                <div className="field-group">
+                  <label className="field-label" htmlFor="settings-p2p-tunnel-mode">
+                    Built-in P2P Tunnel Mode
+                  </label>
+                  <select
+                    id="settings-p2p-tunnel-mode"
+                    className="select"
+                    value={studioSettings.p2p_tunnel_mode || "auto"}
+                    disabled={savingSettings || settingsLoading}
+                    onChange={(e) =>
+                      handleUpdateSettings(
+                        { p2p_tunnel_mode: e.target.value as P2PTunnelMode },
+                        "P2P tunnel mode saved"
+                      )
+                    }
+                  >
+                    <option value="auto">
+                      Auto (Use P2P when router UPnP is unavailable)
+                    </option>
+                    <option value="always">
+                      Always (Always embed P2P tunnel in invite codes)
+                    </option>
+                    <option value="off">
+                      Off (UPnP, Tailscale, or LAN only)
+                    </option>
+                  </select>
+                  <span style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
+                    Direct QUIC hole-punching with encrypted relay fallback — no
+                    account or port forwarding needed.
+                  </span>
+                </div>
+
+                <div className="field-group">
+                  <label className="field-label" htmlFor="settings-p2p-relay-urls">
+                    Custom P2P Relay URLs (Optional)
+                  </label>
+                  <input
+                    id="settings-p2p-relay-urls"
+                    type="text"
+                    className="input mono"
+                    value={p2pRelaysDraft}
+                    onChange={(e) => setP2pRelaysDraft(e.target.value)}
+                    placeholder="https://relay.example.com (blank = n0 public relays)"
+                  />
+                  <span style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
+                    Comma-separated URLs. Leave blank to use default free
+                    multi-region public relays; custom URLs are shared inside
+                    host invite codes.
+                  </span>
+                </div>
+              </div>
+
+              <div style={{ display: "flex", justifyContent: "flex-end" }}>
+                <button
+                  type="button"
+                  className="btn btn-cyan btn-sm"
+                  disabled={savingSettings || settingsLoading}
+                  onClick={() =>
+                    handleUpdateSettings(
+                      {
+                        p2p_relay_urls: p2pRelaysDraft
+                          .split(/[\s,;]+/)
+                          .map((s) => s.trim())
+                          .filter(Boolean),
+                      },
+                      "P2P relay settings saved"
+                    )
+                  }
+                >
+                  <Save size={13} />
+                  <span>{savingSettings ? "Saving..." : "Save Relay Settings"}</span>
                 </button>
               </div>
             </div>

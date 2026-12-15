@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import atexit
 import base64
 import hashlib
 import hmac
@@ -20,6 +21,7 @@ import sys
 import tempfile
 import threading
 import urllib.parse
+import weakref
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -106,6 +108,7 @@ from studio.core.sync_engine import (
     update_settings,
     upgrade_dependency_pin,
 )
+from studio.net.p2p_tunnel import P2PTunnelJoinManager
 from studio.net.room_host import RoomHostManager, decode_room_code, discover_best_endpoints
 from studio.publish.art_vault import (
     ArtVaultError,
@@ -422,6 +425,26 @@ class StudioService:
         )
         self.workspace_root: Path = (self.profile / LOCAL_WORKSPACE_REL / "packs").resolve()
         self.room_manager = RoomHostManager()
+        self.p2p_join_manager = P2PTunnelJoinManager()
+        weak_self = weakref.ref(self)
+
+        def _cleanup_on_exit() -> None:
+            inst = weak_self()
+            if inst is not None:
+                inst.close()
+
+        atexit.register(_cleanup_on_exit)
+
+    def close(self) -> None:
+        """Stop any hosted room and client P2P join tunnel child processes."""
+        try:
+            self.room_manager.stop()
+        except Exception:
+            pass
+        try:
+            self.p2p_join_manager.stop()
+        except Exception:
+            pass
 
     # ------------------------------------------------------------------
     # Sync / Profile / Packs / Friends / Trust / Match-Temp / Replay
@@ -2161,10 +2184,16 @@ class StudioService:
         edopro_binary: str | Path | None = None,
         edopro_args: list[str] | None = None,
         use_quick_tunnel: bool = False,
+        use_p2p_tunnel: bool | None = None,
+        p2p_no_default_relay: bool = False,
     ) -> dict[str, Any]:
         req_packs = required_packs
         if req_packs is None and include_subscribed_packs:
             req_packs = self._subscribed_required_packs()
+
+        settings = get_settings(self.profile)["settings"]
+        p2p_mode = str(settings.get("p2p_tunnel_mode") or "auto")
+        p2p_relays = list(settings.get("p2p_relay_urls") or [])
 
         status = self.room_manager.start(
             port=int(port),
@@ -2179,12 +2208,14 @@ class StudioService:
             edopro_binary=edopro_binary,
             edopro_args=edopro_args,
             use_quick_tunnel=use_quick_tunnel,
+            use_p2p_tunnel=use_p2p_tunnel,
+            p2p_tunnel_mode=p2p_mode,
+            p2p_relay_urls=p2p_relays,
+            p2p_no_default_relay=p2p_no_default_relay,
         )
         room_state_path = self.profile / "config" / "studio_room.json"
         _atomic_write_json(room_state_path, status)
-        allow_lan = bool(
-            get_settings(self.profile)["settings"].get("allow_vanilla_lan_override", False)
-        )
+        allow_lan = bool(settings.get("allow_vanilla_lan_override", False))
         return {"ok": True, "allow_vanilla_lan_override": allow_lan, **status}
 
     def room_host_stop(self) -> dict[str, Any]:
@@ -2193,6 +2224,16 @@ class StudioService:
         if room_state_path.is_file():
             room_state_path.unlink(missing_ok=True)
         return res
+
+    def room_endpoints(self, *, port: int = 7911, try_upnp: bool = True) -> dict[str, Any]:
+        settings = get_settings(self.profile)["settings"]
+        discovery = discover_best_endpoints(
+            port=int(port),
+            try_upnp=try_upnp,
+            p2p_tunnel_mode=str(settings.get("p2p_tunnel_mode") or "auto"),
+            p2p_relay_urls=list(settings.get("p2p_relay_urls") or []),
+        )
+        return {"ok": True, **discovery}
 
     def room_status(self, *, probe_port: int | None = None, try_upnp: bool = False) -> dict[str, Any]:
         st = self.room_manager.status()
@@ -2205,15 +2246,59 @@ class StudioService:
                         st["last_persisted"] = saved
                 except (OSError, json.JSONDecodeError):
                     pass
+        settings = get_settings(self.profile)["settings"]
         if probe_port is not None:
-            st["discovery"] = discover_best_endpoints(port=int(probe_port), try_upnp=try_upnp)
-        allow_lan = bool(
-            get_settings(self.profile)["settings"].get("allow_vanilla_lan_override", False)
-        )
+            st["discovery"] = discover_best_endpoints(
+                port=int(probe_port),
+                try_upnp=try_upnp,
+                p2p_tunnel_mode=str(settings.get("p2p_tunnel_mode") or "auto"),
+                p2p_relay_urls=list(settings.get("p2p_relay_urls") or []),
+            )
+        st["join_tunnel"] = self.p2p_join_manager.status()
+        allow_lan = bool(settings.get("allow_vanilla_lan_override", False))
         return {"ok": True, "allow_vanilla_lan_override": allow_lan, **st}
 
     def room_decode(self, code: str) -> dict[str, Any]:
         return {"ok": True, "room": decode_room_code(code)}
+
+    def room_join_tunnel_start(
+        self,
+        *,
+        ticket: str | None = None,
+        code: str | None = None,
+        listen: str = "127.0.0.1:0",
+        no_default_relay: bool = False,
+        connect_timeout_ms: int = 12000,
+    ) -> dict[str, Any]:
+        resolved_ticket = str(ticket or "").strip()
+        decoded_room: dict[str, Any] | None = None
+        if not resolved_ticket and code:
+            decoded_room = decode_room_code(code)
+            resolved_ticket = str(decoded_room.get("p2p_ticket") or "").strip()
+            if not resolved_ticket:
+                raise ValueError("Invite code does not contain a built-in P2P tunnel ticket")
+        if not resolved_ticket:
+            raise ValueError("Provide a P2P ticket or invite code with a P2P ticket")
+
+        settings = get_settings(self.profile)["settings"]
+        relay_override = list(settings.get("p2p_relay_urls") or [])
+        status = self.p2p_join_manager.start(
+            resolved_ticket,
+            relay_urls=relay_override or None,
+            no_default_relay=no_default_relay,
+            listen=listen,
+            connect_timeout_ms=int(connect_timeout_ms),
+        )
+        out: dict[str, Any] = {"ok": True, **status}
+        if decoded_room is not None:
+            out["room"] = decoded_room
+        return out
+
+    def room_join_tunnel_stop(self) -> dict[str, Any]:
+        return self.p2p_join_manager.stop()
+
+    def room_join_tunnel_status(self) -> dict[str, Any]:
+        return {"ok": True, **self.p2p_join_manager.status()}
 
     # ------------------------------------------------------------------
     # Official Card Explorer & Corpus Benchmark
@@ -2368,6 +2453,10 @@ class StudioHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
     @property
     def url(self) -> str:
         return f"http://127.0.0.1:{self.port}"
+
+    def server_close(self) -> None:
+        self.service.close()
+        super().server_close()
 
 
 class StudioRequestHandler(http.server.BaseHTTPRequestHandler):
@@ -2838,7 +2927,11 @@ class StudioRequestHandler(http.server.BaseHTTPRequestHandler):
         if path == "/api/room/endpoints":
             port = int(self._q1(query, "port") or "7911")
             try_upnp = self._q1(query, "try_upnp") not in ("0", "false")
-            self._send_json(200, {"ok": True, **discover_best_endpoints(port=port, try_upnp=try_upnp)})
+            self._send_json(200, svc.room_endpoints(port=port, try_upnp=try_upnp))
+            return
+
+        if path == "/api/room/join-tunnel/status":
+            self._send_json(200, svc.room_join_tunnel_status())
             return
 
         if path.startswith("/api/art/preview/"):
@@ -3400,6 +3493,8 @@ class StudioRequestHandler(http.server.BaseHTTPRequestHandler):
             return
 
         if path == "/api/room/host" and method == "POST":
+            raw_use_p2p = body.get("use_p2p_tunnel")
+            use_p2p = None if raw_use_p2p is None else bool(raw_use_p2p)
             self._send_json(
                 200,
                 svc.room_host_start(
@@ -3414,6 +3509,8 @@ class StudioRequestHandler(http.server.BaseHTTPRequestHandler):
                     host_override=body.get("host_override"),
                     transport_hint_override=body.get("transport_hint_override"),
                     use_quick_tunnel=bool(body.get("use_quick_tunnel", False)),
+                    use_p2p_tunnel=use_p2p,
+                    p2p_no_default_relay=bool(body.get("p2p_no_default_relay", False)),
                 ),
             )
             return
@@ -3424,6 +3521,23 @@ class StudioRequestHandler(http.server.BaseHTTPRequestHandler):
 
         if path == "/api/room/decode" and method == "POST":
             self._send_json(200, svc.room_decode(str(body.get("code") or "")))
+            return
+
+        if path == "/api/room/join-tunnel" and method == "POST":
+            self._send_json(
+                200,
+                svc.room_join_tunnel_start(
+                    ticket=body.get("ticket"),
+                    code=body.get("code"),
+                    listen=str(body.get("listen") or "127.0.0.1:0"),
+                    no_default_relay=bool(body.get("no_default_relay", False)),
+                    connect_timeout_ms=int(body.get("connect_timeout_ms") or 12000),
+                ),
+            )
+            return
+
+        if path == "/api/room/join-tunnel/stop" and method == "POST":
+            self._send_json(200, svc.room_join_tunnel_stop())
             return
 
         self._send_json(404, {"ok": False, "error": "not_found", "message": f"Unknown {method} endpoint: {path}"})
@@ -3490,7 +3604,7 @@ def main(argv: list[str] | None = None) -> int:
     except KeyboardInterrupt:
         pass
     finally:
-        server.service.room_host_stop()
+        server.service.close()
         server.server_close()
     return 0
 

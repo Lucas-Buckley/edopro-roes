@@ -316,7 +316,10 @@ def _codesign_bundle(out_app: Path, frameworks_dir: Path, runtime_dir: Path, bun
 
     if runtime_dir.is_dir():
         for cand in sorted(runtime_dir.rglob("*")):
-            if cand.is_file() and not cand.is_symlink() and cand.suffix in (".dylib", ".so"):
+            if cand.is_file() and not cand.is_symlink() and (
+                cand.suffix in (".dylib", ".so")
+                or (cand.parent.name == "tunnel" and cand.name == "edopro-tunnel")
+            ):
                 _run_cmd(["codesign", "--force", "--sign", "-", str(cand)])
 
     _run_cmd(["codesign", "--force", "--sign", "-", str(bundled_exe)])

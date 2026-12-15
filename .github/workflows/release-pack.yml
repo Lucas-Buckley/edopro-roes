@@ -99,15 +99,22 @@ jobs:
           cache: npm
           cache-dependency-path: studio/web/package-lock.json
 
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: studio/tunnel
+          prefix-key: rust-macos
+
       - name: Install Homebrew build dependencies
         env:
           HOMEBREW_NO_AUTO_UPDATE: "1"
           HOMEBREW_NO_INSTALL_CLEANUP: "1"
         run: brew install meson pkgconf cmake ninja libgit2 libevent nlohmann-json freetype sqlite fmt curl libpng jpeg-turbo
 
-      - name: Build Studio frontend, headless ocgcore bridge, and macOS client
+      - name: Build Studio frontend, P2P tunnel, headless ocgcore bridge, and macOS client
         run: |
           (cd studio/web && npm ci && npm run build)
+          cargo build --release --manifest-path studio/tunnel/Cargo.toml
           (cd roes && python3.12 tools/setup_deps.py setup --skip-client && python3.12 tools/setup_deps.py build && python3.12 tools/build_cdb.py)
           export PKG_CONFIG_PATH="/opt/homebrew/lib/pkgconfig:/opt/homebrew/opt/libgit2/lib/pkgconfig:/opt/homebrew/opt/libevent/lib/pkgconfig:/opt/homebrew/opt/freetype/lib/pkgconfig:/opt/homebrew/opt/sqlite/lib/pkgconfig:/opt/homebrew/opt/curl/lib/pkgconfig:${PKG_CONFIG_PATH:-}"
           meson setup build-macos -Dbuildtype=release -Dsound=miniaudio
@@ -147,6 +154,12 @@ jobs:
           cache: npm
           cache-dependency-path: studio/web/package-lock.json
 
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: studio/tunnel
+          prefix-key: rust-linux
+
       - name: Install Linux build dependencies
         run: |
           sudo apt-get update
@@ -158,9 +171,10 @@ jobs:
             libgl-dev libegl-dev libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev libxxf86vm-dev \
             libwayland-dev libxkbcommon-dev
 
-      - name: Build Studio frontend, headless ocgcore bridge, and Linux client
+      - name: Build Studio frontend, P2P tunnel, headless ocgcore bridge, and Linux client
         run: |
           (cd studio/web && npm ci && npm run build)
+          cargo build --release --manifest-path studio/tunnel/Cargo.toml
           (cd roes && python3.12 tools/setup_deps.py setup --skip-client && python3.12 tools/setup_deps.py build && python3.12 tools/build_cdb.py)
           meson setup build-linux -Dbuildtype=release
           ninja -C build-linux
@@ -201,6 +215,16 @@ jobs:
           node-version: "20"
           cache: npm
           cache-dependency-path: studio/web/package-lock.json
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: studio/tunnel
+          prefix-key: rust-windows
+
+      - name: Build Rust P2P tunnel (Windows MSVC)
+        shell: pwsh
+        run: cargo build --release --manifest-path studio/tunnel/Cargo.toml
 
       - name: Set up MSYS2 UCRT64 toolchain and dependencies
         uses: msys2/setup-msys2@v2

@@ -21,6 +21,7 @@ import {
   studioApi,
   type DecodedRoomPayload,
   type EndpointsDiscovery,
+  type P2PJoinTunnelStatus,
   type RoomRequiredPack,
   type RoomStatusResponse,
   type StudioStatus,
@@ -48,6 +49,15 @@ function getJoinTransportGuidance(
   env: { tailscaleAvailable: boolean; cloudflaredAvailable: boolean }
 ): JoinTransportGuidance {
   const hint = (transportHint || "direct").toLowerCase();
+  if (hint === "p2p_iroh") {
+    return {
+      tone: "emerald",
+      title: "Built-in Encrypted P2P — zero extra setup required",
+      detail:
+        "Automatic hole punching + encrypted relay fallback. Studio opens a local 127.0.0.1 proxy automatically when you click Sync & Prepare to Join.",
+      hostSideSummary: "Zero setup (built-in encrypted P2P + automatic relay fallback)",
+    };
+  }
   if (hint === "upnp" || hint === "nat-pmp") {
     return {
       tone: "emerald",
@@ -123,6 +133,8 @@ export function PlayRoomPage({
   const [hostDisplayName, setHostDisplayName] = useState("");
   const [tryUpnp, setTryUpnp] = useState(true);
   const [useQuickTunnel, setUseQuickTunnel] = useState(false);
+  const [useP2PTunnel, setUseP2PTunnel] = useState<boolean>(true);
+  const [p2pPrefTouched, setP2pPrefTouched] = useState(false);
   const [selectedPackKeys, setSelectedPackKeys] = useState<string[] | null>(
     null
   );
@@ -138,6 +150,8 @@ export function PlayRoomPage({
   );
   const [syncingJoinPacks, setSyncingJoinPacks] = useState(false);
   const [joinReady, setJoinReady] = useState(false);
+  const [joinTunnel, setJoinTunnel] = useState<P2PJoinTunnelStatus | null>(null);
+  const [stoppingJoinTunnel, setStoppingJoinTunnel] = useState(false);
   const [trustingHost, setTrustingHost] = useState(false);
   const [copiedHostAddr, setCopiedHostAddr] = useState(false);
 
@@ -166,6 +180,12 @@ export function PlayRoomPage({
         setRoomStatus(rStatus);
         onRoomActiveChange(Boolean(rStatus.active));
         setDiscovery(endpoints);
+        setJoinTunnel(rStatus.join_tunnel || null);
+        if (!p2pPrefTouched && endpoints.p2p_tunnel) {
+          setUseP2PTunnel(
+            Boolean(endpoints.p2p_tunnel.available && endpoints.p2p_tunnel.mode !== "off")
+          );
+        }
       } catch (err) {
         notify(
           "warning",
@@ -224,6 +244,7 @@ export function PlayRoomPage({
         required_packs: requiredPacks,
         try_upnp: tryUpnp,
         use_quick_tunnel: useQuickTunnel,
+        use_p2p_tunnel: p2pPrefTouched ? useP2PTunnel : null,
       });
       setRoomStatus(res);
       onRoomActiveChange(Boolean(res.active));
@@ -375,55 +396,84 @@ export function PlayRoomPage({
   const handleSyncAndPrepareJoin = async () => {
     if (!decodedRoom) return;
     const needed = evaluatedJoinPacks.filter((p) => p.syncState !== "ready");
-    if (needed.length === 0) {
-      setJoinReady(true);
-      notify(
-        "success",
-        "All required packs are already synced!",
-        `Connect to ${decodedRoom.host}:${decodedRoom.port} in EDOPro.`
-      );
-      return;
-    }
 
     setSyncingJoinPacks(true);
     try {
-      for (const pack of needed) {
-        const src = pack.source_url || pack.pack_key;
-        const [cid, pid] = pack.pack_key.includes("/")
-          ? pack.pack_key.split("/", 2)
-          : [undefined, undefined];
-        await studioApi.subscribePack({
-          source: src,
-          creator_id: cid,
-          pack_id: pid,
-        });
+      if (needed.length > 0) {
+        for (const pack of needed) {
+          const src = pack.source_url || pack.pack_key;
+          const [cid, pid] = pack.pack_key.includes("/")
+            ? pack.pack_key.split("/", 2)
+            : [undefined, undefined];
+          await studioApi.subscribePack({
+            source: src,
+            creator_id: cid,
+            pack_id: pid,
+          });
+        }
+        await onRefreshStatus();
       }
-      await onRefreshStatus();
+
+      let activeTunnel: P2PJoinTunnelStatus | null = null;
+      if (decodedRoom.p2p_ticket) {
+        activeTunnel = await studioApi.startRoomJoinTunnel({
+          ticket: decodedRoom.p2p_ticket,
+        });
+        setJoinTunnel(activeTunnel);
+      }
+
       setJoinReady(true);
+      const targetAddr = activeTunnel?.listen
+        ? activeTunnel.listen
+        : `${decodedRoom.host}:${decodedRoom.port}`;
       notify(
         "success",
-        `Synced ${needed.length} required pack${needed.length === 1 ? "" : "s"}`,
-        `Ready to join ${decodedRoom.host}:${decodedRoom.port} in EDOPro!`
+        needed.length === 0
+          ? activeTunnel?.listen
+            ? "Encrypted P2P tunnel connected!"
+            : "All required packs are already synced!"
+          : `Synced ${needed.length} required pack${needed.length === 1 ? "" : "s"}`,
+        `Connect to ${targetAddr} in EDOPro.`
       );
     } catch (err) {
       notify(
         "error",
-        "Pack sync failed",
+        "Prepare to join failed",
         err instanceof Error
           ? err.message
-          : "Could not sync one or more required packs"
+          : "Could not sync packs or start P2P tunnel"
       );
     } finally {
       setSyncingJoinPacks(false);
     }
   };
 
+  const handleStopJoinTunnel = async () => {
+    setStoppingJoinTunnel(true);
+    try {
+      await studioApi.stopRoomJoinTunnel();
+      setJoinTunnel(null);
+      setJoinReady(false);
+      notify("info", "P2P join tunnel disconnected");
+    } catch (err) {
+      notify(
+        "error",
+        "Could not stop P2P tunnel",
+        err instanceof Error ? err.message : "Failed to disconnect P2P tunnel"
+      );
+    } finally {
+      setStoppingJoinTunnel(false);
+    }
+  };
+
   const handleCopyHostAddress = async () => {
     if (!decodedRoom) return;
+    const addr =
+      joinTunnel?.active && joinTunnel.listen
+        ? joinTunnel.listen
+        : `${decodedRoom.host}:${decodedRoom.port}`;
     try {
-      await navigator.clipboard.writeText(
-        `${decodedRoom.host}:${decodedRoom.port}`
-      );
+      await navigator.clipboard.writeText(addr);
       setCopiedHostAddr(true);
       setTimeout(() => setCopiedHostAddr(false), 1800);
     } catch {
@@ -436,6 +486,8 @@ export function PlayRoomPage({
       status?.trusted_creators?.[decodedRoom.host_creator_id]
   );
 
+  const p2pAvailable = Boolean(discovery?.p2p_tunnel?.available);
+  const p2pEnabled = Boolean(p2pAvailable && discovery?.p2p_tunnel?.mode !== "off");
   const cloudflaredAvailable = Boolean(discovery?.cloudflared?.available);
   const upnpMapped = Boolean(discovery?.upnp?.ok);
   const tailscaleAvailable = Boolean(discovery?.tailscale?.available);
@@ -521,7 +573,7 @@ export function PlayRoomPage({
               {discovery?.status_badge ? (
                 <span
                   className={`badge ${
-                    upnpMapped || tailscaleAvailable
+                    p2pEnabled || upnpMapped || tailscaleAvailable
                       ? "badge-emerald"
                       : "badge-amber"
                   }`}
@@ -532,6 +584,28 @@ export function PlayRoomPage({
             </div>
 
             <div className="pack-meta-row" style={{ marginBottom: 8 }}>
+              <span
+                className={`badge ${
+                  roomStatus?.p2p_tunnel?.active || p2pEnabled
+                    ? "badge-emerald"
+                    : p2pAvailable
+                    ? "badge-cyan"
+                    : ""
+                }`}
+                title={discovery?.p2p_tunnel?.relay_summary || "Built-in encrypted P2P TCP tunnel"}
+              >
+                <ShieldCheck size={12} />
+                <span>
+                  {roomStatus?.p2p_tunnel?.active
+                    ? "Built-in P2P: Active"
+                    : p2pEnabled
+                    ? "Built-in P2P: Ready"
+                    : p2pAvailable
+                    ? "Built-in P2P: Off"
+                    : "Built-in P2P: Unavailable"}
+                </span>
+              </span>
+
               <span
                 className={`badge ${upnpMapped ? "badge-emerald" : ""}`}
                 title={discovery?.upnp?.error || "UPnP / NAT-PMP port mapping"}
@@ -650,6 +724,22 @@ export function PlayRoomPage({
                 ({roomStatus.primary_endpoint?.label}) •{" "}
                 {roomStatus.required_packs.length} required pack(s)
               </div>
+              {roomStatus.p2p_tunnel?.active ? (
+                <div
+                  style={{
+                    fontSize: 12,
+                    color: "var(--accent-emerald)",
+                    marginTop: 4,
+                  }}
+                >
+                  Built-in Encrypted P2P active{" "}
+                  <span style={{ color: "var(--text-secondary)" }}>
+                    ({roomStatus.p2p_tunnel.custom_relays?.length
+                      ? `custom relays: ${roomStatus.p2p_tunnel.custom_relays.join(", ")}`
+                      : "default multi-region relay fallback"})
+                  </span>
+                </div>
+              ) : null}
               {liveHostJoinGuidance ? (
                 <div
                   style={{
@@ -797,6 +887,30 @@ export function PlayRoomPage({
                 borderTop: "1px solid var(--border-subtle)",
               }}
             >
+              <label
+                className="checkbox-row"
+                style={{
+                  fontSize: 12.5,
+                  opacity: p2pAvailable ? 1 : 0.6,
+                }}
+                title={
+                  p2pAvailable
+                    ? "Embed a zero-setup encrypted P2P tunnel ticket in the room code"
+                    : discovery?.p2p_tunnel?.reason || "Bundled edopro-tunnel binary unavailable"
+                }
+              >
+                <input
+                  type="checkbox"
+                  checked={useP2PTunnel}
+                  disabled={Boolean(discovery && !p2pAvailable)}
+                  onChange={(e) => {
+                    setP2pPrefTouched(true);
+                    setUseP2PTunnel(e.target.checked);
+                  }}
+                />
+                <span>Use Built-in P2P Tunnel (Zero-setup)</span>
+              </label>
+
               <label className="checkbox-row" style={{ fontSize: 12.5 }}>
                 <input
                   type="checkbox"
@@ -887,6 +1001,11 @@ export function PlayRoomPage({
               . Requirements depend only on how the host exposes their room:
             </div>
             <ul style={{ margin: 0, paddingLeft: 16, lineHeight: 1.55 }}>
+              <li>
+                <strong>Built-in P2P (Default):</strong> Zero extra setup — Studio
+                automatically opens a local encrypted bridge (
+                <span className="mono">127.0.0.1</span>).
+              </li>
               <li>
                 <strong>UPnP / Public Host:</strong> Normal outbound internet
                 only (no extra setup).
@@ -1002,7 +1121,9 @@ export function PlayRoomPage({
 
                 <div className="code-box" style={{ marginBottom: 10 }}>
                   <span>
-                    {decodedRoom.host}:{decodedRoom.port}
+                    {joinTunnel?.active && joinTunnel.listen
+                      ? joinTunnel.listen
+                      : `${decodedRoom.host}:${decodedRoom.port}`}
                   </span>
                   <button
                     type="button"
@@ -1010,9 +1131,28 @@ export function PlayRoomPage({
                     onClick={handleCopyHostAddress}
                   >
                     {copiedHostAddr ? <Check size={12} /> : <Copy size={12} />}
-                    <span>{copiedHostAddr ? "Copied" : "Copy Address"}</span>
+                    <span>
+                      {copiedHostAddr
+                        ? "Copied"
+                        : joinTunnel?.active
+                        ? "Copy Local Bridge"
+                        : "Copy Address"}
+                    </span>
                   </button>
                 </div>
+                {joinTunnel?.active && joinTunnel.listen ? (
+                  <div
+                    style={{
+                      fontSize: 11.5,
+                      color: "var(--accent-emerald)",
+                      marginBottom: 8,
+                    }}
+                  >
+                    Encrypted P2P bridge active at{" "}
+                    <span className="mono">{joinTunnel.listen}</span> (LAN direct
+                    fallback: {decodedRoom.host}:{decodedRoom.port})
+                  </div>
+                ) : null}
 
                 {decodedJoinGuidance ? (
                   <div
@@ -1161,22 +1301,42 @@ export function PlayRoomPage({
                 )}
               </div>
 
-              <button
-                type="button"
-                className="btn btn-primary"
-                disabled={syncingJoinPacks}
-                onClick={handleSyncAndPrepareJoin}
-              >
-                <RefreshCw
-                  size={15}
-                  className={syncingJoinPacks ? "spin" : ""}
-                />
-                <span>
-                  {syncingJoinPacks
-                    ? "Syncing Required Packs..."
-                    : "Sync & Prepare to Join"}
-                </span>
-              </button>
+              <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  disabled={syncingJoinPacks}
+                  onClick={handleSyncAndPrepareJoin}
+                >
+                  <RefreshCw
+                    size={15}
+                    className={syncingJoinPacks ? "spin" : ""}
+                  />
+                  <span>
+                    {syncingJoinPacks
+                      ? decodedRoom.p2p_ticket
+                        ? "Syncing & Connecting P2P Tunnel..."
+                        : "Syncing Required Packs..."
+                      : decodedRoom.p2p_ticket
+                      ? "Sync, Connect P2P & Prepare"
+                      : "Sync & Prepare to Join"}
+                  </span>
+                </button>
+
+                {joinTunnel?.active ? (
+                  <button
+                    type="button"
+                    className="btn btn-danger btn-sm"
+                    disabled={stoppingJoinTunnel}
+                    onClick={handleStopJoinTunnel}
+                  >
+                    <Square size={12} />
+                    <span>
+                      {stoppingJoinTunnel ? "Disconnecting..." : "Disconnect P2P Tunnel"}
+                    </span>
+                  </button>
+                ) : null}
+              </div>
 
               {joinReady ? (
                 <div className="callout callout-emerald">
@@ -1184,7 +1344,9 @@ export function PlayRoomPage({
                   <div>
                     <strong>Ready to Duel!</strong> Launch EDOPro and join{" "}
                     <span className="mono">
-                      {decodedRoom.host}:{decodedRoom.port}
+                      {joinTunnel?.active && joinTunnel.listen
+                        ? joinTunnel.listen
+                        : `${decodedRoom.host}:${decodedRoom.port}`}
                     </span>
                     {decodedRoom.room_password ? (
                       <>

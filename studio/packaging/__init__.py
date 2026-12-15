@@ -279,6 +279,22 @@ def _copy_studio_runtime(
         plat=plat,
     )
 
+    tunnel_exe_name = "edopro-tunnel.exe" if plat == "windows" else "edopro-tunnel"
+    dest_tunnel_dir = dest_runtime / "tunnel"
+    copied_tunnel: Path | None = None
+    tunnel_candidates = [
+        repo_root / "studio" / "tunnel" / "target" / "release" / tunnel_exe_name,
+        repo_root / "studio" / "tunnel" / "bin" / tunnel_exe_name,
+        repo_root / "studio_runtime" / "tunnel" / tunnel_exe_name,
+    ]
+    for cand in tunnel_candidates:
+        if cand.is_file():
+            dest_tunnel_dir.mkdir(parents=True, exist_ok=True)
+            copied_tunnel = dest_tunnel_dir / tunnel_exe_name
+            shutil.copy2(cand.resolve(), copied_tunnel)
+            os.chmod(copied_tunnel, 0o755)
+            break
+
     dest_python: Path | None = None
     if python_runtime_dir is not None:
         dest_python = _copy_python_runtime(python_runtime_dir, dest_runtime / "python")
@@ -290,6 +306,7 @@ def _copy_studio_runtime(
         "bridge_dir": dest_bridge,
         "bridge_files": bridge_files,
         "bridge_source_map": bridge_source_map,
+        "tunnel_binary": copied_tunnel,
         "python_dir": dest_python,
         "copied_roes_assets": copied_roes_assets,
         "web_dist_present": (dest_studio / "web" / "dist" / "index.html").is_file(),
