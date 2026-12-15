@@ -62,7 +62,9 @@ jobs:
         working-directory: roes
         run: python3.12 -m unittest discover -s tests -p "test_*.py" -v
 
-      - name: Run EDOPro Custom Studio test suite
+      - name: Run EDOPro Custom Studio test suite (including headless Chrome E2E)
+        env:
+          EDOPRO_REQUIRE_UI_E2E: "1"
         run: python3.12 -m unittest discover -s studio/tests -p "test_*.py" -v
 
   client-build-linux:
@@ -99,6 +101,18 @@ jobs:
         with:
           submodules: recursive
 
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: studio/web/package-lock.json
+
       - name: Install Homebrew dependencies
         env:
           HOMEBREW_NO_AUTO_UPDATE: "1"
@@ -110,6 +124,11 @@ jobs:
           export PKG_CONFIG_PATH="/opt/homebrew/lib/pkgconfig:/opt/homebrew/opt/libgit2/lib/pkgconfig:/opt/homebrew/opt/libevent/lib/pkgconfig:/opt/homebrew/opt/freetype/lib/pkgconfig:/opt/homebrew/opt/sqlite/lib/pkgconfig:/opt/homebrew/opt/curl/lib/pkgconfig:${PKG_CONFIG_PATH:-}"
           meson setup build-macos -Dbuildtype=release -Dsound=miniaudio
           ninja -C build-macos
+
+      - name: Build Studio frontend & run native macOS WKWebView input/isolation test
+        run: |
+          (cd studio/web && npm ci && npm run build)
+          python3 -m unittest studio/tests/test_macos_webview_host.py -v
 
   client-build-windows:
     runs-on: windows-2022
