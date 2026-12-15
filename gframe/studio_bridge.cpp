@@ -27,6 +27,10 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#ifdef __APPLE__
+#include <climits>
+#include <mach-o/dyld.h>
+#endif
 #endif
 
 namespace ygo {
@@ -76,6 +80,22 @@ std::string ParentDirOf(const std::string& path) {
 		return "/";
 	return trimmed.substr(0, pos);
 }
+
+#ifdef __APPLE__
+std::string GetRealExeFolderMac() {
+	uint32_t size = 0;
+	_NSGetExecutablePath(nullptr, &size);
+	if(size == 0)
+		return {};
+	std::vector<char> buf(size + 1, '\0');
+	if(_NSGetExecutablePath(buf.data(), &size) != 0)
+		return {};
+	char resolved[PATH_MAX];
+	if(realpath(buf.data(), resolved) != nullptr)
+		return ParentDirOf(resolved);
+	return ParentDirOf(buf.data());
+}
+#endif
 
 bool IsRegularFilePath(const std::string& path) {
 	if(path.empty())
@@ -290,6 +310,19 @@ std::string StudioBridge::FindStudioRoot() {
 	const std::string exe_folder = Utils::ToUTF8IfNeeded(Utils::GetExeFolder());
 
 	// 1. Prioritize bundled zero-dependency app runtime directories FIRST.
+#ifdef __APPLE__
+	const std::string real_exe_folder = GetRealExeFolderMac();
+	if(!real_exe_folder.empty()) {
+		const std::string mac_bundle_candidates[] = {
+			JoinPath(real_exe_folder, "../Resources/studio_runtime/studio"),
+			JoinPath(real_exe_folder, "studio_runtime/studio"),
+		};
+		for(const auto& cand : mac_bundle_candidates) {
+			if(IsValidStudioDir(cand))
+				return NormalizeAbsoluteUtf8(cand);
+		}
+	}
+#endif
 	if(!exe_folder.empty()) {
 #ifdef __APPLE__
 		const std::string bundled_exe_candidates[] = {
@@ -376,6 +409,13 @@ std::string StudioBridge::ResolveBridgeLibraryPath(const std::string& studio_roo
 	}
 
 	const std::string exe_folder = Utils::ToUTF8IfNeeded(Utils::GetExeFolder());
+#ifdef __APPLE__
+	const std::string real_exe_folder = GetRealExeFolderMac();
+	if(!real_exe_folder.empty()) {
+		bridge_dirs.push_back(JoinPath(real_exe_folder, "../Resources/studio_runtime/bridge"));
+		bridge_dirs.push_back(JoinPath(real_exe_folder, "studio_runtime/bridge"));
+	}
+#endif
 	if(!exe_folder.empty()) {
 #ifdef __APPLE__
 		bridge_dirs.push_back(JoinPath(exe_folder, "../Resources/studio_runtime/bridge"));
@@ -414,6 +454,19 @@ std::string StudioBridge::FindPythonExecutable() {
 			return NormalizeAbsoluteUtf8(rel_win);
 	}
 #elif defined(__APPLE__)
+	const std::string real_exe_folder = GetRealExeFolderMac();
+	if(!real_exe_folder.empty()) {
+		const std::string mac_real_bundled[] = {
+			JoinPath(real_exe_folder, "../Resources/studio_runtime/python/bin/python3.12"),
+			JoinPath(real_exe_folder, "../Resources/studio_runtime/python/bin/python3"),
+			JoinPath(real_exe_folder, "studio_runtime/python/bin/python3.12"),
+			JoinPath(real_exe_folder, "studio_runtime/python/bin/python3"),
+		};
+		for(const auto& cand : mac_real_bundled) {
+			if(IsExecutableRegularFile(cand))
+				return NormalizeAbsoluteUtf8(cand);
+		}
+	}
 	if(!exe_folder.empty()) {
 		const std::string mac_bundled[] = {
 			JoinPath(exe_folder, "../Resources/studio_runtime/python/bin/python3.12"),
