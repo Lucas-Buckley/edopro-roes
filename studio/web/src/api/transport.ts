@@ -1,3 +1,8 @@
+export const DEFAULT_EDGE_PROXY_URL =
+  "https://edopro-studio-edge.lucas-buckley.workers.dev";
+export const DEFAULT_WEB_STUDIO_URL =
+  "https://lucas-buckley.github.io/edopro-roes/";
+
 export type StudioRuntimeMode = "desktop" | "web";
 
 export interface StudioCapabilities {
@@ -56,7 +61,7 @@ const DEFAULT_DESKTOP_CAPABILITIES: StudioCapabilities = {
   supportsWebDuels: false,
   supportsWebVerify: false,
   storageMode: "filesystem",
-  defaultEdgeProxyUrl: "",
+  defaultEdgeProxyUrl: DEFAULT_EDGE_PROXY_URL,
 };
 
 function parseJsonPayload(text: string): Record<string, unknown> {

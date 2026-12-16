@@ -36,6 +36,9 @@ import {
   X,
 } from "lucide-react";
 import {
+  DEFAULT_WEB_STUDIO_URL,
+} from "../api/transport";
+import {
   ApiError,
   getStudioTransport,
   isWebMode,
@@ -809,7 +812,11 @@ export function PacksPage({
     const source =
       sub.canonical_source || sub.source || sub.source_url || sub.pack_key;
     try {
-      const url = new URL(window.location.href);
+      const host = window.location.hostname.trim().toLowerCase();
+      const url =
+        host === "127.0.0.1" || host === "localhost" || host === "::1"
+          ? new URL(DEFAULT_WEB_STUDIO_URL)
+          : new URL(window.location.href);
       url.searchParams.delete("token");
       url.searchParams.set("subscribe", source);
       await navigator.clipboard.writeText(url.toString());

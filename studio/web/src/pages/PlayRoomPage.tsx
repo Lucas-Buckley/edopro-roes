@@ -22,6 +22,9 @@ import {
   X,
 } from "lucide-react";
 import {
+  DEFAULT_WEB_STUDIO_URL,
+} from "../api/transport";
+import {
   getStudioCapabilities,
   getStudioTransport,
   isWebMode,
@@ -219,15 +222,24 @@ function resolveAppBaseUrl(): string {
   return new URL(relBase, baseHref).href;
 }
 
+function isLoopbackHostname(hostname: string): boolean {
+  const clean = hostname.trim().toLowerCase();
+  return clean === "127.0.0.1" || clean === "localhost" || clean === "::1";
+}
+
 function buildBrowserInviteLink(roomCode: string): string {
   const configuredWebUrl = (
     import.meta.env.VITE_WEB_STUDIO_URL as string | undefined
   )?.trim();
-  const baseStr =
-    configuredWebUrl ||
-    (typeof window !== "undefined" && window.location?.origin
-      ? `${window.location.origin}${window.location.pathname || "/"}`
-      : "https://studio.edopro.app/");
+  let baseStr = configuredWebUrl || "";
+  if (!baseStr && typeof window !== "undefined" && window.location?.origin) {
+    baseStr = isLoopbackHostname(window.location.hostname)
+      ? DEFAULT_WEB_STUDIO_URL
+      : `${window.location.origin}${window.location.pathname || "/"}`;
+  }
+  if (!baseStr) {
+    baseStr = DEFAULT_WEB_STUDIO_URL;
+  }
   try {
     const url = new URL(baseStr);
     url.searchParams.set("room", roomCode);

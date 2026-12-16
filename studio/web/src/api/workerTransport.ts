@@ -13,6 +13,7 @@ import {
 import type { StorageQuotaInfo } from "../runtime/vfsStorage";
 import {
   ApiError,
+  DEFAULT_EDGE_PROXY_URL,
   type StudioCapabilities,
   type StudioRuntimeMode,
   type StudioTransport,
@@ -147,7 +148,7 @@ function resolveDefaultEdgeProxyUrl(): string {
     }
   }
   const envUrl = (import.meta.env.VITE_EDGE_PROXY_URL as string | undefined)?.trim();
-  return envUrl ? envUrl.replace(/\/+$/, "") : "";
+  return envUrl ? envUrl.replace(/\/+$/, "") : DEFAULT_EDGE_PROXY_URL;
 }
 
 function splitPathAndQuery(path: string): { cleanPath: string; query: string } {

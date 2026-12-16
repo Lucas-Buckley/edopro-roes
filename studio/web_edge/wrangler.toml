@@ -1,6 +1,12 @@
 name = "edopro-studio-edge"
 main = "src/index.mjs"
-compatibility_date = "2025-12-01"
+compatibility_date = "2026-12-16"
+
+[observability]
+enabled = true
+
+[observability.traces]
+enabled = true
 
 [durable_objects]
 bindings = [
