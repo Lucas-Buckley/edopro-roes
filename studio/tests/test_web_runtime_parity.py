@@ -547,6 +547,61 @@ print("ZIP_RUNTIME_OK")
             )
             self.assertIn("ZIP_RUNTIME_OK", proc.stdout)
 
+    def test_bundle_imports_and_boots_without_ssl_module(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="studio_no_ssl_") as tmpdir:
+            tmp = Path(tmpdir)
+            out_zip = tmp / "studio_pkg.zip"
+            build_web_bundle(output_zip=out_zip)
+
+            extracted_pkg = tmp / "extracted_pkg"
+            with zipfile.ZipFile(out_zip, "r") as zf:
+                zf.extractall(extracted_pkg)
+
+            isolated_cwd = tmp / "isolated_run"
+            isolated_cwd.mkdir()
+            temp_profile = isolated_cwd / "profile"
+            script = f"""
+import sys
+sys.modules["ssl"] = None
+sys.path = [{str(extracted_pkg)!r}] + [
+    p for p in sys.path if p not in ("", {str(Path.cwd())!r})
+]
+
+from studio.web_runtime import WebStudioRuntime
+
+rt = WebStudioRuntime({str(temp_profile)!r})
+try:
+    for endpoint in (
+        "/api/health",
+        "/api/bootstrap",
+        "/api/status",
+        "/api/settings",
+        "/api/packs",
+        "/api/room/status",
+        "/api/decks",
+    ):
+        resp = rt.dispatch_api_request("GET", endpoint)
+        assert resp["status"] == 200, (endpoint, resp)
+        assert resp["json"] and resp["json"].get("ok") is True, (endpoint, resp)
+finally:
+    rt.close()
+print("NO_SSL_BOOT_OK")
+"""
+            proc = subprocess.run(
+                [sys.executable, "-c", script],
+                cwd=isolated_cwd,
+                env={"PATH": os.environ.get("PATH", "")},
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(
+                proc.returncode,
+                0,
+                msg=f"Extracted no-ssl run failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}",
+            )
+            self.assertIn("NO_SSL_BOOT_OK", proc.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

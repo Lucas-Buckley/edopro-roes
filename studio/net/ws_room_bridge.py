@@ -11,7 +11,10 @@ import os
 import re
 import secrets
 import socket
-import ssl
+try:
+    import ssl
+except ImportError:  # pragma: no cover - Pyodide omits unvendored ssl
+    ssl = None  # type: ignore[assignment]
 import struct
 import threading
 import time
@@ -242,6 +245,8 @@ class WebSocketClient:
         sock: socket.socket = raw_sock
         try:
             if scheme == "wss":
+                if ssl is None:
+                    raise WebSocketError("TLS WebSocket sockets require the desktop Python ssl module")
                 ctx = self.ssl_context or ssl.create_default_context()
                 sock = ctx.wrap_socket(raw_sock, server_hostname=hostname)
             sock.settimeout(self.timeout)

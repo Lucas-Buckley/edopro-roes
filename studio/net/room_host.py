@@ -10,7 +10,10 @@ import os
 import re
 import shutil
 import socket
-import ssl
+try:
+    import ssl
+except ImportError:  # pragma: no cover - Pyodide omits unvendored ssl
+    ssl = None  # type: ignore[assignment]
 import subprocess
 import threading
 import time
