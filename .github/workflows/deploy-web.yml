@@ -113,7 +113,6 @@ jobs:
         uses: actions/deploy-pages@v4
 
   deploy-edge-worker:
-    if: ${{ secrets.CLOUDFLARE_API_TOKEN != '' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -133,4 +132,9 @@ jobs:
         working-directory: studio/web_edge
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-        run: npx --yes wrangler deploy
+        run: |
+          if [ -n "$CLOUDFLARE_API_TOKEN" ]; then
+            npx --yes wrangler deploy
+          else
+            echo "CLOUDFLARE_API_TOKEN secret not set; skipping Cloudflare Worker deploy."
+          fi
