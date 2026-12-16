@@ -70,6 +70,56 @@ static bool VerifyDidNotStealFocus(const char* phase) {
 		             (int)g_selfPid);
 		return false;
 	}
+
+	CGDirectDisplayID displays[16];
+	uint32_t displayCount = 0;
+	CGRect displayBounds[16];
+	if(CGGetActiveDisplayList(16, displays, &displayCount) == kCGErrorSuccess) {
+		for(uint32_t i = 0; i < displayCount; i++) {
+			displayBounds[i] = CGDisplayBounds(displays[i]);
+		}
+	}
+
+	CFArrayRef windowList = CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly, kCGNullWindowID);
+	bool exposed = false;
+	if(windowList) {
+		CFIndex count = CFArrayGetCount(windowList);
+		for(CFIndex idx = 0; idx < count; idx++) {
+			NSDictionary* info = (__bridge NSDictionary*)CFArrayGetValueAtIndex(windowList, idx);
+			if([info[(__bridge NSString*)kCGWindowOwnerPID] intValue] != (int)g_selfPid) {
+				continue;
+			}
+			double alpha = [info[(__bridge NSString*)kCGWindowAlpha] doubleValue];
+			CGRect winBounds = CGRectZero;
+			CGRectMakeWithDictionaryRepresentation(
+			    (__bridge CFDictionaryRef)info[(__bridge NSString*)kCGWindowBounds], &winBounds);
+			bool intersectsDisplay = false;
+			for(uint32_t i = 0; i < displayCount; i++) {
+				if(CGRectIntersectsRect(winBounds, displayBounds[i])) {
+					intersectsDisplay = true;
+					break;
+				}
+			}
+			if(alpha > 0.0 || intersectsDisplay) {
+				std::fprintf(stderr,
+				             "[FAIL] Background test exposed on-screen window during %s "
+				             "(alpha=%.2f intersects=%d bounds=(%.0f,%.0f,%.0f,%.0f))\n",
+				             phase,
+				             alpha,
+				             (int)intersectsDisplay,
+				             winBounds.origin.x,
+				             winBounds.origin.y,
+				             winBounds.size.width,
+				             winBounds.size.height);
+				exposed = true;
+				break;
+			}
+		}
+		CFRelease(windowList);
+	}
+	if(exposed) {
+		return false;
+	}
 	return true;
 }
 
@@ -106,6 +156,13 @@ static bool VerifyDidNotStealFocus(const char* phase) {
 @end
 
 @implementation TestHostWindow
+
+- (NSRect)constrainFrameRect:(NSRect)frameRect toScreen:(NSScreen*)screen {
+	if(!g_foregroundMode) {
+		return frameRect;
+	}
+	return [super constrainFrameRect:frameRect toScreen:screen];
+}
 
 - (void)resetEventCounters {
 	_mouseDownCount = 0;
@@ -408,8 +465,11 @@ int main(int argc, const char** argv) {
 			             (int)prohibitedOk, (long)[NSApp activationPolicy]);
 		}
 
+		NSRect initialRect = g_foregroundMode
+		                         ? NSMakeRect(120, 120, 1180, 760)
+		                         : NSMakeRect(-32000, -32000, 1180, 760);
 		TestHostWindow* hostWindow =
-		    [[TestHostWindow alloc] initWithContentRect:NSMakeRect(120, 120, 1180, 760)
+		    [[TestHostWindow alloc] initWithContentRect:initialRect
 		                                      styleMask:(NSWindowStyleMaskTitled |
 		                                                 NSWindowStyleMaskClosable |
 		                                                 NSWindowStyleMaskMiniaturizable |
@@ -421,8 +481,10 @@ int main(int argc, const char** argv) {
 		[hostWindow setTrackEvents:NO];
 		if(!g_foregroundMode) {
 			[hostWindow setLevel:kCGDesktopWindowLevel];
+			[hostWindow setOpaque:NO];
 			[hostWindow setAlphaValue:0.0];
 			[hostWindow setCollectionBehavior:(NSWindowCollectionBehaviorIgnoresCycle | NSWindowCollectionBehaviorTransient)];
+			[hostWindow setFrameOrigin:NSMakePoint(-32000, -32000)];
 		}
 
 		[NSApp finishLaunching];
@@ -443,6 +505,9 @@ int main(int argc, const char** argv) {
 		             (int)[NSApp isActive],
 		             [DescribeWindow([NSApp keyWindow]) UTF8String],
 		             [DescribeWindow(hostWindow) UTF8String]);
+		if(!VerifyDidNotStealFocus("before Open")) {
+			return 27;
+		}
 
 		[hostWindow resetEventCounters];
 		[hostWindow setTrackEvents:YES];
@@ -454,6 +519,9 @@ int main(int argc, const char** argv) {
 		if(!ygo::StudioWebView::IsOpen()) {
 			std::fprintf(stderr, "[FAIL] StudioWebView::IsOpen() == false immediately after Open()\n");
 			return 11;
+		}
+		if(!VerifyDidNotStealFocus("immediately after Open")) {
+			return 27;
 		}
 
 		NSWindow* studioWindow = nil;

@@ -46,6 +46,10 @@ NSString* ToNSString(const std::string& str) {
 	return res ? res : @"";
 }
 
+bool IsBackgroundProhibitedApp() {
+	return NSApp != nil && [NSApp activationPolicy] == NSApplicationActivationPolicyProhibited;
+}
+
 } // namespace
 
 @interface StudioHostWindow : NSWindow
@@ -59,6 +63,13 @@ NSString* ToNSString(const std::string& str) {
 
 - (BOOL)canBecomeMainWindow {
 	return YES;
+}
+
+- (NSRect)constrainFrameRect:(NSRect)frameRect toScreen:(NSScreen*)screen {
+	if(IsBackgroundProhibitedApp()) {
+		return frameRect;
+	}
+	return [super constrainFrameRect:frameRect toScreen:screen];
 }
 
 - (BOOL)performKeyEquivalent:(NSEvent*)event {
@@ -197,7 +208,11 @@ static NSWindow* FindHostWindow(NSWindow* excludedWindow) {
 		if(![[_hostWindow childWindows] containsObject:_studioWindow]) {
 			[_hostWindow addChildWindow:_studioWindow ordered:NSWindowAbove];
 		}
-		[_studioWindow makeKeyAndOrderFront:nil];
+		if(!IsBackgroundProhibitedApp()) {
+			[_studioWindow makeKeyAndOrderFront:nil];
+		} else {
+			[_hostWindow orderBack:nil];
+		}
 		if(_webView) {
 			[_studioWindow makeFirstResponder:_webView];
 		}
@@ -256,6 +271,14 @@ static NSWindow* FindHostWindow(NSWindow* excludedWindow) {
 
 	if(_hostWindow) {
 		[_studioWindow setHasShadow:NO];
+		[_studioWindow setLevel:[_hostWindow level]];
+		[_studioWindow setAlphaValue:[_hostWindow alphaValue]];
+		if([_hostWindow alphaValue] < 1.0) {
+			[_studioWindow setOpaque:NO];
+		}
+		if(IsBackgroundProhibitedApp()) {
+			[_studioWindow setCollectionBehavior:[_hostWindow collectionBehavior]];
+		}
 		[self attachObserversForHostWindow:_hostWindow];
 	} else {
 		[_studioWindow setTitle:titleString];
@@ -430,7 +453,7 @@ static NSWindow* FindHostWindow(NSWindow* excludedWindow) {
 		[_studioWindow close];
 	}
 
-	if(host && [host isVisible]) {
+	if(host && [host isVisible] && !IsBackgroundProhibitedApp()) {
 		[host makeKeyAndOrderFront:nil];
 	}
 
@@ -635,7 +658,7 @@ bool StudioWebView::PumpEvents() {
 			if((etype == NSEventTypeLeftMouseDown || etype == NSEventTypeRightMouseDown || etype == NSEventTypeKeyDown) &&
 			   g_controller != nil) {
 				NSWindow* win = [first window];
-				if(win && [win isKindOfClass:[StudioHostWindow class]] && ![win isKeyWindow]) {
+				if(win && [win isKindOfClass:[StudioHostWindow class]] && ![win isKeyWindow] && !IsBackgroundProhibitedApp()) {
 					[win makeKeyAndOrderFront:nil];
 				}
 			}
