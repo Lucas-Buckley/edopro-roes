@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import atexit
 import collections
 import copy
 import json
@@ -18,37 +19,57 @@ from typing import Any
 from studio.core.paths import REPO_ROOT
 
 _TUNNEL_SUBPROC_TERMINATE_TIMEOUT = 2.0
+_ACTIVE_PROCS_LOCK = threading.Lock()
+_ACTIVE_PROCS: set[subprocess.Popen[Any]] = set()
+
+
+def _cleanup_all_active_procs() -> None:
+    """Terminate any tracked tunnel subprocesses that remain active on exit."""
+    with _ACTIVE_PROCS_LOCK:
+        procs = list(_ACTIVE_PROCS)
+    for proc in procs:
+        try:
+            terminate_process(proc, wait_timeout=_TUNNEL_SUBPROC_TERMINATE_TIMEOUT)
+        except Exception:
+            pass
+
+
+atexit.register(_cleanup_all_active_procs)
 
 
 def terminate_process(proc: subprocess.Popen[Any] | None, wait_timeout: float = 2.0) -> bool:
     """Terminate a child process cleanly, escalating to kill on timeout."""
     if proc is None:
         return False
-    if proc.poll() is not None:
+    try:
+        if proc.poll() is not None:
+            for pipe in (proc.stdout, proc.stderr):
+                if pipe is not None:
+                    try:
+                        pipe.close()
+                    except OSError:
+                        pass
+            return True
+        try:
+            proc.terminate()
+            proc.wait(timeout=wait_timeout)
+            res = True
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=wait_timeout)
+            res = True
+        except OSError:
+            res = False
         for pipe in (proc.stdout, proc.stderr):
             if pipe is not None:
                 try:
                     pipe.close()
                 except OSError:
                     pass
-        return True
-    try:
-        proc.terminate()
-        proc.wait(timeout=wait_timeout)
-        res = True
-    except subprocess.TimeoutExpired:
-        proc.kill()
-        proc.wait(timeout=wait_timeout)
-        res = True
-    except OSError:
-        res = False
-    for pipe in (proc.stdout, proc.stderr):
-        if pipe is not None:
-            try:
-                pipe.close()
-            except OSError:
-                pass
-    return res
+        return res
+    finally:
+        with _ACTIVE_PROCS_LOCK:
+            _ACTIVE_PROCS.discard(proc)
 
 
 def _tunnel_binary_name() -> str:
@@ -187,6 +208,8 @@ def _spawn_and_wait_ready(
         bufsize=1,
         env=env,
     )
+    with _ACTIVE_PROCS_LOCK:
+        _ACTIVE_PROCS.add(proc)
     line_queue: queue.Queue[str | None] = queue.Queue()
     stderr_lines: collections.deque[str] = collections.deque(maxlen=24)
 

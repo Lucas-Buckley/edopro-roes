@@ -974,10 +974,10 @@ class StudioBrowserE2ETests(unittest.TestCase):
             )
 
             modal_js = "document.querySelector('[aria-labelledby=\"new-pack-modal-title\"]')"
-            cdp.type_into(
-                f"{modal_js}.querySelector('input[placeholder=\"e.g. alex-duelist\"]')",
-                "ui-tester",
-                desc="Creator ID",
+            cdp.wait_js(
+                f"(() => {{ const t = ({modal_js}?.innerText || ''); "
+                "return t.includes('Local Draft') || t.includes('Publishing as '); })()",
+                desc="Create New Custom Pack modal identity banner rendered",
             )
             cdp.type_into(
                 f"{modal_js}.querySelector('input[placeholder=\"e.g. astral-knights\"]')",
@@ -1477,9 +1477,9 @@ class StudioBrowserE2ETests(unittest.TestCase):
                 "!document.body.innerText.includes('Compiling...')",
                 desc="My Custom Fusion auto-selected in editable mode after clone",
             )
-            self.assertIn(
-                "Workspace: ui-tester/ui_test_pack",
+            self.assertRegex(
                 str(cdp.eval_js("document.querySelector('.ve-status-strip').innerText")),
+                r"Workspace: [a-z0-9-]+/ui_test_pack",
             )
             self.assertFalse(
                 bool(
@@ -1727,6 +1727,11 @@ class StudioBrowserE2ETests(unittest.TestCase):
                 "sel.dispatchEvent(new Event('change', { bubbles: true }));"
                 "})()"
             )
+            cdp.wait_js(
+                "document.body.innerText.includes('P2P tunnel mode saved') && "
+                "!document.querySelector('#settings-p2p-tunnel-mode')?.disabled",
+                desc="P2P tunnel mode saved and settings unlocked",
+            )
             cdp.type_into(
                 "document.querySelector('#settings-p2p-relay-urls')",
                 "https://relay.custom-e2e.invalid/",
@@ -1737,14 +1742,16 @@ class StudioBrowserE2ETests(unittest.TestCase):
                 desc="Save P2P Relay Settings button",
             )
             cdp.wait_js(
-                "document.body.innerText.includes('P2P relay settings saved')",
+                "document.body.innerText.includes('P2P relay settings saved') && "
+                "!document.querySelector('#settings-p2p-relay-urls')?.disabled",
                 desc="P2P relay settings saved toast",
             )
 
             cdp.reload()
             cdp.wait_js(
-                "Boolean(document.querySelector('nav.nav-list button.nav-item'))",
-                desc="sidebar rendered after reload",
+                "Boolean(document.querySelector('nav.nav-list button.nav-item')) && "
+                "document.body.innerText.includes('Configure')",
+                desc="sidebar and Configure button rendered after reload",
             )
             cdp.click_element(
                 _find_button_by_text("Configure"),

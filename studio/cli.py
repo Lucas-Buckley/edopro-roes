@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 from typing import Any
@@ -177,6 +178,11 @@ def _build_parser() -> argparse.ArgumentParser:
     p_sync.add_argument("--vault-invite", default=None)
     p_sync.add_argument("--policy", choices=CONFLICT_POLICIES, default=None)
     p_sync.add_argument("--strict-sig", action="store_true", help="Reject unsigned packs")
+    p_sync.add_argument(
+        "--allow-key-rotation",
+        action="store_true",
+        help="Allow key rotation when verified creator_anchor matches",
+    )
     p_sync.add_argument("--native-git", action="store_true", help="Register as native_git repo")
     p_sync.add_argument("--no-vendor-check", action="store_true")
 
@@ -200,6 +206,11 @@ def _build_parser() -> argparse.ArgumentParser:
     p_psub.add_argument("--vault-invite", default=None)
     p_psub.add_argument("--policy", choices=CONFLICT_POLICIES, default=None)
     p_psub.add_argument("--strict-sig", action="store_true")
+    p_psub.add_argument(
+        "--allow-key-rotation",
+        action="store_true",
+        help="Allow key rotation when verified creator_anchor matches",
+    )
     p_psub.add_argument("--native-git", action="store_true")
     p_psub.add_argument("--no-vendor-check", action="store_true")
 
@@ -323,14 +334,43 @@ def _build_parser() -> argparse.ArgumentParser:
     p_ws = sub.add_parser("workspace", parents=[common], help="Manage creator workspace packs")
     sp_ws = p_ws.add_subparsers(dest="ws_cmd", required=True)
     p_ws_init = sp_ws.add_parser("init", parents=[common], help="Initialize a creator pack workspace")
-    p_ws_init.add_argument("creator_id")
-    p_ws_init.add_argument("pack_id")
+    p_ws_init.add_argument(
+        "first",
+        nargs="?",
+        default=None,
+        help="pack_id (or creator_id if pack_id is passed as second positional arg)",
+    )
+    p_ws_init.add_argument(
+        "second",
+        nargs="?",
+        default=None,
+        help="Optional pack_id when creator_id is passed positionally",
+    )
+    p_ws_init.add_argument(
+        "--creator-id",
+        dest="creator_id",
+        default=None,
+        help="Optional creator ID (defaults to active GitHub or local draft identity)",
+    )
+    p_ws_init.add_argument("--pack-id", dest="pack_id", default=None, help="Optional pack ID")
     p_ws_init.add_argument("--display-name", default=None)
     p_ws_init.add_argument("--version", default="1.0.0")
     p_ws_init.add_argument("--source-url", default="")
     p_ws_init.add_argument("--art-privacy", choices=ART_PRIVACY_MODES, default="public")
     p_ws_init.add_argument("--art-fallback-mode", choices=ART_FALLBACK_MODES, default="procedural")
     sp_ws.add_parser("list", parents=[common], help="List workspace packs")
+    p_ws_moved = sp_ws.add_parser(
+        "set-moved-to",
+        parents=[common],
+        help="Set or clear moved_to migration URL on a workspace pack",
+    )
+    p_ws_moved.add_argument("pack_key")
+    p_ws_moved.add_argument(
+        "url",
+        nargs="?",
+        default="",
+        help="Target moved_to URL (or empty string to clear)",
+    )
     p_ws_build = sp_ws.add_parser("build", parents=[common], help="Build CDB, configs, and signed bundle")
     p_ws_build.add_argument("pack_key")
     p_ws_build.add_argument("--out-dir", default=None)
@@ -484,6 +524,25 @@ def _build_parser() -> argparse.ArgumentParser:
     p_prel.add_argument("--art-privacy", choices=ART_PRIVACY_MODES, default=None)
     p_prel.add_argument("--vault-repo", default=None)
     p_prel.add_argument("--dry-run", action="store_true")
+    sp_pub.add_parser(
+        "identity",
+        parents=[common],
+        help="Show active creator identity (verified GitHub or local draft)",
+    )
+    p_pkexp = sp_pub.add_parser(
+        "key-export",
+        parents=[common],
+        help="Export a creator Ed25519 keypair",
+    )
+    p_pkexp.add_argument("creator_id")
+    p_pkexp.add_argument("--out", default=None, help="Optional output file path for exported keypair JSON")
+    p_pkimp = sp_pub.add_parser(
+        "key-import",
+        parents=[common],
+        help="Import a creator Ed25519 keypair",
+    )
+    p_pkimp.add_argument("creator_id")
+    p_pkimp.add_argument("--file", required=True, help="Path to keypair JSON file (or '-' for stdin)")
 
     # room
     p_room = sub.add_parser("room", parents=[common], help="Room hosting, endpoint discovery, and invite codes")
@@ -560,6 +619,7 @@ def _dispatch(service: StudioService, args: argparse.Namespace) -> dict[str, Any
             vault_invite=args.vault_invite,
             policy=args.policy,
             allow_unsigned=not args.strict_sig,
+            allow_key_rotation=args.allow_key_rotation,
             native_git=args.native_git,
             no_vendor_check=args.no_vendor_check,
         )
@@ -578,6 +638,7 @@ def _dispatch(service: StudioService, args: argparse.Namespace) -> dict[str, Any
                 vault_invite=args.vault_invite,
                 policy=args.policy,
                 allow_unsigned=not args.strict_sig,
+                allow_key_rotation=args.allow_key_rotation,
                 native_git=args.native_git,
                 no_vendor_check=args.no_vendor_check,
             )
@@ -690,9 +751,17 @@ def _dispatch(service: StudioService, args: argparse.Namespace) -> dict[str, Any
     if cmd == "workspace":
         wc = args.ws_cmd
         if wc == "init":
+            if args.second is not None:
+                eff_creator_id = args.creator_id or args.first
+                eff_pack_id = args.pack_id or args.second
+            else:
+                eff_creator_id = args.creator_id or None
+                eff_pack_id = args.pack_id or args.first
+            if not eff_pack_id:
+                raise ValueError("pack_id is required")
             return service.workspace_init(
-                args.creator_id,
-                args.pack_id,
+                eff_creator_id,
+                eff_pack_id,
                 display_name=args.display_name,
                 pack_version=args.version,
                 source_url=args.source_url,
@@ -701,6 +770,8 @@ def _dispatch(service: StudioService, args: argparse.Namespace) -> dict[str, Any
             )
         if wc == "list":
             return service.workspace_list()
+        if wc == "set-moved-to":
+            return service.workspace_set_moved_to(args.pack_key, args.url)
         if wc == "build":
             return service.build_workspace_pack(args.pack_key, out_dir=args.out_dir)
         if wc == "refresh":
@@ -853,6 +924,30 @@ def _dispatch(service: StudioService, args: argparse.Namespace) -> dict[str, Any
                 vault_repo=args.vault_repo,
                 dry_run=args.dry_run,
             )
+        if pc == "identity":
+            return service.get_creator_identity()
+        if pc == "key-export":
+            res = service.creator_key_export(args.creator_id)
+            if args.out:
+                out_path = Path(args.out).expanduser()
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+                out_path.write_text(
+                    json.dumps(res["keypair"], indent=2, sort_keys=True) + "\n",
+                    encoding="utf-8",
+                )
+                try:
+                    os.chmod(out_path, 0o600)
+                except OSError:
+                    pass
+                res = {**res, "out_file": str(out_path)}
+            return res
+        if pc == "key-import":
+            raw_key = json.loads(_read_text_input(args.file))
+            if not isinstance(raw_key, dict):
+                raise ValueError("Imported keypair file must contain a JSON object")
+            if isinstance(raw_key.get("keypair"), dict) and "private_key" not in raw_key:
+                raw_key = raw_key["keypair"]
+            return service.creator_key_import(args.creator_id, raw_key)
 
     if cmd == "room":
         rc = args.room_cmd

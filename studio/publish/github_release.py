@@ -367,6 +367,9 @@ def build_publishable_bundle(
     pinned_dependencies: list[dict[str, Any]] | None = None,
     schema_minor: int | None = None,
     description: str | None = None,
+    creator_anchor: str | None = None,
+    creator_handle: str | None = None,
+    moved_to: str | None = None,
 ) -> dict[str, Any]:
     """Build deterministic v2 pack/art tarballs and an Ed25519-signed pack.json."""
     src_dir = Path(pack_dir).resolve()
@@ -485,6 +488,12 @@ def build_publishable_bundle(
     eff_desc = description if description is not None else existing_desc.get("description")
     if isinstance(eff_desc, str) and eff_desc:
         pack_desc["description"] = eff_desc
+    if creator_anchor is not None and str(creator_anchor).strip():
+        pack_desc["creator_anchor"] = str(creator_anchor).strip()
+    if creator_handle is not None and str(creator_handle).strip():
+        pack_desc["creator_handle"] = str(creator_handle).strip()
+    if moved_to is not None and str(moved_to).strip():
+        pack_desc["moved_to"] = str(moved_to).strip()
     if art_base_url:
         pack_desc["art_base_url"] = art_base_url
     if pic_url_template:
@@ -548,6 +557,8 @@ def build_publishable_bundle(
         "pack_id": norm_pack,
         "pack_version": pack_version,
         "public_key": keypair["public_key"],
+        "keypair_public_key": keypair["public_key"],
+        "key_dir": str(resolved_key_dir),
         "pack_descriptor": signed_desc,
         "pack_json_path": str(pack_json_path),
         "archive_path": str(archive_path),
@@ -774,6 +785,10 @@ def build_creator_catalog(
     display_name: str | None = None,
     existing_catalog: dict[str, Any] | None = None,
     updated_at: str | None = None,
+    creator_anchor: str | None = None,
+    creator_handle: str | None = None,
+    moved_to: str | None = None,
+    keypair: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Build and validate a schema v1 creator-index.json catalog merging existing and new packs."""
     norm_creator = normalize_id(creator_id)
@@ -813,6 +828,35 @@ def build_creator_catalog(
         "updated_at": updated_at or _utc_now_iso(),
         "packs": [by_key[k] for k in sorted(by_key.keys())],
     }
+    eff_anchor = (
+        creator_anchor
+        if creator_anchor is not None
+        else (existing_catalog.get("creator_anchor") if isinstance(existing_catalog, dict) else None)
+    )
+    if isinstance(eff_anchor, str) and eff_anchor.strip():
+        catalog["creator_anchor"] = eff_anchor.strip()
+    if isinstance(creator_handle, str) and creator_handle.strip():
+        catalog["creator_handle"] = creator_handle.strip()
+    if isinstance(moved_to, str) and moved_to.strip():
+        catalog["moved_to"] = moved_to.strip()
+
+    if (
+        isinstance(keypair, dict)
+        and str(keypair.get("private_key") or "").strip()
+        and str(keypair.get("public_key") or "").strip()
+    ):
+        try:
+            from studio.core.crypto_tofu import sign_creator_catalog
+        except ImportError as exc:
+            raise GitHubReleaseError(
+                "Catalog signing requested, but sign_creator_catalog is unavailable in studio.core.crypto_tofu"
+            ) from exc
+        catalog = sign_creator_catalog(
+            catalog,
+            str(keypair["private_key"]).strip(),
+            str(keypair["public_key"]).strip(),
+        )
+
     errors = validate_creator_catalog(catalog)
     if errors:
         raise GitHubReleaseError(f"Generated creator-index.json failed validation: {'; '.join(errors)}")
@@ -866,6 +910,55 @@ def _fetch_existing_catalog_from_release(
     return None
 
 
+def _validate_catalog_consistency(
+    existing_catalog: dict[str, Any] | None,
+    pack_desc: dict[str, Any],
+    bundle_result: dict[str, Any],
+    *,
+    incoming_anchor: str = "",
+) -> None:
+    """Guard against mixing incompatible creator anchors or creator IDs in one catalog."""
+    if not isinstance(existing_catalog, dict):
+        return
+
+    existing_anchor = str(existing_catalog.get("creator_anchor") or "").strip()
+    new_anchor = incoming_anchor or str(pack_desc.get("creator_anchor") or "").strip()
+    existing_cid = str(existing_catalog.get("creator_id") or "").strip()
+    new_cid = str(pack_desc.get("creator_id") or "").strip()
+
+    if existing_anchor and new_anchor and existing_anchor != new_anchor:
+        raise GitHubReleaseError(
+            f"Catalog creator_anchor mismatch: existing={existing_anchor!r}, incoming={new_anchor!r}"
+        )
+
+    if existing_cid and new_cid and existing_cid != new_cid:
+        pack_sig = pack_desc.get("signature")
+        new_pub = str(
+            (pack_sig.get("public_key") if isinstance(pack_sig, dict) else None)
+            or bundle_result.get("keypair_public_key")
+            or bundle_result.get("public_key")
+            or ""
+        ).strip().lower()
+        existing_pubs: set[str] = set()
+        cat_sig = existing_catalog.get("signature")
+        if isinstance(cat_sig, dict) and cat_sig.get("public_key"):
+            existing_pubs.add(str(cat_sig["public_key"]).strip().lower())
+        for item in existing_catalog.get("packs") or []:
+            if not isinstance(item, dict):
+                continue
+            if item.get("public_key"):
+                existing_pubs.add(str(item["public_key"]).strip().lower())
+            item_sig = item.get("signature")
+            if isinstance(item_sig, dict) and item_sig.get("public_key"):
+                existing_pubs.add(str(item_sig["public_key"]).strip().lower())
+        same_anchor = bool(existing_anchor and new_anchor and existing_anchor == new_anchor)
+        same_pubkey = bool(new_pub and new_pub in existing_pubs)
+        if not (same_anchor or same_pubkey):
+            raise GitHubReleaseError(
+                f"Catalog creator_id mismatch: existing catalog belongs to {existing_cid!r}, cannot mix with {new_cid!r}"
+            )
+
+
 def publish_to_github_release(
     token: str,
     owner: str,
@@ -879,6 +972,10 @@ def publish_to_github_release(
     catalog_tag: str = "latest",
     multi_pack: bool | None = None,
     pack_description: str = "",
+    creator_anchor: str | None = None,
+    creator_handle: str | None = None,
+    moved_to: str | None = None,
+    keypair: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Ensure repo & release exist on GitHub and upload pack, optional art, and multi-pack catalog."""
     cleaned_token = str(token or "").strip()
@@ -972,6 +1069,35 @@ def publish_to_github_release(
         existing_catalog = _fetch_existing_catalog_from_release(
             cleaned_token, owner, repo_name, catalog_release, http_fn
         )
+        eff_anchor = (
+            str(creator_anchor).strip()
+            if creator_anchor is not None and str(creator_anchor).strip()
+            else str(pack_desc.get("creator_anchor") or "").strip()
+        )
+        eff_handle = (
+            str(creator_handle).strip()
+            if creator_handle is not None and str(creator_handle).strip()
+            else str(pack_desc.get("creator_handle") or "").strip()
+        )
+        eff_moved_to = (
+            str(moved_to).strip()
+            if moved_to is not None and str(moved_to).strip()
+            else str(pack_desc.get("moved_to") or "").strip()
+        )
+        _validate_catalog_consistency(
+            existing_catalog,
+            pack_desc,
+            bundle_result,
+            incoming_anchor=eff_anchor,
+        )
+
+        eff_keypair = keypair
+        if eff_keypair is None and bundle_result.get("key_dir"):
+            eff_keypair = load_or_create_creator_keypair(
+                Path(str(bundle_result["key_dir"])),
+                norm_creator,
+            )
+
         cat_entry = pack_descriptor_to_catalog_entry(
             pack_desc,
             per_pack_json_url,
@@ -984,6 +1110,10 @@ def publish_to_github_release(
             [cat_entry],
             display_name=str(pack_desc.get("display_name") or norm_creator),
             existing_catalog=existing_catalog,
+            creator_anchor=eff_anchor or None,
+            creator_handle=eff_handle or None,
+            moved_to=eff_moved_to or None,
+            keypair=eff_keypair,
         )
         catalog_bytes = (
             json.dumps(creator_catalog, indent=2, sort_keys=False, ensure_ascii=False) + "\n"

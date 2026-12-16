@@ -45,6 +45,9 @@ export interface PublishPanelProps {
   packId: string;
   packVersion: string;
   sourceUrl?: string;
+  creatorAnchor?: string;
+  identityLocked?: boolean;
+  movedTo?: string;
   defaultArtPrivacy?: string;
   cards: CardRecord[];
   artSubstantive: boolean;
@@ -53,6 +56,7 @@ export interface PublishPanelProps {
   onVerifyResultsUpdate: (
     next: Record<number, CardVerifyResult>
   ) => void;
+  onPackUpdated?: (nextPackKey?: string) => void;
   onToast: (kind: "success" | "error" | "info", msg: string) => void;
 }
 
@@ -99,12 +103,16 @@ export function PublishPanel({
   packId,
   packVersion,
   sourceUrl,
+  creatorAnchor,
+  identityLocked,
+  movedTo,
   defaultArtPrivacy,
   cards,
   artSubstantive,
   artChangeNote,
   verifyResults,
   onVerifyResultsUpdate,
+  onPackUpdated,
   onToast,
 }: PublishPanelProps) {
   // 1. Verify state
@@ -170,6 +178,18 @@ export function PublishPanel({
     unknown
   > | null>(null);
   const [copiedSubscribeUrl, setCopiedSubscribeUrl] = useState(false);
+
+  // 5. Verified identity, migration redirect (moved_to), & signing key backup
+  const [movedToInput, setMovedToInput] = useState(movedTo || "");
+  const [savingMovedTo, setSavingMovedTo] = useState(false);
+  const [exportedKeyJson, setExportedKeyJson] = useState("");
+  const [importKeyJson, setImportKeyJson] = useState("");
+  const [managingKey, setManagingKey] = useState(false);
+  const [showMigrationAndKeys, setShowMigrationAndKeys] = useState(false);
+
+  useEffect(() => {
+    setMovedToInput(movedTo || "");
+  }, [movedTo]);
 
   useEffect(() => {
     setVersionInput(packVersion || "1.0.0");
@@ -641,11 +661,16 @@ export function PublishPanel({
       if (typeof res.vault_invite === "string" && res.vault_invite) {
         setInviteCode(res.vault_invite);
       }
+      const nextKey =
+        typeof res.pack_key === "string" ? res.pack_key : packKey;
+      if (onPackUpdated) {
+        onPackUpdated(nextKey);
+      }
       onToast(
         "success",
         dryRun
           ? "Dry-run bundle built & signed successfully!"
-          : `Published ${packKey} ${effTag} to GitHub Releases!`
+          : `Published ${nextKey} ${effTag} to GitHub Releases!`
       );
     } catch (err) {
       onToast(
@@ -1773,6 +1798,198 @@ export function PublishPanel({
             ) : null}
           </div>
         ) : null}
+      </section>
+
+      {/* 5. Creator Identity Anchor, Host Migration (moved_to) & Key Backup */}
+      <section className="panel" style={{ marginTop: 0 }}>
+        <div className="panel-header">
+          <h3 className="panel-title">
+            <ShieldCheck size={16} color="var(--accent-emerald)" />
+            <span>Verified Creator Identity &amp; Migration</span>
+          </h3>
+          {creatorAnchor ? (
+            <span className="badge badge-emerald mono">{creatorAnchor}</span>
+          ) : identityLocked ? (
+            <span className="badge badge-cyan">Locked Identity</span>
+          ) : (
+            <span className="badge badge-amber">Local Draft — Binds on Publish</span>
+          )}
+        </div>
+
+        <p style={{ margin: "0 0 12px", fontSize: 12.5, color: "var(--text-secondary)" }}>
+          {creatorAnchor
+            ? "Bound to your verified GitHub account anchor. Leaving Source Repo URL blank auto-fills your canonical repository URL on publish."
+            : "This workspace uses a local draft Creator ID. Your card passcodes stay intact when your first GitHub publish binds it to your verified account."}
+        </p>
+
+        <div>
+          <button
+            type="button"
+            className="btn btn-ghost btn-sm"
+            onClick={() => setShowMigrationAndKeys((v) => !v)}
+            style={{ paddingLeft: 2, paddingRight: 8 }}
+          >
+            <KeyRound size={13} />
+            <span>
+              Migration Redirect (moved_to) &amp; Ed25519 Signing Key Backup
+            </span>
+            {showMigrationAndKeys ? (
+              <ChevronUp size={13} />
+            ) : (
+              <ChevronDown size={13} />
+            )}
+          </button>
+
+          {showMigrationAndKeys ? (
+            <div
+              style={{
+                marginTop: 12,
+                display: "flex",
+                flexDirection: "column",
+                gap: 12,
+              }}
+            >
+              <div className="field-group">
+                <label className="field-label" htmlFor="publish-moved-to-url">
+                  Signed Migration Redirect URL (moved_to, optional)
+                </label>
+                <div className="inline-form">
+                  <div className="input-grow">
+                    <input
+                      id="publish-moved-to-url"
+                      type="text"
+                      className="input mono"
+                      value={movedToInput}
+                      onChange={(e) => setMovedToInput(e.target.value)}
+                      placeholder="https://gitlab.com/you/edopro-custom-packs (leave blank to clear)"
+                    />
+                  </div>
+                  <button
+                    type="button"
+                    className="btn btn-cyan btn-sm"
+                    disabled={savingMovedTo}
+                    onClick={async () => {
+                      setSavingMovedTo(true);
+                      try {
+                        await studioApi.setWorkspaceMovedTo(
+                          packKey,
+                          movedToInput.trim()
+                        );
+                        if (onPackUpdated) onPackUpdated(packKey);
+                        onToast(
+                          "success",
+                          movedToInput.trim()
+                            ? "Saved signed migration redirect URL."
+                            : "Cleared migration redirect URL."
+                        );
+                      } catch (err) {
+                        onToast(
+                          "error",
+                          err instanceof Error
+                            ? err.message
+                            : "Failed to save moved_to URL"
+                        );
+                      } finally {
+                        setSavingMovedTo(false);
+                      }
+                    }}
+                  >
+                    <span>{savingMovedTo ? "Saving..." : "Save Redirect"}</span>
+                  </button>
+                </div>
+              </div>
+
+              <div className="grid-2">
+                <div className="field-group">
+                  <label className="field-label">
+                    Export Signing Key Backup ({creatorId})
+                  </label>
+                  <div style={{ display: "flex", gap: 8, marginBottom: 6 }}>
+                    <button
+                      type="button"
+                      className="btn btn-ghost btn-sm"
+                      disabled={managingKey}
+                      onClick={async () => {
+                        setManagingKey(true);
+                        try {
+                          const res = await studioApi.exportCreatorKey(creatorId);
+                          setExportedKeyJson(
+                            JSON.stringify(res.keypair, null, 2)
+                          );
+                          onToast("success", `Exported Ed25519 keypair for ${creatorId}.`);
+                        } catch (err) {
+                          onToast(
+                            "error",
+                            err instanceof Error
+                              ? err.message
+                              : "Failed to export signing key"
+                          );
+                        } finally {
+                          setManagingKey(false);
+                        }
+                      }}
+                    >
+                      <KeyRound size={13} />
+                      <span>Load Key Backup JSON</span>
+                    </button>
+                  </div>
+                  {exportedKeyJson ? (
+                    <textarea
+                      className="textarea mono"
+                      readOnly
+                      rows={4}
+                      value={exportedKeyJson}
+                      style={{ fontSize: 11 }}
+                    />
+                  ) : null}
+                </div>
+
+                <div className="field-group">
+                  <label className="field-label">
+                    Import Signing Key Backup ({creatorId})
+                  </label>
+                  <textarea
+                    className="textarea mono"
+                    rows={3}
+                    value={importKeyJson}
+                    onChange={(e) => setImportKeyJson(e.target.value)}
+                    placeholder='{"creator_id":"...","public_key":"...","private_key":"..."}'
+                    style={{ fontSize: 11, marginBottom: 6 }}
+                  />
+                  <button
+                    type="button"
+                    className="btn btn-amber btn-sm"
+                    disabled={managingKey || !importKeyJson.trim()}
+                    onClick={async () => {
+                      setManagingKey(true);
+                      try {
+                        const parsed = JSON.parse(importKeyJson) as Record<
+                          string,
+                          unknown
+                        >;
+                        await studioApi.importCreatorKey(creatorId, parsed);
+                        setImportKeyJson("");
+                        onToast("success", `Imported Ed25519 signing key for ${creatorId}.`);
+                      } catch (err) {
+                        onToast(
+                          "error",
+                          err instanceof Error
+                            ? err.message
+                            : "Invalid signing key JSON"
+                        );
+                      } finally {
+                        setManagingKey(false);
+                      }
+                    }}
+                  >
+                    <KeyRound size={13} />
+                    <span>Import Key JSON</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+          ) : null}
+        </div>
       </section>
     </div>
   );

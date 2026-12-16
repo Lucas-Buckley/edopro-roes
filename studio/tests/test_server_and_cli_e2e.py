@@ -610,6 +610,7 @@ class StudioServerAndCliE2ETests(unittest.TestCase):
                     "host_creator_id": "friend-demo",
                     "host_display_name": "Demo Host",
                     "try_upnp": False,
+                    "use_p2p_tunnel": False,
                     "required_packs": [
                         {
                             "pack_key": "friend-demo/chronicles",
@@ -875,6 +876,7 @@ class StudioServerAndCliE2ETests(unittest.TestCase):
                     "--creator-id",
                     "friend-demo",
                     "--no-upnp",
+                    "--no-p2p",
                 ]
             )
             self.assertEqual(rc, 0)

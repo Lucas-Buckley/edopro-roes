@@ -7,12 +7,14 @@ import {
   Plus,
   RefreshCw,
   Rocket,
+  ShieldCheck,
   Sparkles,
   X,
 } from "lucide-react";
 import {
   studioApi,
   type CardRecord,
+  type CreatorIdentityResponse,
   type MechanicsDescriptor,
   type WorkspacePackSummary,
 } from "../api/client";
@@ -35,6 +37,10 @@ interface WorkspaceManifest {
   display_name?: string;
   pack_version?: string;
   source_url?: string;
+  creator_anchor?: string;
+  creator_handle?: string;
+  identity_locked?: boolean;
+  moved_to?: string;
   art_privacy?: string;
   art_fallback_mode?: string;
   passcode_block?: BlockRange;
@@ -169,7 +175,10 @@ export function CreatorPublishPage(props: {
   const [artChangeNote, setArtChangeNote] = useState("");
 
   // New Custom Pack Modal
+  const [creatorIdentity, setCreatorIdentity] =
+    useState<CreatorIdentityResponse | null>(null);
   const [newPackModalOpen, setNewPackModalOpen] = useState(false);
+  const [showAdvancedIdentity, setShowAdvancedIdentity] = useState(false);
   const [newCreatorId, setNewCreatorId] = useState("");
   const [newPackId, setNewPackId] = useState("");
   const [newSetCode, setNewSetCode] = useState("");
@@ -182,15 +191,26 @@ export function CreatorPublishPage(props: {
   const [creatingPack, setCreatingPack] = useState(false);
   const [previewBlocks, setPreviewBlocks] = useState<PreviewBlocks | null>(null);
 
+  const loadCreatorIdentity = useCallback(async () => {
+    try {
+      const ident = await studioApi.getCreatorIdentity();
+      setCreatorIdentity(ident);
+    } catch {
+      // Offline/fallback handled cleanly via default state
+    }
+  }, []);
+
   useEffect(() => {
     let cancelled = false;
-    computePreviewBlocks(newCreatorId).then((blocks) => {
+    const effectiveCreator =
+      normalizeCreatorSlug(newCreatorId) || creatorIdentity?.creator_id || "";
+    computePreviewBlocks(effectiveCreator).then((blocks) => {
       if (!cancelled) setPreviewBlocks(blocks);
     });
     return () => {
       cancelled = true;
     };
-  }, [newCreatorId]);
+  }, [newCreatorId, creatorIdentity]);
 
   const loadAllMechanics = useCallback(async () => {
     try {
@@ -282,7 +302,14 @@ export function CreatorPublishPage(props: {
   useEffect(() => {
     loadWorkspaceList();
     loadAllMechanics();
-  }, [loadWorkspaceList, loadAllMechanics]);
+    loadCreatorIdentity();
+  }, [loadWorkspaceList, loadAllMechanics, loadCreatorIdentity]);
+
+  useEffect(() => {
+    if (newPackModalOpen) {
+      loadCreatorIdentity();
+    }
+  }, [newPackModalOpen, loadCreatorIdentity]);
 
   useEffect(() => {
     if (selectedPackKey) {
@@ -293,16 +320,16 @@ export function CreatorPublishPage(props: {
 
   const handleCreatePack = async (e: React.FormEvent) => {
     e.preventDefault();
-    const cid = normalizeCreatorSlug(newCreatorId);
     const pid = normalizeCreatorSlug(newPackId);
-    if (!cid || !pid) {
-      emitToast("error", "Creator ID and Pack ID are required.");
+    const cidOverride = normalizeCreatorSlug(newCreatorId);
+    if (!pid) {
+      emitToast("error", "Pack ID is required.");
       return;
     }
     setCreatingPack(true);
     try {
       const res = await studioApi.initWorkspace({
-        creator_id: cid,
+        ...(cidOverride ? { creator_id: cidOverride } : {}),
         pack_id: pid,
         display_name: newSetTitle.trim() || pid,
         pack_version: newPackVersion.trim() || "1.0.0",
@@ -310,7 +337,8 @@ export function CreatorPublishPage(props: {
         art_privacy: newArtPrivacy,
         art_fallback_mode: "procedural",
       });
-      const createdKey = String(res.pack_key || `${cid}/${pid}`);
+      const fallbackCid = cidOverride || creatorIdentity?.creator_id || "local";
+      const createdKey = String(res.pack_key || `${fallbackCid}/${pid}`);
       const trimmedSetCode = newSetCode.trim().toUpperCase();
       if (trimmedSetCode) {
         setSetCodeByPack((prev) => ({ ...prev, [createdKey]: trimmedSetCode }));
@@ -621,6 +649,17 @@ export function CreatorPublishPage(props: {
                   ? manifest.source_url
                   : undefined
               }
+              creatorAnchor={
+                typeof manifest.creator_anchor === "string"
+                  ? manifest.creator_anchor
+                  : undefined
+              }
+              identityLocked={Boolean(manifest.identity_locked)}
+              movedTo={
+                typeof manifest.moved_to === "string"
+                  ? manifest.moved_to
+                  : undefined
+              }
               defaultArtPrivacy={
                 typeof manifest.art_privacy === "string"
                   ? manifest.art_privacy
@@ -631,6 +670,11 @@ export function CreatorPublishPage(props: {
               artChangeNote={artChangeNote}
               verifyResults={verifyResults}
               onVerifyResultsUpdate={setVerifyResults}
+              onPackUpdated={(nextKey) => {
+                const target = nextKey || selectedPackKey;
+                loadWorkspaceList(target);
+                loadSelectedPackDetail(target);
+              }}
               onToast={emitToast}
             />
           ) : null}
@@ -667,6 +711,65 @@ export function CreatorPublishPage(props: {
             </div>
 
             <form onSubmit={handleCreatePack}>
+              {/* Verified Creator Identity Banner */}
+              <div
+                style={{
+                  padding: "10px 12px",
+                  borderRadius: "var(--radius-sm)",
+                  background: creatorIdentity?.verified
+                    ? "var(--accent-emerald-dim)"
+                    : "var(--bg-elevated)",
+                  border: `1px solid ${
+                    creatorIdentity?.verified
+                      ? "var(--accent-emerald-border)"
+                      : "var(--border-subtle)"
+                  }`,
+                  marginBottom: 12,
+                  fontSize: 12,
+                  lineHeight: 1.45,
+                }}
+              >
+                <div
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 8,
+                    flexWrap: "wrap",
+                  }}
+                >
+                  <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                    <ShieldCheck
+                      size={14}
+                      color={
+                        creatorIdentity?.verified
+                          ? "var(--accent-emerald)"
+                          : "var(--accent-cyan)"
+                      }
+                    />
+                    <strong>
+                      {creatorIdentity?.verified
+                        ? `Publishing as ${creatorIdentity.creator_id}`
+                        : `Local Draft (${
+                            creatorIdentity?.creator_id || "auto-assigned"
+                          })`}
+                    </strong>
+                  </div>
+                  {creatorIdentity?.creator_anchor ? (
+                    <span className="badge badge-emerald mono">
+                      {creatorIdentity.creator_anchor}
+                    </span>
+                  ) : (
+                    <span className="badge badge-cyan">Binds on First Publish</span>
+                  )}
+                </div>
+                <div style={{ color: "var(--text-secondary)", marginTop: 4 }}>
+                  {creatorIdentity?.verified
+                    ? "Bound to your verified GitHub account to prevent ID fragmentation and impersonation."
+                    : "Work offline right away — on first publish to GitHub, this draft automatically binds to your verified GitHub identity while preserving all passcodes and playtest decks."}
+                </div>
+              </div>
+
               <div
                 style={{
                   display: "grid",
@@ -676,18 +779,6 @@ export function CreatorPublishPage(props: {
                 }}
               >
                 <div className="field-group">
-                  <label className="field-label">Creator ID *</label>
-                  <input
-                    type="text"
-                    className="input mono"
-                    value={newCreatorId}
-                    onChange={(e) => setNewCreatorId(e.target.value)}
-                    placeholder="e.g. alex-duelist"
-                    required
-                  />
-                </div>
-
-                <div className="field-group">
                   <label className="field-label">Pack ID *</label>
                   <input
                     type="text"
@@ -696,6 +787,17 @@ export function CreatorPublishPage(props: {
                     onChange={(e) => setNewPackId(e.target.value)}
                     placeholder="e.g. astral-knights"
                     required
+                  />
+                </div>
+
+                <div className="field-group">
+                  <label className="field-label">Set / Pack Title</label>
+                  <input
+                    type="text"
+                    className="input"
+                    value={newSetTitle}
+                    onChange={(e) => setNewSetTitle(e.target.value)}
+                    placeholder="e.g. Astral Knights"
                   />
                 </div>
 
@@ -711,30 +813,6 @@ export function CreatorPublishPage(props: {
                 </div>
 
                 <div className="field-group">
-                  <label className="field-label">Set Title</label>
-                  <input
-                    type="text"
-                    className="input"
-                    value={newSetTitle}
-                    onChange={(e) => setNewSetTitle(e.target.value)}
-                    placeholder="e.g. Astral Knights"
-                  />
-                </div>
-
-                <div className="field-group" style={{ gridColumn: "1 / -1" }}>
-                  <label className="field-label">
-                    Source Repo URL (optional)
-                  </label>
-                  <input
-                    type="text"
-                    className="input mono"
-                    value={newSourceUrl}
-                    onChange={(e) => setNewSourceUrl(e.target.value)}
-                    placeholder="https://github.com/your-handle/edopro-custom-packs"
-                  />
-                </div>
-
-                <div className="field-group">
                   <label className="field-label">Initial Version</label>
                   <input
                     type="text"
@@ -745,7 +823,7 @@ export function CreatorPublishPage(props: {
                   />
                 </div>
 
-                <div className="field-group">
+                <div className="field-group" style={{ gridColumn: "1 / -1" }}>
                   <label className="field-label">Default Art Privacy</label>
                   <select
                     className="select"
@@ -762,6 +840,61 @@ export function CreatorPublishPage(props: {
                     </option>
                   </select>
                 </div>
+              </div>
+
+              <div style={{ marginBottom: 12 }}>
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-sm"
+                  onClick={() => setShowAdvancedIdentity((prev) => !prev)}
+                  style={{ paddingLeft: 2, paddingRight: 8, marginBottom: showAdvancedIdentity ? 8 : 0 }}
+                >
+                  <span>
+                    {showAdvancedIdentity
+                      ? "Hide Advanced Identity & Repo Options"
+                      : "Advanced Identity & Repo Options"}
+                  </span>
+                </button>
+                {showAdvancedIdentity ? (
+                  <div
+                    style={{
+                      display: "grid",
+                      gridTemplateColumns: "1fr 1fr",
+                      gap: 10,
+                      padding: 10,
+                      borderRadius: "var(--radius-sm)",
+                      background: "var(--bg-elevated)",
+                      border: "1px solid var(--border-subtle)",
+                    }}
+                  >
+                    <div className="field-group">
+                      <label className="field-label">
+                        Custom Creator ID Override (optional)
+                      </label>
+                      <input
+                        type="text"
+                        className="input mono"
+                        value={newCreatorId}
+                        onChange={(e) => setNewCreatorId(e.target.value)}
+                        placeholder={
+                          creatorIdentity?.creator_id || "auto-inherited"
+                        }
+                      />
+                    </div>
+                    <div className="field-group">
+                      <label className="field-label">
+                        Source Repo URL (auto-filled on publish)
+                      </label>
+                      <input
+                        type="text"
+                        className="input mono"
+                        value={newSourceUrl}
+                        onChange={(e) => setNewSourceUrl(e.target.value)}
+                        placeholder="https://github.com/your-handle/edopro-custom-packs"
+                      />
+                    </div>
+                  </div>
+                ) : null}
               </div>
 
               {/* Reserved Block Preview */}

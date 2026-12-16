@@ -109,6 +109,7 @@ jobs:
 
       - name: Install native build dependencies for headless ocgcore
         run: |
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list /etc/apt/sources.list.d/microsoft-prod.sources
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends cmake ninja-build libsqlite3-dev
 
@@ -160,6 +161,7 @@ jobs:
 
       - name: Install EDOPro Linux build dependencies
         run: |
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list /etc/apt/sources.list.d/microsoft-prod.sources
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             ccache meson ninja-build pkg-config cmake \

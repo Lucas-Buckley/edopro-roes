@@ -565,7 +565,7 @@ int main(int argc, const char** argv) {
 				NSError* modalCheckErr = nil;
 				id modalReady = EvalJS(
 				    webView,
-				    @"Boolean(document.querySelector('input[placeholder*=\"alex-duelist\"]'))",
+				    @"Boolean(document.querySelector('input[placeholder*=\"astral-knights\"]'))",
 				    1.0,
 				    &modalCheckErr);
 				if(![modalReady respondsToSelector:@selector(boolValue)] || ![modalReady boolValue]) {
@@ -584,9 +584,11 @@ int main(int argc, const char** argv) {
 					PumpForSeconds(0.2);
 				}
 			}
+			// Allow async creator identity banner inside the modal to finish settling before measuring input coords.
+			PumpForSeconds(0.25);
 		}
 
-		// Locate and focus the Creator ID input inside the modal (or fallback to any visible Studio text input).
+		// Locate and focus the Pack ID input inside the modal (or fallback to any visible Studio text input).
 		NSDictionary* targetRect = nil;
 		NSError* targetErr = nil;
 		auto inputDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
@@ -596,7 +598,7 @@ int main(int argc, const char** argv) {
 			id res = EvalJS(
 			    webView,
 			    @"(() => {"
-			     "  const el = document.querySelector('input[placeholder*=\"alex-duelist\"], input[aria-label=\"Pack source\"], input[type=\"text\"], textarea');"
+			     "  const el = document.querySelector('input[placeholder*=\"astral-knights\"], input[placeholder*=\"alex-duelist\"], input[aria-label=\"Pack source\"], input[type=\"text\"], textarea');"
 			     "  if (!el) return null;"
 			     "  el.scrollIntoView({ block: 'center', inline: 'center' });"
 			     "  const r = el.getBoundingClientRect();"
@@ -620,12 +622,33 @@ int main(int argc, const char** argv) {
 
 		// Click inside the <input> so WebKit's native responder also activates for text input.
 		EnsureTestAppActive("input click", studioWindow);
+		NSError* clickRectErr = nil;
+		id freshRect = EvalJS(
+		    webView,
+		    @"(() => {"
+		     "  const el = document.querySelector('input[placeholder*=\"astral-knights\"], input[placeholder*=\"alex-duelist\"], input[aria-label=\"Pack source\"], input[type=\"text\"], textarea');"
+		     "  if (!el) return null;"
+		     "  el.scrollIntoView({ block: 'center', inline: 'center' });"
+		     "  const r = el.getBoundingClientRect();"
+		     "  el.focus();"
+		     "  return { x: r.left + r.width / 2, y: r.top + r.height / 2 };"
+		     "})()",
+		    2.0,
+		    &clickRectErr);
+		if([freshRect isKindOfClass:[NSDictionary class]]) {
+			targetRect = (NSDictionary*)freshRect;
+		}
 		double ix = [targetRect[@"x"] doubleValue];
 		double iy = [targetRect[@"y"] doubleValue];
 		NSPoint inputPtWeb = NSMakePoint(ix, [webView isFlipped] ? iy : ([webView bounds].size.height - iy));
 		NSPoint inputPtWin = [webView convertPoint:inputPtWeb toView:nil];
 		PostMouseClick(studioWindow, inputPtWin);
 		PumpForSeconds(0.15);
+		EvalJS(
+		    webView,
+		    @"(() => { const el = document.querySelector('input[placeholder*=\"astral-knights\"], input[placeholder*=\"alex-duelist\"], input[aria-label=\"Pack source\"], input[type=\"text\"], textarea'); if (el && document.activeElement !== el) el.focus(); })()",
+		    1.0,
+		    nil);
 
 		std::fprintf(stderr, "[DIAG] After clicking input: keyWindow=%s studioWindow.firstResponder=%s\n",
 		             [DescribeWindow([NSApp keyWindow]) UTF8String],

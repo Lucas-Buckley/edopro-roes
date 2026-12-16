@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import urllib.parse
 from typing import Any
 
 PACK_SCHEMA_VERSION = 2
@@ -53,6 +54,7 @@ BLOCK_SHAPES = (
 )
 
 ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
+CREATOR_ANCHOR_RE = re.compile(r"^[a-z0-9-]+:[A-Za-z0-9._/@:-]{1,128}$")
 
 CUSTOM_PASSCODE_MIN = 990000000
 CUSTOM_PASSCODE_MAX = 999999999
@@ -67,6 +69,7 @@ _SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 _HEX_SIG_RE = re.compile(r"^[0-9a-fA-F]{128}$")
 _ALLOWED_URL_SCHEMES = {"http", "https", "file"}
 _UNSIGNED_PACK_KEYS = frozenset({"signature", "archive_url"})
+_UNSIGNED_CATALOG_KEYS = frozenset({"signature"})
 
 
 def normalize_id(raw: str) -> str:
@@ -85,6 +88,15 @@ def validate_id(value: str, field_name: str) -> list[str]:
         return [f"{field_name} must be a non-empty string"]
     if not ID_RE.match(value):
         return [f"{field_name} {value!r} must match {ID_RE.pattern}"]
+    return []
+
+
+def validate_creator_anchor(value: Any) -> list[str]:
+    """Validate a persistent creator_anchor identifier such as 'github:123456'."""
+    if not isinstance(value, str) or not value.strip():
+        return ["creator_anchor must be a non-empty string"]
+    if not CREATOR_ANCHOR_RE.match(value):
+        return [f"creator_anchor {value!r} must match {CREATOR_ANCHOR_RE.pattern}"]
     return []
 
 
@@ -121,6 +133,16 @@ def _is_valid_source_url(value: Any) -> bool:
         scheme, _, rest = stripped.partition("://")
         return scheme.lower() in _ALLOWED_URL_SCHEMES and bool(rest)
     return True
+
+
+def _is_http_url(value: Any) -> bool:
+    if not isinstance(value, str):
+        return False
+    stripped = value.strip()
+    if not stripped or any(ch.isspace() for ch in stripped):
+        return False
+    parsed = urllib.parse.urlsplit(stripped)
+    return parsed.scheme.lower() in {"http", "https"} and bool(parsed.netloc)
 
 
 def _is_relative_path(value: Any) -> bool:
@@ -183,6 +205,29 @@ def _validate_signature_block(sig: Any) -> list[str]:
         errors.append(
             "signature.signed_payload_sha256 must be a 64-character hex SHA-256 string"
         )
+    return errors
+
+
+def _validate_creator_identity_fields(obj: dict[str, Any]) -> list[str]:
+    errors: list[str] = []
+    if "creator_anchor" in obj and obj["creator_anchor"] is not None:
+        anchor = obj["creator_anchor"]
+        if isinstance(anchor, str) and not anchor.strip():
+            errors.append("creator_anchor must be a non-empty string when provided")
+        else:
+            errors.extend(validate_creator_anchor(anchor))
+
+    if "creator_handle" in obj and obj["creator_handle"] is not None:
+        handle = obj["creator_handle"]
+        if not isinstance(handle, str) or not handle.strip():
+            errors.append("creator_handle must be a non-empty string when provided")
+
+    if "moved_to" in obj and obj["moved_to"] is not None:
+        if not _is_http_url(obj["moved_to"]):
+            errors.append(
+                "moved_to must be a valid http:// or https:// URL when provided"
+            )
+
     return errors
 
 
@@ -512,6 +557,16 @@ def validate_creator_catalog(catalog: dict[str, Any]) -> list[str]:
     if not isinstance(updated_at, str) or not updated_at.strip():
         errors.append("updated_at must be a non-empty string")
 
+    errors.extend(_validate_creator_identity_fields(catalog))
+
+    if "public_key" in catalog and catalog["public_key"] is not None:
+        pub_key = catalog["public_key"]
+        if not isinstance(pub_key, str) or not _SHA256_RE.match(pub_key):
+            errors.append("public_key must be a 64-character hex Ed25519 public key")
+
+    if "signature" in catalog and catalog["signature"] is not None:
+        errors.extend(_validate_signature_block(catalog["signature"]))
+
     packs = catalog.get("packs")
     if not isinstance(packs, list):
         errors.append("packs must be a list of pack summary objects")
@@ -700,17 +755,20 @@ def validate_pack_descriptor(desc: dict[str, Any]) -> list[str]:
     if "pinned_dependencies" in desc and desc["pinned_dependencies"] is not None:
         errors.extend(validate_pinned_dependencies(desc["pinned_dependencies"]))
 
+    errors.extend(_validate_creator_identity_fields(desc))
+
     if "signature" in desc and desc["signature"] is not None:
         errors.extend(_validate_signature_block(desc["signature"]))
 
     return errors
 
 
-def canonical_pack_signing_payload(desc: dict[str, Any]) -> bytes:
-    """Return canonical UTF-8 JSON bytes over desc excluding volatile/unsigned keys."""
-    if not isinstance(desc, dict):
-        raise TypeError("Pack descriptor must be a dictionary")
-    filtered = {k: v for k, v in desc.items() if k not in _UNSIGNED_PACK_KEYS}
+def _canonical_json_bytes(
+    obj: dict[str, Any], excluded_keys: frozenset[str], label: str
+) -> bytes:
+    if not isinstance(obj, dict):
+        raise TypeError(f"{label} must be a dictionary")
+    filtered = {k: v for k, v in obj.items() if k not in excluded_keys}
     encoded = json.dumps(
         filtered,
         sort_keys=True,
@@ -718,3 +776,50 @@ def canonical_pack_signing_payload(desc: dict[str, Any]) -> bytes:
         ensure_ascii=False,
     )
     return encoded.encode("utf-8")
+
+
+def canonical_pack_signing_payload(desc: dict[str, Any]) -> bytes:
+    """Return canonical UTF-8 JSON bytes over desc excluding volatile/unsigned keys."""
+    return _canonical_json_bytes(desc, _UNSIGNED_PACK_KEYS, "Pack descriptor")
+
+
+def canonical_catalog_signing_payload(catalog: dict[str, Any]) -> bytes:
+    """Return canonical UTF-8 JSON bytes over catalog excluding unsigned keys."""
+    return _canonical_json_bytes(catalog, _UNSIGNED_CATALOG_KEYS, "Creator catalog")
+
+
+__all__ = [
+    "PACK_SCHEMA_VERSION",
+    "SUPPORTED_PACK_SCHEMA_VERSIONS",
+    "CREATOR_CATALOG_SCHEMA_VERSION",
+    "BLOCK_SCHEMA_VERSION",
+    "MECHANICS_SCHEMA_VERSION",
+    "REPLAY_SNAPSHOT_SCHEMA_VERSION",
+    "STUDIO_STATE_SCHEMA_VERSION",
+    "CONFLICT_POLICIES",
+    "ART_PRIVACY_MODES",
+    "ART_FALLBACK_MODES",
+    "P2P_TUNNEL_MODES",
+    "STUDIO_SETTINGS_DEFAULTS",
+    "BLOCK_CATEGORIES",
+    "BLOCK_SHAPES",
+    "ID_RE",
+    "CREATOR_ANCHOR_RE",
+    "CUSTOM_PASSCODE_MIN",
+    "CUSTOM_PASSCODE_MAX",
+    "PASSCODE_BLOCK_SIZE",
+    "TOTAL_PASSCODE_BLOCKS",
+    "RESERVED_CREATOR_ID",
+    "RESERVED_PASSCODE_BLOCK",
+    "normalize_id",
+    "validate_id",
+    "validate_creator_anchor",
+    "validate_block_descriptor",
+    "extract_mechanics_vocab",
+    "validate_mechanics_descriptor",
+    "validate_pinned_dependencies",
+    "validate_creator_catalog",
+    "validate_pack_descriptor",
+    "canonical_pack_signing_payload",
+    "canonical_catalog_signing_payload",
+]

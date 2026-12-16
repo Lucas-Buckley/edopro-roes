@@ -10,10 +10,15 @@ import json
 import os
 import secrets
 import tempfile
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from studio.core.schemas import canonical_pack_signing_payload, validate_id
+from studio.core.schemas import (
+    canonical_catalog_signing_payload,
+    canonical_pack_signing_payload,
+    validate_id,
+)
 
 # Curve25519 / Ed25519 constants (RFC 8032 Section 5.1)
 _P = 2**255 - 19
@@ -261,31 +266,52 @@ def _atomic_write_secret_json(path: Path, payload: dict[str, Any]) -> None:
         raise
 
 
-def load_or_create_creator_keypair(key_dir: Path, creator_id: str) -> dict[str, str]:
-    """Load an existing creator Ed25519 keypair or create and persist a new one."""
-    id_errors = validate_id(creator_id, "creator_id")
+def _validate_creator_id_arg(creator_id: str, field_name: str = "creator_id") -> None:
+    id_errors = validate_id(creator_id, field_name)
     if id_errors:
         raise ValueError("; ".join(id_errors))
+
+
+def _validate_keypair_data(
+    data: Any,
+    creator_id: str,
+    *,
+    source_label: str,
+    allow_missing_public: bool = False,
+) -> dict[str, str]:
+    if not isinstance(data, dict):
+        raise ValueError(f"Invalid keypair JSON in {source_label}")
+    alg = data.get("alg")
+    if alg is not None and alg != "ed25519":
+        raise ValueError(f"Unsupported keypair algorithm in {source_label}: {alg!r}")
+    priv_hex = str(data.get("private_key", "")).strip().lower()
+    priv_bytes = hex_to_bytes(priv_hex, expected_len=32)
+    _, derived_pub = ed25519_keygen(priv_bytes)
+    raw_pub = data.get("public_key")
+    if raw_pub is None and allow_missing_public:
+        pub_bytes = derived_pub
+    else:
+        pub_hex = str(raw_pub or "").strip().lower()
+        pub_bytes = hex_to_bytes(pub_hex, expected_len=32)
+        if not hmac.compare_digest(derived_pub, pub_bytes):
+            raise ValueError(f"Public key mismatch in {source_label}")
+    return {
+        "creator_id": creator_id,
+        "alg": "ed25519",
+        "public_key": pub_bytes.hex(),
+        "private_key": priv_bytes.hex(),
+    }
+
+
+def load_or_create_creator_keypair(key_dir: Path, creator_id: str) -> dict[str, str]:
+    """Load an existing creator Ed25519 keypair or create and persist a new one."""
+    _validate_creator_id_arg(creator_id)
 
     directory = Path(key_dir)
     key_path = directory / f"{creator_id}.ed25519.json"
     if key_path.is_file():
         data = json.loads(key_path.read_text(encoding="utf-8"))
-        if not isinstance(data, dict):
-            raise ValueError(f"Invalid keypair JSON in {key_path}")
-        priv_hex = str(data.get("private_key", "")).strip().lower()
-        pub_hex = str(data.get("public_key", "")).strip().lower()
-        priv_bytes = hex_to_bytes(priv_hex, expected_len=32)
-        pub_bytes = hex_to_bytes(pub_hex, expected_len=32)
-        _, derived_pub = ed25519_keygen(priv_bytes)
-        if not hmac.compare_digest(derived_pub, pub_bytes):
-            raise ValueError(f"Public key mismatch in {key_path}")
-        return {
-            "creator_id": creator_id,
-            "alg": "ed25519",
-            "public_key": pub_hex,
-            "private_key": priv_hex,
-        }
+        return _validate_keypair_data(data, creator_id, source_label=str(key_path))
 
     kp = generate_keypair()
     record = {
@@ -298,18 +324,61 @@ def load_or_create_creator_keypair(key_dir: Path, creator_id: str) -> dict[str, 
     return record
 
 
-def sign_pack_descriptor(
-    desc: dict[str, Any], private_key_hex: str, public_key_hex: str
+def export_creator_keypair(key_dir: Path, creator_id: str) -> dict[str, str]:
+    """Load and return an existing creator Ed25519 keypair without creating one."""
+    _validate_creator_id_arg(creator_id)
+    key_path = Path(key_dir) / f"{creator_id}.ed25519.json"
+    if not key_path.is_file():
+        raise FileNotFoundError(f"Creator keypair not found: {key_path}")
+    data = json.loads(key_path.read_text(encoding="utf-8"))
+    return _validate_keypair_data(data, creator_id, source_label=str(key_path))
+
+
+def import_creator_keypair(
+    key_dir: Path, creator_id: str, key_data: dict[str, Any]
+) -> dict[str, str]:
+    """Validate and persist an imported creator Ed25519 keypair under creator_id."""
+    _validate_creator_id_arg(creator_id)
+    record = _validate_keypair_data(
+        key_data,
+        creator_id,
+        source_label="key_data",
+        allow_missing_public=True,
+    )
+    key_path = Path(key_dir) / f"{creator_id}.ed25519.json"
+    _atomic_write_secret_json(key_path, record)
+    return record
+
+
+def migrate_creator_keypair(
+    key_dir: Path, old_creator_id: str, new_creator_id: str
+) -> dict[str, str]:
+    """Copy old_creator_id's keypair to new_creator_id if present and target doesn't exist."""
+    _validate_creator_id_arg(old_creator_id, "old_creator_id")
+    _validate_creator_id_arg(new_creator_id, "new_creator_id")
+    directory = Path(key_dir)
+    old_path = directory / f"{old_creator_id}.ed25519.json"
+    new_path = directory / f"{new_creator_id}.ed25519.json"
+    if not new_path.is_file() and old_path.is_file():
+        old_record = export_creator_keypair(directory, old_creator_id)
+        return import_creator_keypair(directory, new_creator_id, old_record)
+    return load_or_create_creator_keypair(directory, new_creator_id)
+
+
+def _sign_with_payload(
+    obj: dict[str, Any],
+    payload_fn: Callable[[dict[str, Any]], bytes],
+    private_key_hex: str,
+    public_key_hex: str,
 ) -> dict[str, Any]:
-    """Sign a pack descriptor's canonical payload and return a copy with signature attached."""
     priv_bytes = hex_to_bytes(private_key_hex, expected_len=32)
     pub_bytes = hex_to_bytes(public_key_hex, expected_len=32)
     _, derived_pub = ed25519_keygen(priv_bytes)
     if not hmac.compare_digest(derived_pub, pub_bytes):
         raise ValueError("public_key_hex does not match private_key_hex")
 
-    updated = copy.deepcopy(desc)
-    payload = canonical_pack_signing_payload(updated)
+    updated = copy.deepcopy(obj)
+    payload = payload_fn(updated)
     payload_sha = hashlib.sha256(payload).hexdigest()
     sig_hex = ed25519_sign(priv_bytes, payload).hex()
     updated["signature"] = {
@@ -321,30 +390,30 @@ def sign_pack_descriptor(
     return updated
 
 
-def verify_pack_tofu(
-    desc: dict[str, Any],
-    tofu_pins: dict[str, str],
-    allow_unsigned: bool = True,
+def sign_pack_descriptor(
+    desc: dict[str, Any], private_key_hex: str, public_key_hex: str
+) -> dict[str, Any]:
+    """Sign a pack descriptor's canonical payload and return a copy with signature attached."""
+    return _sign_with_payload(
+        desc, canonical_pack_signing_payload, private_key_hex, public_key_hex
+    )
+
+
+def sign_creator_catalog(
+    catalog: dict[str, Any], private_key_hex: str, public_key_hex: str
+) -> dict[str, Any]:
+    """Sign a creator catalog's canonical payload and return a copy with signature attached."""
+    return _sign_with_payload(
+        catalog, canonical_catalog_signing_payload, private_key_hex, public_key_hex
+    )
+
+
+def _verify_signed_object(
+    obj: dict[str, Any], payload_fn: Callable[[dict[str, Any]], bytes]
 ) -> tuple[bool, str, str | None]:
-    """Verify a pack descriptor signature against Trust-On-First-Use pins."""
-    if not isinstance(desc, dict):
-        return (False, "invalid_descriptor", None)
-    creator_id = desc.get("creator_id")
-    pack_id = desc.get("pack_id")
-    if not isinstance(creator_id, str) or not isinstance(pack_id, str) or not creator_id or not pack_id:
-        return (False, "invalid_descriptor", None)
-
-    pack_key = f"{creator_id}/{pack_id}"
-    pinned_raw = tofu_pins.get(pack_key) if isinstance(tofu_pins, dict) else None
-    pinned_key = pinned_raw.strip().lower() if isinstance(pinned_raw, str) and pinned_raw.strip() else None
-
-    sig_block = desc.get("signature")
+    sig_block = obj.get("signature")
     if sig_block is None:
-        if pinned_key is not None:
-            return (False, "missing_signature_for_signed_pack", None)
-        if allow_unsigned:
-            return (True, "unsigned", None)
-        return (False, "unsigned_rejected", None)
+        return (True, "unsigned", None)
 
     if not isinstance(sig_block, dict) or sig_block.get("alg") != "ed25519":
         return (False, "invalid_signature", None)
@@ -355,7 +424,7 @@ def verify_pack_tofu(
     except ValueError:
         return (False, "invalid_signature", None)
 
-    payload = canonical_pack_signing_payload(desc)
+    payload = payload_fn(obj)
     declared_sha = sig_block.get("signed_payload_sha256")
     if declared_sha is not None:
         expected_sha = hashlib.sha256(payload).hexdigest()
@@ -367,10 +436,120 @@ def verify_pack_tofu(
     if not ed25519_verify(pub_bytes, payload, sig_bytes):
         return (False, "invalid_signature", None)
 
-    sig_pub_hex = pub_bytes.hex()
-    if pinned_key is not None:
-        if not hmac.compare_digest(pinned_key, sig_pub_hex):
-            return (False, "tofu_key_mismatch", None)
+    return (True, "verified", pub_bytes.hex())
+
+
+def verify_creator_catalog_signature(
+    catalog: dict[str, Any],
+) -> tuple[bool, str, str | None]:
+    """Verify a creator catalog's optional Ed25519 signature."""
+    if not isinstance(catalog, dict):
+        return (False, "invalid_signature", None)
+    ok, status, sig_pub_hex = _verify_signed_object(
+        catalog, canonical_catalog_signing_payload
+    )
+    if not ok:
+        return (False, "invalid_signature", None)
+    if status == "unsigned" or sig_pub_hex is None:
+        return (True, "unsigned", None)
+    declared_pub = catalog.get("public_key")
+    if declared_pub is not None:
+        if not isinstance(declared_pub, str) or not declared_pub.strip():
+            return (False, "invalid_signature", None)
+        if not hmac.compare_digest(declared_pub.strip().lower(), sig_pub_hex):
+            return (False, "invalid_signature", None)
+    return (True, "verified", sig_pub_hex)
+
+
+def _parse_creator_pin(raw: Any) -> tuple[str | None, str]:
+    """Extract (public_key_hex_or_None, creator_anchor) from a creator_pins entry."""
+    if isinstance(raw, str):
+        key = raw.strip().lower()
+        return (key if key else None, "")
+    if isinstance(raw, dict):
+        raw_key = raw.get("public_key")
+        key = (
+            raw_key.strip().lower()
+            if isinstance(raw_key, str) and raw_key.strip()
+            else None
+        )
+        raw_anchor = raw.get("creator_anchor")
+        anchor = raw_anchor.strip() if isinstance(raw_anchor, str) else ""
+        return (key, anchor)
+    return (None, "")
+
+
+def verify_pack_tofu(
+    desc: dict[str, Any],
+    tofu_pins: dict[str, str],
+    allow_unsigned: bool = True,
+    *,
+    creator_pins: dict[str, Any] | None = None,
+    allow_key_rotation: bool = False,
+) -> tuple[bool, str, str | None]:
+    """Verify a pack descriptor signature against Trust-On-First-Use and creator pins."""
+    if not isinstance(desc, dict):
+        return (False, "invalid_descriptor", None)
+    creator_id = desc.get("creator_id")
+    pack_id = desc.get("pack_id")
+    if not isinstance(creator_id, str) or not isinstance(pack_id, str) or not creator_id or not pack_id:
+        return (False, "invalid_descriptor", None)
+
+    pack_key = f"{creator_id}/{pack_id}"
+    pinned_raw = tofu_pins.get(pack_key) if isinstance(tofu_pins, dict) else None
+    pinned_key = pinned_raw.strip().lower() if isinstance(pinned_raw, str) and pinned_raw.strip() else None
+
+    ok_sig, sig_status, sig_pub_hex = _verify_signed_object(
+        desc, canonical_pack_signing_payload
+    )
+    if sig_status == "unsigned":
+        if pinned_key is not None:
+            return (False, "missing_signature_for_signed_pack", None)
+        if allow_unsigned:
+            return (True, "unsigned", None)
+        return (False, "unsigned_rejected", None)
+    if not ok_sig or sig_pub_hex is None:
+        return (False, "invalid_signature", None)
+
+    incoming_anchor = str(desc.get("creator_anchor") or "").strip()
+
+    if pinned_key is not None and not hmac.compare_digest(pinned_key, sig_pub_hex):
+        _, pinned_anchor = (
+            _parse_creator_pin(creator_pins.get(creator_id))
+            if isinstance(creator_pins, dict)
+            else (None, "")
+        )
+        if pinned_anchor and incoming_anchor and pinned_anchor == incoming_anchor:
+            if allow_key_rotation:
+                return (True, "verified_key_rotated", sig_pub_hex)
+            return (False, "creator_key_rotation_required", sig_pub_hex)
+        return (False, "tofu_key_mismatch", None)
+
+    creator_pin_matched = False
+    if isinstance(creator_pins, dict):
+        if creator_id in creator_pins:
+            pinned_creator_key, pinned_anchor = _parse_creator_pin(creator_pins[creator_id])
+            if pinned_creator_key is not None:
+                if not hmac.compare_digest(pinned_creator_key, sig_pub_hex):
+                    if pinned_anchor and incoming_anchor and pinned_anchor == incoming_anchor:
+                        if allow_key_rotation:
+                            return (True, "verified_key_rotated", sig_pub_hex)
+                        return (False, "creator_key_rotation_required", sig_pub_hex)
+                    return (False, "creator_key_mismatch", None)
+                creator_pin_matched = True
+        elif incoming_anchor:
+            for other_id, other_raw in creator_pins.items():
+                if other_id == creator_id:
+                    continue
+                other_key, other_anchor = _parse_creator_pin(other_raw)
+                if other_anchor and other_anchor == incoming_anchor:
+                    if other_key is None or hmac.compare_digest(other_key, sig_pub_hex):
+                        return (True, "verified_renamed", sig_pub_hex)
+                    if allow_key_rotation:
+                        return (True, "verified_key_rotated", sig_pub_hex)
+                    return (False, "creator_key_rotation_required", sig_pub_hex)
+
+    if pinned_key is not None or creator_pin_matched:
         return (True, "verified", sig_pub_hex)
 
     return (True, "tofu_pinned_new", sig_pub_hex)

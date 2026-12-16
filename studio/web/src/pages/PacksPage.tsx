@@ -60,7 +60,12 @@ const POLICY_OPTIONS: Array<{ value: ConflictPolicy; label: string }> = [
 
 function renderTofuBadge(sub: PackSubscription) {
   const status = (sub.tofu_status || "unsigned").toLowerCase();
-  if (status === "verified" || status === "pinned" || status === "first_seen") {
+  if (
+    status === "verified" ||
+    status === "pinned" ||
+    status === "first_seen" ||
+    status === "tofu_pinned_new"
+  ) {
     return (
       <span
         className="badge badge-cyan"
@@ -72,6 +77,23 @@ function renderTofuBadge(sub: PackSubscription) {
       >
         <ShieldCheck size={12} />
         <span>TOFU Verified</span>
+      </span>
+    );
+  }
+  if (status === "verified_renamed" || status === "verified_key_rotated") {
+    return (
+      <span
+        className="badge badge-emerald"
+        title={
+          status === "verified_renamed"
+            ? "Creator rename verified via signed anchor"
+            : "Key rotation confirmed under verified creator anchor"
+        }
+      >
+        <ShieldCheck size={12} />
+        <span>
+          {status === "verified_renamed" ? "Renamed & Verified" : "Key Rotated"}
+        </span>
       </span>
     );
   }
@@ -161,6 +183,11 @@ export function PacksPage({
     pendingSubscribeReq?: SubscribePackRequest;
     report?: ConflictReport;
     overview?: ConflictsResponse;
+  } | null>(null);
+  const [rotationPrompt, setRotationPrompt] = useState<{
+    message: string;
+    pendingReq?: SubscribePackRequest;
+    isSyncAll?: boolean;
   } | null>(null);
 
   // Multi-Pack Creator Catalog Drawer state
@@ -486,6 +513,7 @@ export function PacksPage({
     try {
       const res = await studioApi.subscribePack(req);
       setConflictModal(null);
+      setRotationPrompt(null);
       setSourceInput("");
       setCreatorIdOverride("");
       setPackIdOverride("");
@@ -518,20 +546,40 @@ export function PacksPage({
           pendingSubscribeReq: req,
           report: err.details.report as ConflictReport | undefined,
         });
+      } else if (
+        err instanceof ApiError &&
+        err.details?.reason === "creator_key_rotation_required"
+      ) {
+        setRotationPrompt({
+          message: err.message,
+          pendingReq: req,
+          isSyncAll: false,
+        });
       } else {
+        const reason =
+          err instanceof ApiError ? String(err.details?.reason || "") : "";
         const msg =
           err instanceof Error ? err.message : "Failed to subscribe pack";
-        notify("error", "Subscribe failed", msg);
+        const securityPrefix =
+          reason === "creator_key_mismatch" ||
+          reason === "origin_mismatch" ||
+          reason === "tofu_key_mismatch"
+            ? "Security Verification Blocked"
+            : "Subscribe failed";
+        notify("error", securityPrefix, msg);
       }
     } finally {
       setSubscribing(false);
     }
   };
 
-  const handleSyncAll = async () => {
+  const handleSyncAll = async (allowKeyRotation = false) => {
     setSyncingAll(true);
     try {
-      const res = await studioApi.syncAll();
+      const res = await studioApi.syncAll({
+        allow_key_rotation: allowKeyRotation,
+      });
+      setRotationPrompt(null);
       await onRefresh();
       const count = res.count ?? res.synced?.length ?? 0;
       const fails = res.art_failed_cards?.length ?? 0;
@@ -548,11 +596,21 @@ export function PacksPage({
           .join(" • ")
       );
     } catch (err) {
-      notify(
-        "error",
-        "Sync All failed",
-        err instanceof Error ? err.message : "Unable to sync packs"
-      );
+      if (
+        err instanceof ApiError &&
+        err.details?.reason === "creator_key_rotation_required"
+      ) {
+        setRotationPrompt({
+          message: err.message,
+          isSyncAll: true,
+        });
+      } else {
+        notify(
+          "error",
+          "Sync All failed",
+          err instanceof Error ? err.message : "Unable to sync packs"
+        );
+      }
     } finally {
       setSyncingAll(false);
     }
@@ -725,7 +783,7 @@ export function PacksPage({
           <button
             type="button"
             className="btn btn-cyan"
-            onClick={handleSyncAll}
+            onClick={() => void handleSyncAll(false)}
             disabled={syncingAll || loading}
           >
             <RefreshCw size={15} className={syncingAll ? "spin" : ""} />
@@ -855,6 +913,55 @@ export function PacksPage({
           ) : null}
         </form>
       </section>
+
+      {rotationPrompt ? (
+        <div
+          className="callout callout-amber"
+          style={{
+            marginBottom: 14,
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 12,
+            flexWrap: "wrap",
+          }}
+        >
+          <div style={{ display: "flex", alignItems: "flex-start", gap: 8 }}>
+            <ShieldAlert size={16} style={{ flexShrink: 0, marginTop: 2 }} />
+            <div style={{ fontSize: 12.5 }}>
+              <strong>Creator Signing Key Rotated (Verified Anchor Match):</strong>{" "}
+              <span>{rotationPrompt.message}</span>
+            </div>
+          </div>
+          <div style={{ display: "flex", gap: 8 }}>
+            <button
+              type="button"
+              className="btn btn-amber btn-sm"
+              disabled={subscribing || syncingAll}
+              onClick={() => {
+                if (rotationPrompt.isSyncAll) {
+                  void handleSyncAll(true);
+                } else if (rotationPrompt.pendingReq) {
+                  void handleSubscribe(undefined, undefined, {
+                    ...rotationPrompt.pendingReq,
+                    allow_key_rotation: true,
+                  });
+                }
+              }}
+            >
+              <ShieldCheck size={13} />
+              <span>Trust Rotated Key &amp; Retry</span>
+            </button>
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm"
+              onClick={() => setRotationPrompt(null)}
+            >
+              Dismiss
+            </button>
+          </div>
+        </div>
+      ) : null}
 
       {/* Policy & Compat Hash Toolbar */}
       <div className="toolbar-strip">
@@ -1273,7 +1380,23 @@ export function PacksPage({
                       <span className="mono" style={{ color: "var(--text-secondary)" }}>
                         {sub.creator_id}
                       </span>
+                      {sub.creator_anchor ? (
+                        <span
+                          className="mono"
+                          style={{ marginLeft: 6, color: "var(--accent-emerald)" }}
+                        >
+                          ({sub.creator_anchor})
+                        </span>
+                      ) : null}
                     </div>
+                    {sub.source_origin ? (
+                      <div>
+                        Origin:{" "}
+                        <span className="mono" style={{ color: "var(--text-secondary)" }}>
+                          {sub.source_origin}
+                        </span>
+                      </div>
+                    ) : null}
                     {sub.synced_at ? (
                       <div>
                         Synced:{" "}

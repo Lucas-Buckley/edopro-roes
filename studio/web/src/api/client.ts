@@ -66,6 +66,9 @@ export interface PackSubscription {
   art_sha256?: string | null;
   art_substantive?: boolean;
   art_change_note?: string | null;
+  creator_anchor?: string;
+  creator_handle?: string;
+  source_origin?: string;
   synced_at?: string;
   installed_on_disk?: boolean;
 }
@@ -90,8 +93,24 @@ export interface WorkspacePackSummary {
   pack_version: string;
   card_count: number;
   passcode_block?: { start: number; end: number };
+  creator_anchor?: string;
+  creator_handle?: string;
+  identity_locked?: boolean;
+  moved_to?: string;
   workspace_dir: string;
   updated_at?: string;
+}
+
+export interface CreatorIdentityResponse {
+  ok: boolean;
+  verified: boolean;
+  is_draft: boolean;
+  creator_id: string;
+  creator_anchor: string;
+  creator_handle: string;
+  display_name: string;
+  default_repo: string;
+  local_draft_creator_id: string;
 }
 
 export type P2PTunnelMode = "auto" | "always" | "off";
@@ -452,6 +471,7 @@ export interface SubscribePackRequest {
   policy?: ConflictPolicy;
   manual_overrides?: Record<string, unknown>;
   allow_unsigned?: boolean;
+  allow_key_rotation?: boolean;
   native_git?: boolean;
   no_vendor_check?: boolean;
 }
@@ -904,6 +924,7 @@ export const studioApi = {
   syncAll: (opts?: {
     source?: string;
     allow_unsigned?: boolean;
+    allow_key_rotation?: boolean;
     no_vendor_check?: boolean;
   }) => requestJson<SyncResult>("POST", "/api/sync", opts ?? {}),
 
@@ -1114,7 +1135,7 @@ export const studioApi = {
     }>("GET", "/api/workspace"),
 
   initWorkspace: (req: {
-    creator_id: string;
+    creator_id?: string;
     pack_id: string;
     display_name?: string;
     pack_version?: string;
@@ -1122,6 +1143,29 @@ export const studioApi = {
     art_privacy?: string;
     art_fallback_mode?: string;
   }) => requestJson<Record<string, unknown>>("POST", "/api/workspace/init", req),
+
+  getCreatorIdentity: () =>
+    requestJson<CreatorIdentityResponse>("GET", "/api/creator/identity"),
+
+  setWorkspaceMovedTo: (packRef: string, movedTo: string) =>
+    requestJson<{ ok: boolean; pack_key: string; moved_to: string }>(
+      "POST",
+      `/api/workspace/${encodeURIComponent(packRef)}/moved-to`,
+      { moved_to: movedTo }
+    ),
+
+  exportCreatorKey: (creatorId: string) =>
+    requestJson<{ ok: boolean; creator_id: string; keypair: Record<string, unknown> }>(
+      "GET",
+      `/api/creator/key/export${buildQuery({ creator_id: creatorId })}`
+    ),
+
+  importCreatorKey: (creatorId: string, keypair: Record<string, unknown>) =>
+    requestJson<{ ok: boolean; creator_id: string; public_key: string }>(
+      "POST",
+      "/api/creator/key/import",
+      { creator_id: creatorId, keypair }
+    ),
 
   getWorkspaceInfo: (packRef: string) =>
     requestJson<Record<string, unknown>>(

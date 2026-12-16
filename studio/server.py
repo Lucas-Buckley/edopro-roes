@@ -31,6 +31,12 @@ from studio.compiler.blocks_builtin import BlockDefinition, BlockRegistry
 from studio.compiler.lua_codegen import compile_program_to_lua
 from studio.compiler.lua_parser import parse_lua_to_program, validate_lua_syntax
 from studio.compiler.verifier import verify_card_in_engine
+from studio.core.crypto_tofu import (
+    export_creator_keypair,
+    import_creator_keypair,
+    load_or_create_creator_keypair,
+    migrate_creator_keypair,
+)
 from studio.core.match_cache import (
     TrustRequiredError,
     prepare_match_temp_pack,
@@ -99,6 +105,7 @@ from studio.core.sync_engine import (
     remove_friend,
     remove_trusted_creator,
     rollback_all,
+    save_state,
     set_conflict_policy,
     stage_pack_source,
     subscribe_creator_packs,
@@ -123,6 +130,7 @@ from studio.publish.github_auth import (
     get_auth_capabilities,
     get_authenticated_user,
     poll_device_flow,
+    resolve_github_auth,
     resolve_github_token,
     save_github_token,
     save_pat_token,
@@ -457,6 +465,88 @@ class StudioService:
         info["workspace_pack_count"] = ws["count"]
         return info
 
+    def _key_dir(self) -> Path:
+        return self.profile / "config" / "keys"
+
+    @staticmethod
+    def _filter_supported_kwargs(fn: Any, kwargs: dict[str, Any]) -> dict[str, Any]:
+        try:
+            params = inspect.signature(fn).parameters
+        except (TypeError, ValueError):
+            return kwargs
+        if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+            return kwargs
+        out: dict[str, Any] = {}
+        for k, v in kwargs.items():
+            if k in params or (k == "allow_key_rotation" and bool(v)):
+                out[k] = v
+        return out
+
+    def get_creator_identity(self) -> dict[str, Any]:
+        """Return verified GitHub creator identity or persistent local draft identity (offline-safe)."""
+        state = load_state(self.profile)
+        saved_draft = str(state.get("local_draft_creator_id") or "").strip()
+        tok = resolve_github_token(profile_dir=self.profile, use_gh_cli=True)
+        gh_state = state.get("github_auth") if isinstance(state.get("github_auth"), dict) else {}
+        cached_user = gh_state.get("user") if isinstance(gh_state.get("user"), dict) else None
+
+        user: dict[str, Any] | None = None
+        if tok:
+            if cached_user and str(cached_user.get("login") or "").strip():
+                user = cached_user
+            else:
+                try:
+                    auth_rec = resolve_github_auth(profile_dir=self.profile, use_gh_cli=False)
+                except Exception:
+                    auth_rec = {}
+                rec_user = auth_rec.get("user") if isinstance(auth_rec, dict) else None
+                if (
+                    isinstance(auth_rec, dict)
+                    and auth_rec.get("token") == tok
+                    and isinstance(rec_user, dict)
+                    and str(rec_user.get("login") or "").strip()
+                ):
+                    user = rec_user
+                else:
+                    try:
+                        user = get_authenticated_user(tok)
+                    except (GitHubAuthError, OSError, ValueError, TypeError):
+                        user = None
+
+        if isinstance(user, dict) and str(user.get("login") or "").strip():
+            cid = normalize_id(str(user["login"]))
+            if cid and not validate_id(cid, "creator_id"):
+                uid = user.get("id")
+                creator_anchor = f"github-id:{uid}" if uid else f"github:{cid}"
+                return {
+                    "ok": True,
+                    "verified": True,
+                    "is_draft": False,
+                    "creator_id": cid,
+                    "creator_anchor": creator_anchor,
+                    "creator_handle": cid,
+                    "display_name": str(user.get("name") or user.get("login") or cid),
+                    "default_repo": DEFAULT_GITHUB_PACK_REPO,
+                    "local_draft_creator_id": saved_draft,
+                }
+
+        draft_cid = normalize_id(saved_draft)
+        if not draft_cid or validate_id(draft_cid, "creator_id"):
+            draft_cid = f"draft-{secrets.token_hex(4)}"
+            state["local_draft_creator_id"] = draft_cid
+            save_state(self.profile, state)
+        return {
+            "ok": True,
+            "verified": False,
+            "is_draft": True,
+            "creator_id": draft_cid,
+            "creator_anchor": "",
+            "creator_handle": "",
+            "display_name": "Local Draft",
+            "default_repo": DEFAULT_GITHUB_PACK_REPO,
+            "local_draft_creator_id": draft_cid,
+        }
+
     def sync(
         self,
         source: str | None = None,
@@ -469,31 +559,39 @@ class StudioService:
         policy: str | None = None,
         manual_overrides: dict[str, Any] | None = None,
         allow_unsigned: bool = True,
+        allow_key_rotation: bool = False,
         native_git: bool = False,
         no_vendor_check: bool = False,
     ) -> dict[str, Any]:
         if source:
-            return sync_pack_from_source(
-                self.profile,
-                source,
-                creator_id=creator_id,
-                pack_id=pack_id,
-                source_url=source_url,
-                pic_url=pic_url,
-                vault_invite=vault_invite,
-                policy=policy,
-                manual_overrides=manual_overrides,
-                allow_unsigned=allow_unsigned,
-                native_git=native_git,
-                vendor_dir=self.vendor_dir,
-                no_vendor_check=no_vendor_check,
+            kwargs = self._filter_supported_kwargs(
+                sync_pack_from_source,
+                {
+                    "creator_id": creator_id,
+                    "pack_id": pack_id,
+                    "source_url": source_url,
+                    "pic_url": pic_url,
+                    "vault_invite": vault_invite,
+                    "policy": policy,
+                    "manual_overrides": manual_overrides,
+                    "allow_unsigned": allow_unsigned,
+                    "allow_key_rotation": allow_key_rotation,
+                    "native_git": native_git,
+                    "vendor_dir": self.vendor_dir,
+                    "no_vendor_check": no_vendor_check,
+                },
             )
-        return sync_all(
-            self.profile,
-            vendor_dir=self.vendor_dir,
-            no_vendor_check=no_vendor_check,
-            allow_unsigned=allow_unsigned,
+            return sync_pack_from_source(self.profile, source, **kwargs)
+        all_kwargs = self._filter_supported_kwargs(
+            sync_all,
+            {
+                "vendor_dir": self.vendor_dir,
+                "no_vendor_check": no_vendor_check,
+                "allow_unsigned": allow_unsigned,
+                "allow_key_rotation": allow_key_rotation,
+            },
         )
+        return sync_all(self.profile, **all_kwargs)
 
     def rollback(self) -> dict[str, Any]:
         return rollback_all(self.profile)
@@ -521,11 +619,12 @@ class StudioService:
         }
 
     def packs_subscribe(self, source: str, **kwargs: Any) -> dict[str, Any]:
+        filtered = self._filter_supported_kwargs(sync_pack_from_source, kwargs)
         return sync_pack_from_source(
             self.profile,
             source,
             vendor_dir=self.vendor_dir,
-            **kwargs,
+            **filtered,
         )
 
     def packs_unsubscribe(self, pack_ref: str, *, remove_files: bool = True) -> dict[str, Any]:
@@ -697,17 +796,27 @@ class StudioService:
         follow_new_packs: bool = False,
         policy: str | None = None,
         allow_unsigned: bool = True,
+        allow_key_rotation: bool = False,
         no_vendor_check: bool = False,
     ) -> dict[str, Any]:
+        sub_kwargs: dict[str, Any] = {
+            "pack_ids": pack_ids,
+            "follow_new_packs": follow_new_packs,
+            "policy": policy,
+            "allow_unsigned": allow_unsigned,
+            "vendor_dir": self.vendor_dir,
+            "no_vendor_check": no_vendor_check,
+        }
+        try:
+            params = inspect.signature(subscribe_creator_packs).parameters
+        except (TypeError, ValueError):
+            params = {}
+        if "allow_key_rotation" in params:
+            sub_kwargs["allow_key_rotation"] = allow_key_rotation
         return subscribe_creator_packs(
             self.profile,
             source,
-            pack_ids=pack_ids,
-            follow_new_packs=follow_new_packs,
-            policy=policy,
-            allow_unsigned=allow_unsigned,
-            vendor_dir=self.vendor_dir,
-            no_vendor_check=no_vendor_check,
+            **sub_kwargs,
         )
 
     def workspace_dep_updates(self, pack_ref: str) -> dict[str, Any]:
@@ -950,8 +1059,8 @@ class StudioService:
 
     def workspace_init(
         self,
-        creator_id: str,
-        pack_id: str,
+        creator_id: str | None = None,
+        pack_id: str = "",
         *,
         display_name: str | None = None,
         pack_version: str = "1.0.0",
@@ -959,8 +1068,32 @@ class StudioService:
         art_privacy: str = "public",
         art_fallback_mode: str = "procedural",
     ) -> dict[str, Any]:
-        cid = normalize_id(creator_id)
+        raw_creator = "" if creator_id is None else str(creator_id).strip()
         pid = normalize_id(pack_id)
+        creator_anchor = ""
+        creator_handle = ""
+        identity_locked = False
+        if not raw_creator:
+            ident = self.get_creator_identity()
+            cid = normalize_id(str(ident.get("creator_id") or ""))
+            creator_anchor = str(ident.get("creator_anchor") or "")
+            creator_handle = str(ident.get("creator_handle") or "")
+            identity_locked = bool(ident.get("verified"))
+        else:
+            cid = normalize_id(raw_creator)
+            pre_errs = validate_id(cid, "creator_id") + validate_id(pid, "pack_id")
+            if pre_errs:
+                raise ValueError("; ".join(pre_errs))
+            if (
+                "get_creator_identity" in self.__dict__
+                or resolve_github_token(profile_dir=self.profile, use_gh_cli=True)
+            ):
+                ident = self.get_creator_identity()
+                if ident.get("verified") and normalize_id(str(ident.get("creator_id") or "")) == cid:
+                    creator_anchor = str(ident.get("creator_anchor") or "")
+                    creator_handle = str(ident.get("creator_handle") or "")
+                    identity_locked = True
+
         errs = validate_id(cid, "creator_id") + validate_id(pid, "pack_id")
         if errs:
             raise ValueError("; ".join(errs))
@@ -994,6 +1127,19 @@ class StudioService:
                 manifest["source_url"] = source_url
             manifest["art_privacy"] = art_privacy
             manifest["art_fallback_mode"] = art_fallback_mode
+            if creator_anchor and not manifest.get("creator_anchor"):
+                manifest["creator_anchor"] = creator_anchor
+            else:
+                manifest.setdefault("creator_anchor", creator_anchor)
+            if creator_handle and not manifest.get("creator_handle"):
+                manifest["creator_handle"] = creator_handle
+            else:
+                manifest.setdefault("creator_handle", creator_handle)
+            if identity_locked:
+                manifest["identity_locked"] = True
+            else:
+                manifest.setdefault("identity_locked", identity_locked)
+            manifest.setdefault("moved_to", "")
             manifest.setdefault("passcode_block", passcode_block)
             manifest.setdefault("setcode_block", setcode_block)
             manifest.setdefault("counter_block", counter_block)
@@ -1002,6 +1148,10 @@ class StudioService:
             manifest = {
                 "schema_version": 2,
                 "creator_id": cid,
+                "creator_anchor": creator_anchor,
+                "creator_handle": creator_handle,
+                "identity_locked": identity_locked,
+                "moved_to": "",
                 "pack_id": pid,
                 "pack_key": pack_key(cid, pid),
                 "display_name": display_name or pid,
@@ -1033,6 +1183,10 @@ class StudioService:
             "ok": True,
             "pack_key": pack_key(cid, pid),
             "creator_id": cid,
+            "creator_anchor": str(manifest.get("creator_anchor") or ""),
+            "creator_handle": str(manifest.get("creator_handle") or ""),
+            "identity_locked": bool(manifest.get("identity_locked", False)),
+            "moved_to": str(manifest.get("moved_to") or ""),
             "pack_id": pid,
             "workspace_dir": str(ws_dir),
             "passcode_block": manifest["passcode_block"],
@@ -1060,6 +1214,11 @@ class StudioService:
                     {
                         "pack_key": pack_key(cid, pid),
                         "creator_id": cid,
+                        "creator_anchor": str(manifest.get("creator_anchor") or ""),
+                        "creator_handle": str(manifest.get("creator_handle") or ""),
+                        "identity_locked": bool(manifest.get("identity_locked", False)),
+                        "moved_to": str(manifest.get("moved_to") or ""),
+                        "source_url": str(manifest.get("source_url") or ""),
                         "pack_id": pid,
                         "display_name": str(manifest.get("display_name") or pid),
                         "pack_version": str(manifest.get("pack_version") or "1.0.0"),
@@ -1094,11 +1253,36 @@ class StudioService:
         return {
             "ok": True,
             "pack_key": pack_key(manifest["creator_id"], manifest["pack_id"]),
+            "creator_id": str(manifest["creator_id"]),
+            "creator_anchor": str(manifest.get("creator_anchor") or ""),
+            "creator_handle": str(manifest.get("creator_handle") or ""),
+            "identity_locked": bool(manifest.get("identity_locked", False)),
+            "moved_to": str(manifest.get("moved_to") or ""),
             "workspace_dir": str(ws_dir),
             "manifest": manifest,
             "mechanics": mechanics,
             "blocks": ws_blocks,
             "cards": cards_res["cards"],
+        }
+
+    def workspace_set_moved_to(self, pack_ref: str, moved_to_url: str = "") -> dict[str, Any]:
+        """Set or clear the moved_to migration URL in a workspace pack's manifest.json."""
+        ws_dir = self._workspace_dir_for(pack_ref, must_exist=True)
+        manifest = self._load_manifest(ws_dir)
+        cleaned = str(moved_to_url or "").strip()
+        if cleaned:
+            parsed = urllib.parse.urlparse(cleaned)
+            if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+                raise ValueError(
+                    f"moved_to must be a valid http:// or https:// URL (or empty to clear), got {moved_to_url!r}"
+                )
+        manifest["moved_to"] = cleaned
+        self._save_manifest(ws_dir, manifest)
+        return {
+            "ok": True,
+            "pack_key": pack_key(str(manifest["creator_id"]), str(manifest["pack_id"])),
+            "moved_to": cleaned,
+            "manifest": manifest,
         }
 
     def _next_free_passcode(self, manifest: dict[str, Any]) -> int:
@@ -1601,7 +1785,7 @@ class StudioService:
                     shutil.copy2(pf, dst_pics / pf.name)
 
         dist_dir = Path(out_dir).resolve() if out_dir is not None else (ws_dir / "dist")
-        key_dir = self.profile / "config" / "keys"
+        key_dir = self._key_dir()
         raw_pinned_deps = manifest.get("pinned_dependencies")
         pinned_deps = raw_pinned_deps if isinstance(raw_pinned_deps, list) and raw_pinned_deps else None
         raw_desc = manifest.get("description")
@@ -1619,6 +1803,9 @@ class StudioService:
             mechanics=mechanics,
             pinned_dependencies=pinned_deps,
             description=str(raw_desc) if isinstance(raw_desc, str) and raw_desc else None,
+            creator_anchor=str(manifest.get("creator_anchor") or "") or None,
+            creator_handle=str(manifest.get("creator_handle") or "") or None,
+            moved_to=str(manifest.get("moved_to") or "") or None,
         )
         # Write signed pack.json into build_stage so local sync_pack_from_source sees TOFU signature
         shutil.copy2(bundle["pack_json_path"], build_stage / "pack.json")
@@ -2058,6 +2245,36 @@ class StudioService:
         removed = clear_github_token(profile_dir=self.profile)
         return {"ok": True, "removed": removed}
 
+    def creator_key_export(self, creator_id: str | None = None) -> dict[str, Any]:
+        """Export an existing Ed25519 creator keypair from the profile key directory."""
+        raw_cid = self.get_creator_identity()["creator_id"] if creator_id is None else creator_id
+        cid = normalize_id(str(raw_cid or ""))
+        record = export_creator_keypair(self._key_dir(), cid)
+        return {"ok": True, **record, "keypair": record}
+
+    def creator_key_import(
+        self,
+        creator_id: str | None = None,
+        key_data: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Validate and persist an imported Ed25519 creator keypair."""
+        if not isinstance(key_data, dict):
+            raise ValueError("key_data must be a JSON object")
+        raw_cid = (
+            key_data.get("creator_id") or self.get_creator_identity()["creator_id"]
+            if creator_id is None
+            else creator_id
+        )
+        cid = normalize_id(str(raw_cid or ""))
+        record = import_creator_keypair(self._key_dir(), cid, key_data)
+        return {
+            "ok": True,
+            "creator_id": record["creator_id"],
+            "alg": record["alg"],
+            "public_key": record["public_key"],
+            "key_path": str(self._key_dir() / f"{record['creator_id']}.ed25519.json"),
+        }
+
     def publish_pack(
         self,
         pack_ref: str,
@@ -2078,12 +2295,11 @@ class StudioService:
         eff_version = pack_version or str(manifest.get("pack_version") or "1.0.0")
         eff_privacy = art_privacy or str(manifest.get("art_privacy") or "public")
 
-        build_res = self.build_workspace_pack(
-            pack_ref, pack_version=eff_version, art_privacy=eff_privacy
-        )
-        bundle = build_res["bundle"]
-
         if dry_run:
+            build_res = self.build_workspace_pack(
+                pack_ref, pack_version=eff_version, art_privacy=eff_privacy
+            )
+            bundle = build_res["bundle"]
             return {
                 "ok": True,
                 "dry_run": True,
@@ -2098,13 +2314,111 @@ class StudioService:
                 "No GitHub token available. Run publish auth-start / auth-poll or set GITHUB_TOKEN."
             )
 
+        user: dict[str, Any] = {}
         eff_owner = owner
         if not eff_owner:
             user = get_authenticated_user(tok)
             eff_owner = str(user["login"])
+        else:
+            state = load_state(self.profile)
+            gh_state = state.get("github_auth") if isinstance(state.get("github_auth"), dict) else {}
+            cached_user = gh_state.get("user") if isinstance(gh_state.get("user"), dict) else None
+            if cached_user and normalize_id(str(cached_user.get("login") or "")) == normalize_id(eff_owner):
+                user = cached_user
+            else:
+                try:
+                    cand_user = get_authenticated_user(tok)
+                    if normalize_id(str(cand_user.get("login") or "")) == normalize_id(eff_owner):
+                        user = cand_user
+                except (GitHubAuthError, OSError, ValueError, TypeError):
+                    user = {}
 
+        verified_cid = normalize_id(eff_owner)
+        uid = user.get("id")
+        verified_anchor = f"github-id:{uid}" if uid else f"github:{verified_cid}"
         eff_repo = repo_name or DEFAULT_GITHUB_PACK_REPO
+        canonical_repo_url = f"https://github.com/{eff_owner}/{eff_repo}"
         eff_tag = tag or f"pack-{pid}-v{eff_version}"
+
+        key_dir = self._key_dir()
+        manifest_dirty = False
+        if cid.startswith("draft-") or (
+            not manifest.get("identity_locked") and not manifest.get("creator_anchor")
+        ):
+            migrate_creator_keypair(key_dir, cid, verified_cid)
+            manifest["creator_id"] = verified_cid
+            manifest["pack_key"] = pack_key(verified_cid, pid)
+            manifest["creator_anchor"] = verified_anchor
+            manifest["creator_handle"] = verified_cid
+            manifest["identity_locked"] = True
+            eff_source_url = str(manifest.get("source_url") or "")
+            if isinstance(manifest.get("creator"), dict):
+                manifest["creator"]["creator_id"] = verified_cid
+                manifest["creator"]["source_url"] = eff_source_url
+            else:
+                manifest["creator"] = {
+                    "creator_id": verified_cid,
+                    "display_name": str(manifest.get("display_name") or verified_cid),
+                    "pack_id": pid,
+                    "pack_version": eff_version,
+                    "source_url": eff_source_url,
+                }
+            for card in manifest.get("cards") or []:
+                if isinstance(card, dict):
+                    if not isinstance(card.get("creator"), dict):
+                        card["creator"] = {"pack_id": pid}
+                    card["creator"]["creator_id"] = verified_cid
+                    card["creator"]["source_url"] = eff_source_url or str(
+                        card["creator"].get("source_url") or ""
+                    )
+
+            mech_path = ws_dir / "mechanics.json"
+            if mech_path.is_file():
+                try:
+                    mech = json.loads(mech_path.read_text(encoding="utf-8"))
+                    if isinstance(mech, dict) and mech.get("creator_id") != verified_cid:
+                        mech["creator_id"] = verified_cid
+                        _atomic_write_json(mech_path, mech)
+                except (OSError, json.JSONDecodeError):
+                    pass
+
+            if cid != verified_cid:
+                target_ws_dir = (self.workspace_root / pack_dir_name(verified_cid, pid)).resolve()
+                if not target_ws_dir.is_relative_to(self.workspace_root.resolve()):
+                    raise ValueError("Unsafe workspace path")
+                if ws_dir != target_ws_dir and not target_ws_dir.exists():
+                    ws_dir.rename(target_ws_dir)
+                    ws_dir = target_ws_dir
+                    pack_ref = pack_key(verified_cid, pid)
+                cid = verified_cid
+            manifest_dirty = True
+
+        if not str(manifest.get("source_url") or "").strip():
+            manifest["source_url"] = canonical_repo_url
+            if isinstance(manifest.get("creator"), dict):
+                manifest["creator"]["source_url"] = canonical_repo_url
+            else:
+                manifest["creator"] = {
+                    "creator_id": cid,
+                    "display_name": str(manifest.get("display_name") or cid),
+                    "pack_id": pid,
+                    "pack_version": eff_version,
+                    "source_url": canonical_repo_url,
+                }
+            for card in manifest.get("cards") or []:
+                if isinstance(card, dict):
+                    if not isinstance(card.get("creator"), dict):
+                        card["creator"] = {"creator_id": cid, "pack_id": pid}
+                    card["creator"]["source_url"] = canonical_repo_url
+            manifest_dirty = True
+
+        if manifest_dirty:
+            self._save_manifest(ws_dir, manifest)
+
+        build_res = self.build_workspace_pack(
+            pack_ref, pack_version=eff_version, art_privacy=eff_privacy
+        )
+        bundle = build_res["bundle"]
 
         vault_res = None
         vault_invite = None
@@ -2117,6 +2431,11 @@ class StudioService:
                 eff_owner, eff_vrepo, pack_key=pack_key(cid, pid)
             )
 
+        eff_anchor = str(manifest.get("creator_anchor") or "").strip() or None
+        eff_handle = str(manifest.get("creator_handle") or "").strip() or None
+        eff_moved_to = str(manifest.get("moved_to") or "").strip() or None
+        keypair = load_or_create_creator_keypair(key_dir, cid)
+
         release_res = publish_to_github_release(
             tok,
             eff_owner,
@@ -2126,10 +2445,17 @@ class StudioService:
             include_public_art=(eff_privacy == "public"),
             update_catalog=True,
             pack_description=str(manifest.get("description") or ""),
+            creator_anchor=eff_anchor,
+            creator_handle=eff_handle,
+            moved_to=eff_moved_to,
+            keypair=keypair,
         )
         return {
             "ok": True,
             "pack_key": pack_key(cid, pid),
+            "creator_id": cid,
+            "creator_anchor": eff_anchor or "",
+            "creator_handle": eff_handle or "",
             "public_key": bundle["public_key"],
             "release": release_res,
             "vault": vault_res,
@@ -2531,7 +2857,8 @@ class StudioRequestHandler(http.server.BaseHTTPRequestHandler):
                 403,
                 {
                     "ok": False,
-                    "error": exc.reason,
+                    "error": "security_error",
+                    "reason": exc.reason,
                     "pack_key": exc.pack_key,
                     "message": str(exc),
                 },
@@ -2918,6 +3245,15 @@ class StudioRequestHandler(http.server.BaseHTTPRequestHandler):
             self._send_json(200, svc.publish_auth_status(check_remote=check_remote))
             return
 
+        if path == "/api/creator/identity":
+            self._send_json(200, svc.get_creator_identity())
+            return
+
+        if path == "/api/creator/key/export":
+            creator_id = self._q1(query, "creator_id")
+            self._send_json(200, svc.creator_key_export(creator_id))
+            return
+
         if path == "/api/room/status":
             probe_port_raw = self._q1(query, "port")
             probe_port = int(probe_port_raw) if probe_port_raw and probe_port_raw.isdigit() else None
@@ -2978,6 +3314,7 @@ class StudioRequestHandler(http.server.BaseHTTPRequestHandler):
                     policy=body.get("policy"),
                     manual_overrides=body.get("manual_overrides"),
                     allow_unsigned=bool(body.get("allow_unsigned", True)),
+                    allow_key_rotation=bool(body.get("allow_key_rotation", False)),
                     native_git=bool(body.get("native_git", False)),
                     no_vendor_check=bool(body.get("no_vendor_check", False)),
                 ),
@@ -3004,6 +3341,7 @@ class StudioRequestHandler(http.server.BaseHTTPRequestHandler):
                     policy=body.get("policy"),
                     manual_overrides=body.get("manual_overrides"),
                     allow_unsigned=bool(body.get("allow_unsigned", True)),
+                    allow_key_rotation=bool(body.get("allow_key_rotation", False)),
                     native_git=bool(body.get("native_git", False)),
                     no_vendor_check=bool(body.get("no_vendor_check", False)),
                 ),
@@ -3076,6 +3414,7 @@ class StudioRequestHandler(http.server.BaseHTTPRequestHandler):
                     ),
                     policy=body.get("policy"),
                     allow_unsigned=bool(body.get("allow_unsigned", True)),
+                    allow_key_rotation=bool(body.get("allow_key_rotation", False)),
                     no_vendor_check=bool(body.get("no_vendor_check", False)),
                 ),
             )
@@ -3251,6 +3590,18 @@ class StudioRequestHandler(http.server.BaseHTTPRequestHandler):
                 self._send_json(
                     200,
                     svc.workspace_upgrade_dep(pack_ref, dep_pack_key, block_id),
+                )
+                return
+            if rest.endswith("/moved-to") and method in ("POST", "PUT", "PATCH"):
+                pack_ref = rest[: -len("/moved-to")]
+                raw_moved = (
+                    body.get("moved_to")
+                    if body.get("moved_to") is not None
+                    else (body.get("url") or "")
+                )
+                self._send_json(
+                    200,
+                    svc.workspace_set_moved_to(pack_ref, str(raw_moved)),
                 )
                 return
 
@@ -3460,6 +3811,18 @@ class StudioRequestHandler(http.server.BaseHTTPRequestHandler):
 
         if path == "/api/publish/auth/logout" and method == "POST":
             self._send_json(200, svc.publish_logout())
+            return
+
+        if path == "/api/creator/key/import" and method == "POST":
+            raw_cid = body.get("creator_id")
+            creator_id = str(raw_cid) if raw_cid is not None else None
+            if isinstance(body.get("key_data"), dict):
+                key_data = body["key_data"]
+            elif isinstance(body.get("keypair"), dict):
+                key_data = body["keypair"]
+            else:
+                key_data = body
+            self._send_json(200, svc.creator_key_import(creator_id, key_data))
             return
 
         if path == "/api/publish/release" and method == "POST":
