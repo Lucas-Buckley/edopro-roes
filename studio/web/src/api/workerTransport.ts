@@ -201,8 +201,32 @@ function buildApiError(status: number, parsed: Record<string, unknown>): ApiErro
 }
 
 interface PendingRpc {
+  method: string;
+  path: string;
   resolve: (msg: Extract<WorkerOutgoingMessage, { type: "rpc_result" }>) => void;
   reject: (err: Error) => void;
+}
+
+const WORKER_RPC_LOG_LIMIT = 250;
+
+function recordWorkerRpcTelemetry(entry: {
+  method: string;
+  path: string;
+  status: number;
+  ok: boolean;
+  error: string | null;
+  ts: number;
+}): void {
+  const g = globalThis as Record<string, unknown>;
+  let log = g.__EDOPRO_WORKER_RPC_LOG__;
+  if (!Array.isArray(log)) {
+    log = [];
+    g.__EDOPRO_WORKER_RPC_LOG__ = log;
+  }
+  (log as unknown[]).push(entry);
+  if ((log as unknown[]).length > WORKER_RPC_LOG_LIMIT) {
+    (log as unknown[]).splice(0, (log as unknown[]).length - WORKER_RPC_LOG_LIMIT);
+  }
 }
 
 interface PendingStorageInfo {
@@ -336,6 +360,14 @@ export class BrowserWorkerTransport implements StudioTransport {
     });
     for (const [id, pending] of this.pendingRpcs.entries()) {
       this.pendingRpcs.delete(id);
+      recordWorkerRpcTelemetry({
+        method: pending.method,
+        path: pending.path,
+        status: 500,
+        ok: false,
+        error: err.message,
+        ts: Date.now(),
+      });
       pending.reject(err);
     }
     for (const [id, pending] of this.pendingStorageInfo.entries()) {
@@ -393,6 +425,14 @@ export class BrowserWorkerTransport implements StudioTransport {
         const pending = this.pendingRpcs.get(msg.id);
         if (!pending) return;
         this.pendingRpcs.delete(msg.id);
+        recordWorkerRpcTelemetry({
+          method: pending.method,
+          path: pending.path,
+          status: msg.status,
+          ok: msg.ok,
+          error: msg.error ?? null,
+          ts: Date.now(),
+        });
         pending.resolve(msg);
         break;
       }
@@ -485,7 +525,7 @@ export class BrowserWorkerTransport implements StudioTransport {
     const result = await new Promise<
       Extract<WorkerOutgoingMessage, { type: "rpc_result" }>
     >((resolve, reject) => {
-      this.pendingRpcs.set(id, { resolve, reject });
+      this.pendingRpcs.set(id, { method: upperMethod, path, resolve, reject });
       const msg: WorkerIncomingMessage = {
         type: "rpc",
         id,

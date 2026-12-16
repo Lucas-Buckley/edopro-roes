@@ -613,22 +613,25 @@ class WebModeAndArenaBrowserE2ETests(unittest.TestCase):
             cdp.type_into(search_input_js, "E2E Solar Knight", desc="Search custom card")
             add_custom_btn_js = "document.querySelector('button[aria-label=\"Add E2E Solar Knight to Main Deck\"]')"
             cdp.wait_js(f"Boolean({add_custom_btn_js})", desc="E2E Solar Knight search result")
-            for _ in range(3):
-                cdp.click_element(add_custom_btn_js, desc="Add E2E Solar Knight to Main Deck")
-                time.sleep(0.05)
+            for expected_count in (1, 2, 3):
+                cdp.click_element(add_custom_btn_js, desc=f"Add E2E Solar Knight to Main Deck (#{expected_count})")
+                cdp.wait_js(
+                    f"document.body.innerText.includes('{expected_count} / 60')",
+                    timeout=10.0,
+                    desc=f"Main Deck count updated to {expected_count} / 60",
+                )
 
             # Add 3x official Level 4 card (Alexandrite Dragon)
             cdp.type_into(search_input_js, "Alexandrite Dragon", desc="Search official card")
             add_official_btn_js = "document.querySelector('button[aria-label=\"Add Alexandrite Dragon to Main Deck\"]')"
             cdp.wait_js(f"Boolean({add_official_btn_js})", desc="Alexandrite Dragon search result")
-            for _ in range(3):
-                cdp.click_element(add_official_btn_js, desc="Add Alexandrite Dragon to Main Deck")
-                time.sleep(0.05)
-
-            cdp.wait_js(
-                "document.body.innerText.includes('6 / 60')",
-                desc="Main Deck count updated to 6 / 60",
-            )
+            for expected_count in (4, 5, 6):
+                cdp.click_element(add_official_btn_js, desc=f"Add Alexandrite Dragon to Main Deck (#{expected_count})")
+                cdp.wait_js(
+                    f"document.body.innerText.includes('{expected_count} / 60')",
+                    timeout=10.0,
+                    desc=f"Main Deck count updated to {expected_count} / 60",
+                )
 
             prev_save_decks = sum(
                 1

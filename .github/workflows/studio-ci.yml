@@ -82,22 +82,29 @@ jobs:
 
   platform-tests-linux:
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 25
     steps:
-      - name: Checkout repository
+      - name: Checkout repository with submodules
         uses: actions/checkout@v4
+        with:
+          submodules: recursive
 
       - name: Set up Python 3.12
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
 
-      - name: Set up Node.js 20
+      - name: Set up Node.js 22
         uses: actions/setup-node@v4
         with:
-          node-version: "20"
+          node-version: "22"
           cache: npm
           cache-dependency-path: studio/web/package-lock.json
+
+      - name: Set up Emscripten SDK for ocgcore WASM
+        uses: mymindstorm/setup-emsdk@v14
+        with:
+          version: "latest"
 
       - name: Set up Rust toolchain for built-in P2P tunnel
         uses: dtolnay/rust-toolchain@stable
@@ -133,19 +140,33 @@ jobs:
           cargo build --release --manifest-path studio/tunnel/Cargo.toml
           ./studio/tunnel/target/release/edopro-tunnel probe
 
-      - name: Build Studio web frontend
+      - name: Build ocgcore WASM & web runtime assets
+        run: |
+          bash studio/wasm_ocgcore/build_ocgcore_wasm.sh
+          python3.12 studio/packaging/build_official_web_assets.py
+          python3.12 studio/packaging/build_web_bundle.py
+
+      - name: Build Studio desktop & web frontends
         working-directory: studio/web
         run: |
           npm ci
           npm run build
+          VITE_STUDIO_MODE=web npm run build -- --outDir dist-web
+
+      - name: Run Web Edge, ocgcore WASM, and TypeScript runtime/duel tests
+        run: |
+          (cd studio/web_edge && node --test test/worker.test.mjs)
+          node studio/wasm_ocgcore/test_ocgcore_wasm.mjs
+          (cd studio/web && node --test src/runtime/__tests__/*.test.mjs src/duel/__tests__/*.test.mjs)
 
       - name: Run ROES unit and duel tests
         working-directory: roes
         run: python3.12 -m unittest discover -s tests -p "test_*.py" -v
 
-      - name: Run EDOPro Custom Studio test suite (including headless Chrome E2E)
+      - name: Run EDOPro Custom Studio test suite (including desktop & real-Pyodide web E2E)
         env:
           EDOPRO_REQUIRE_UI_E2E: "1"
+          EDOPRO_REQUIRE_REAL_WEB_E2E: "1"
         run: python3.12 -m unittest discover -s studio/tests -p "test_*.py" -v
 
   client-build-linux:

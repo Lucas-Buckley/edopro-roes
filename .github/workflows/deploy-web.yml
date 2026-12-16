@@ -94,6 +94,19 @@ jobs:
             studio/web/dist-web/assets/official/lua-core.zip \
             studio/web/dist-web/assets/official/web-assets-manifest.json
 
+      - name: Run JS, WASM, and Real-Pyodide Website E2E pre-deploy gate
+        env:
+          EDOPRO_REQUIRE_UI_E2E: "1"
+          EDOPRO_REQUIRE_REAL_WEB_E2E: "1"
+        run: |
+          node studio/wasm_ocgcore/test_ocgcore_wasm.mjs
+          (cd studio/web && node --test src/runtime/__tests__/*.test.mjs src/duel/__tests__/*.test.mjs)
+          python3 -m unittest \
+            studio.tests.test_web_runtime_parity \
+            studio.tests.test_web_mode_e2e \
+            studio.tests.test_web_real_pyodide_e2e \
+            -v
+
       - name: Upload GitHub Pages artifact
         uses: actions/upload-pages-artifact@v3
         with:

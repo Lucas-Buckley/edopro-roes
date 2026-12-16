@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import base64
 import http.client
 import io
@@ -24,6 +25,94 @@ from studio.core.sync_engine import SecurityError
 from studio.packaging.build_web_bundle import build_web_bundle
 from studio.server import StudioHTTPServer, create_studio_server
 from studio.web_runtime import WebStudioRuntime
+
+
+# Stdlib modules omitted or stub-less in Pyodide by default (unless explicitly loaded).
+PYODIDE_UNVENDORED_STDLIB: tuple[str, ...] = (
+    "ssl",
+    "lzma",
+    "_lzma",
+    "bz2",
+    "_bz2",
+    "ctypes",
+    "_ctypes",
+    "curses",
+    "dbm",
+    "ensurepip",
+    "fcntl",
+    "grp",
+    "idlelib",
+    "multiprocessing",
+    "nis",
+    "ossaudiodev",
+    "pwd",
+    "readline",
+    "resource",
+    "spwd",
+    "syslog",
+    "termios",
+    "tkinter",
+    "turtle",
+    "turtledemo",
+    "venv",
+)
+
+_ALLOWED_INTERNAL_ROOTS = frozenset({"studio", "roes", "tools"})
+
+
+def _is_type_checking_guard(test: ast.expr) -> bool:
+    if isinstance(test, ast.Name):
+        return test.id == "TYPE_CHECKING"
+    if isinstance(test, ast.Attribute):
+        return test.attr == "TYPE_CHECKING"
+    return False
+
+
+def _handler_catches_import_error(handler: ast.ExceptHandler) -> bool:
+    if handler.type is None:
+        return True
+    names: list[str] = []
+    if isinstance(handler.type, ast.Name):
+        names.append(handler.type.id)
+    elif isinstance(handler.type, ast.Tuple):
+        for elt in handler.type.elts:
+            if isinstance(elt, ast.Name):
+                names.append(elt.id)
+    return any(
+        n in ("ImportError", "ModuleNotFoundError", "Exception", "BaseException")
+        for n in names
+    )
+
+
+def _collect_unguarded_module_imports(
+    stmts: list[ast.stmt],
+    *,
+    filename: str,
+) -> list[tuple[str, int, str]]:
+    """Collect module-level imports (including control-flow blocks, excluding TYPE_CHECKING/ImportError tries)."""
+    found: list[tuple[str, int, str]] = []
+    for stmt in stmts:
+        if isinstance(stmt, ast.Import):
+            for alias in stmt.names:
+                found.append((filename, stmt.lineno, alias.name.split(".")[0]))
+        elif isinstance(stmt, ast.ImportFrom):
+            if stmt.level == 0 and stmt.module:
+                found.append((filename, stmt.lineno, stmt.module.split(".")[0]))
+        elif isinstance(stmt, ast.If):
+            if not _is_type_checking_guard(stmt.test):
+                found.extend(_collect_unguarded_module_imports(stmt.body, filename=filename))
+            found.extend(_collect_unguarded_module_imports(stmt.orelse, filename=filename))
+        elif isinstance(stmt, ast.With):
+            found.extend(_collect_unguarded_module_imports(stmt.body, filename=filename))
+        elif isinstance(stmt, ast.Try):
+            has_import_guard = any(_handler_catches_import_error(h) for h in stmt.handlers)
+            if not has_import_guard:
+                found.extend(_collect_unguarded_module_imports(stmt.body, filename=filename))
+            for h in stmt.handlers:
+                found.extend(_collect_unguarded_module_imports(h.body, filename=filename))
+            found.extend(_collect_unguarded_module_imports(stmt.orelse, filename=filename))
+            found.extend(_collect_unguarded_module_imports(stmt.finalbody, filename=filename))
+    return found
 
 
 def _http_call(
@@ -496,6 +585,7 @@ class WebRuntimeParityTests(unittest.TestCase):
             isolated_cwd = tmp / "isolated_run"
             isolated_cwd.mkdir()
             script = """
+import ast
 import base64
 import json
 from studio.web_runtime import WebStudioRuntime
@@ -547,8 +637,38 @@ print("ZIP_RUNTIME_OK")
             )
             self.assertIn("ZIP_RUNTIME_OK", proc.stdout)
 
-    def test_bundle_imports_and_boots_without_ssl_module(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="studio_no_ssl_") as tmpdir:
+    def test_bundle_ast_has_no_unguarded_pyodide_unvendored_imports(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="studio_ast_audit_") as tmpdir:
+            out_zip = Path(tmpdir) / "studio_pkg.zip"
+            build_web_bundle(output_zip=out_zip)
+
+            unvendored = set(PYODIDE_UNVENDORED_STDLIB)
+            bad_imports: list[tuple[str, int, str, str]] = []
+
+            with zipfile.ZipFile(out_zip, "r") as zf:
+                for name in sorted(zf.namelist()):
+                    if not name.endswith(".py"):
+                        continue
+                    tree = ast.parse(zf.read(name).decode("utf-8"), filename=name)
+                    for fname, lineno, root in _collect_unguarded_module_imports(
+                        tree.body, filename=name
+                    ):
+                        if root in unvendored:
+                            bad_imports.append((fname, lineno, root, "pyodide-unvendored"))
+                        elif (
+                            root not in sys.stdlib_module_names
+                            and root not in _ALLOWED_INTERNAL_ROOTS
+                        ):
+                            bad_imports.append((fname, lineno, root, "non-stdlib"))
+
+            self.assertEqual(
+                bad_imports,
+                [],
+                msg=f"Found unguarded Pyodide-incompatible or third-party top-level imports: {bad_imports}",
+            )
+
+    def test_bundle_imports_and_boots_without_pyodide_unvendored_modules(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="studio_pyodide_guard_") as tmpdir:
             tmp = Path(tmpdir)
             out_zip = tmp / "studio_pkg.zip"
             build_web_bundle(output_zip=out_zip)
@@ -556,16 +676,31 @@ print("ZIP_RUNTIME_OK")
             extracted_pkg = tmp / "extracted_pkg"
             with zipfile.ZipFile(out_zip, "r") as zf:
                 zf.extractall(extracted_pkg)
+                studio_modules = sorted(
+                    name[:-3].replace("/", ".")
+                    for name in zf.namelist()
+                    if name.startswith("studio/")
+                    and name.endswith(".py")
+                    and not name.endswith("/__init__.py")
+                )
 
             isolated_cwd = tmp / "isolated_run"
             isolated_cwd.mkdir()
             temp_profile = isolated_cwd / "profile"
             script = f"""
+import importlib
+import json
 import sys
-sys.modules["ssl"] = None
+
+for _mod in {list(PYODIDE_UNVENDORED_STDLIB)!r}:
+    sys.modules[_mod] = None
+
 sys.path = [{str(extracted_pkg)!r}] + [
     p for p in sys.path if p not in ("", {str(Path.cwd())!r})
 ]
+
+for _mod_name in {studio_modules!r}:
+    importlib.import_module(_mod_name)
 
 from studio.web_runtime import WebStudioRuntime
 
@@ -583,14 +718,68 @@ try:
         resp = rt.dispatch_api_request("GET", endpoint)
         assert resp["status"] == 200, (endpoint, resp)
         assert resp["json"] and resp["json"].get("ok") is True, (endpoint, resp)
+
+    init_res = rt.dispatch_api_request(
+        "POST",
+        "/api/workspace/init",
+        body=json.dumps({{"creator_id": "pyodide_tester", "pack_id": "guard_pack"}}),
+    )
+    assert init_res["status"] == 200 and init_res["json"]["ok"] is True, init_res
+
+    card_res = rt.dispatch_api_request(
+        "POST",
+        "/api/cards",
+        body=json.dumps({{
+            "pack": "pyodide_tester/guard_pack",
+            "card": {{
+                "name": "Pyodide Guard Knight",
+                "type": 0x11,
+                "atk": 1900,
+                "def": 1400,
+                "level": 4,
+                "race": 1,
+                "attribute": 16,
+            }},
+        }}),
+    )
+    assert card_res["status"] == 200 and card_res["json"]["ok"] is True, card_res
+    passcode = int(card_res["json"]["passcode"])
+
+    build_res = rt.dispatch_api_request(
+        "POST",
+        "/api/workspace/pyodide_tester/guard_pack/build",
+        body="{{}}",
+    )
+    assert build_res["status"] == 200 and build_res["json"]["ok"] is True, build_res
+
+    deck_res = rt.dispatch_api_request(
+        "POST",
+        "/api/decks",
+        body=json.dumps({{
+            "id": "guard_deck",
+            "name": "Guard Deck",
+            "main": [passcode, passcode, passcode],
+            "extra": [],
+            "side": [],
+        }}),
+    )
+    assert deck_res["status"] == 200 and deck_res["json"]["ok"] is True, deck_res
+
+    exp_res = rt.dispatch_api_request(
+        "POST",
+        "/api/profile/export",
+        query_string="format=raw",
+        body="{{}}",
+    )
+    assert exp_res["status"] == 200 and exp_res["content_type"] == "application/zip", exp_res
 finally:
     rt.close()
-print("NO_SSL_BOOT_OK")
+print("NO_UNVENDORED_STDLIB_OK")
 """
             proc = subprocess.run(
                 [sys.executable, "-c", script],
                 cwd=isolated_cwd,
-                env={"PATH": os.environ.get("PATH", "")},
+                env={"PATH": os.environ.get("PATH", ""), "HOME": str(isolated_cwd)},
                 capture_output=True,
                 text=True,
                 check=False,
@@ -598,9 +787,9 @@ print("NO_SSL_BOOT_OK")
             self.assertEqual(
                 proc.returncode,
                 0,
-                msg=f"Extracted no-ssl run failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}",
+                msg=f"Extracted Pyodide-guard run failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}",
             )
-            self.assertIn("NO_SSL_BOOT_OK", proc.stdout)
+            self.assertIn("NO_UNVENDORED_STDLIB_OK", proc.stdout)
 
 
 if __name__ == "__main__":
