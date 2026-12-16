@@ -25,7 +25,9 @@ OBJCPP_HARNESS_SOURCE = r"""
 
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <string>
+#include <unistd.h>
 
 static NSString* DescribeResponder(id resp) {
 	if(!resp)
@@ -48,6 +50,28 @@ static NSString* DescribeWindow(NSWindow* win) {
 }
 
 static NSTimeInterval g_startUptime = 0;
+static bool g_foregroundMode = false;
+static pid_t g_selfPid = 0;
+
+static bool VerifyDidNotStealFocus(const char* phase) {
+	if(g_foregroundMode) {
+		return true;
+	}
+	NSRunningApplication* front = [[NSWorkspace sharedWorkspace] frontmostApplication];
+	pid_t frontPid = front ? [front processIdentifier] : -1;
+	if([NSApp isActive] || frontPid == g_selfPid) {
+		std::fprintf(stderr,
+		             "[FAIL] Background test stole desktop focus during %s "
+		             "(isActive=%d frontmost=%s pid=%d selfPid=%d)\n",
+		             phase,
+		             (int)[NSApp isActive],
+		             front && [front localizedName] ? [[front localizedName] UTF8String] : "<nil>",
+		             (int)frontPid,
+		             (int)g_selfPid);
+		return false;
+	}
+	return true;
+}
 
 @interface TestAppDelegate : NSObject <NSApplicationDelegate>
 @end
@@ -234,8 +258,19 @@ static void TypeKeyCharacter(NSWindow* targetWindow,
 	              charactersIgnoringModifiers:chars
 	                                isARepeat:NO
 	                                  keyCode:keyCode];
-	[NSApp postEvent:down atStart:NO];
-	PumpForSeconds(0.03);
+	if(g_foregroundMode) {
+		[NSApp postEvent:down atStart:NO];
+		PumpForSeconds(0.03);
+	} else {
+		if((mods & NSEventModifierFlagCommand) != 0) {
+			if(![targetWindow performKeyEquivalent:down]) {
+				[targetWindow sendEvent:down];
+			}
+		} else {
+			[targetWindow sendEvent:down];
+		}
+		PumpForSeconds(0.03);
+	}
 
 	NSTimeInterval upTs = [[NSProcessInfo processInfo] systemUptime];
 	NSEvent* up = [NSEvent keyEventWithType:NSEventTypeKeyUp
@@ -248,7 +283,11 @@ static void TypeKeyCharacter(NSWindow* targetWindow,
 	            charactersIgnoringModifiers:chars
 	                              isARepeat:NO
 	                                keyCode:keyCode];
-	[NSApp postEvent:up atStart:NO];
+	if(g_foregroundMode) {
+		[NSApp postEvent:up atStart:NO];
+	} else {
+		[targetWindow sendEvent:up];
+	}
 	PumpForSeconds(0.03);
 	std::fprintf(stderr,
 	             "[DIAG +%.3fs] Typed '%s' (keyCode=%u)\n",
@@ -257,7 +296,7 @@ static void TypeKeyCharacter(NSWindow* targetWindow,
 	             (unsigned)keyCode);
 }
 
-static void PostMouseClick(NSWindow* targetWindow, NSPoint windowPoint) {
+static void PostMouseClick(NSWindow* targetWindow, NSPoint windowPoint, bool viaAppQueue = false) {
 	NSTimeInterval ts = [[NSProcessInfo processInfo] systemUptime];
 	NSInteger winNum = [targetWindow windowNumber];
 	NSEvent* down = [NSEvent mouseEventWithType:NSEventTypeLeftMouseDown
@@ -278,11 +317,19 @@ static void PostMouseClick(NSWindow* targetWindow, NSPoint windowPoint) {
 	                                eventNumber:2
 	                                 clickCount:1
 	                                   pressure:0.0];
-	[NSApp postEvent:down atStart:NO];
-	[NSApp postEvent:up atStart:NO];
+	if(g_foregroundMode || viaAppQueue) {
+		[NSApp postEvent:down atStart:NO];
+		[NSApp postEvent:up atStart:NO];
+	} else {
+		[targetWindow sendEvent:down];
+		[targetWindow sendEvent:up];
+	}
 }
 
 static void EnsureTestAppActive(const char* phase, NSWindow* targetWindow = nil) {
+	if(!g_foregroundMode) {
+		return;
+	}
 	if(![NSApp isActive] || (targetWindow && [NSApp keyWindow] != targetWindow)) {
 		NSRunningApplication* front = [[NSWorkspace sharedWorkspace] frontmostApplication];
 		std::fprintf(stderr,
@@ -331,6 +378,9 @@ int main(int argc, const char** argv) {
 	const std::string studioUrl = argv[1];
 
 	@autoreleasepool {
+		const char* fgEnv = std::getenv("EDOPRO_MACOS_WEBVIEW_FOREGROUND");
+		g_foregroundMode = (fgEnv && std::string(fgEnv) == "1");
+		g_selfPid = getpid();
 		g_startUptime = [[NSProcessInfo processInfo] systemUptime];
 		PrintSessionDiagnostics();
 
@@ -343,13 +393,19 @@ int main(int argc, const char** argv) {
 		[NSApplication sharedApplication];
 		TestAppDelegate* appDelegate = [[TestAppDelegate alloc] init];
 		[NSApp setDelegate:appDelegate];
-		BOOL regularOk = [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
-		std::fprintf(stderr, "[DIAG] setActivationPolicy(Regular) -> %d (current=%ld)\n",
-		             (int)regularOk, (long)[NSApp activationPolicy]);
-		if(!regularOk) {
-			BOOL accessoryOk = [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
-			std::fprintf(stderr, "[DIAG] Fallback setActivationPolicy(Accessory) -> %d (current=%ld)\n",
-			             (int)accessoryOk, (long)[NSApp activationPolicy]);
+		if(g_foregroundMode) {
+			BOOL regularOk = [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
+			std::fprintf(stderr, "[DIAG] setActivationPolicy(Regular) -> %d (current=%ld)\n",
+			             (int)regularOk, (long)[NSApp activationPolicy]);
+			if(!regularOk) {
+				BOOL accessoryOk = [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+				std::fprintf(stderr, "[DIAG] Fallback setActivationPolicy(Accessory) -> %d (current=%ld)\n",
+				             (int)accessoryOk, (long)[NSApp activationPolicy]);
+			}
+		} else {
+			BOOL prohibitedOk = [NSApp setActivationPolicy:NSApplicationActivationPolicyProhibited];
+			std::fprintf(stderr, "[DIAG] setActivationPolicy(Prohibited) -> %d (current=%ld)\n",
+			             (int)prohibitedOk, (long)[NSApp activationPolicy]);
 		}
 
 		TestHostWindow* hostWindow =
@@ -363,13 +419,22 @@ int main(int argc, const char** argv) {
 		[hostWindow setTitle:@"Mock EDOPro Host"];
 		[hostWindow setReleasedWhenClosed:NO];
 		[hostWindow setTrackEvents:NO];
+		if(!g_foregroundMode) {
+			[hostWindow setLevel:kCGDesktopWindowLevel];
+			[hostWindow setAlphaValue:0.0];
+			[hostWindow setCollectionBehavior:(NSWindowCollectionBehaviorIgnoresCycle | NSWindowCollectionBehaviorTransient)];
+		}
 
 		[NSApp finishLaunching];
+		if(g_foregroundMode) {
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
-		[NSApp activateIgnoringOtherApps:YES];
+			[NSApp activateIgnoringOtherApps:YES];
 #pragma clang diagnostic pop
-		[hostWindow makeKeyAndOrderFront:nil];
+			[hostWindow makeKeyAndOrderFront:nil];
+		} else {
+			[hostWindow orderBack:nil];
+		}
 		// Mirror CIrrDeviceOSX clearing firstResponder before Studio opens.
 		[hostWindow makeFirstResponder:nil];
 		PumpForSeconds(0.2);
@@ -401,6 +466,11 @@ int main(int argc, const char** argv) {
 
 			if(!studioWindow) {
 				studioWindow = FindStudioChildWindow(hostWindow);
+				if(studioWindow && !g_foregroundMode) {
+					[studioWindow setAlphaValue:0.0];
+					[studioWindow setLevel:kCGDesktopWindowLevel];
+					[hostWindow orderBack:nil];
+				}
 			}
 			if(studioWindow && !webView) {
 				webView = FindWKWebView([studioWindow contentView]);
@@ -461,51 +531,61 @@ int main(int argc, const char** argv) {
 
 		std::fprintf(stderr, "[DIAG] Found Studio input: %s\n", [[inputInfo description] UTF8String]);
 
-		// Re-activate if macOS desktop focus switched away during launch, then verify keyWindow ownership.
-		if(![NSApp isActive]) {
-			EnsureTestAppActive("keyWindow check", studioWindow);
-			[studioWindow makeKeyAndOrderFront:nil];
-			PumpForSeconds(0.1);
+		// Verify responder ownership (and keyWindow ownership in foreground mode / non-activation in background mode).
+		NSResponder* fr = [studioWindow firstResponder];
+		BOOL webViewResponder =
+		    fr != nil &&
+		    (fr == webView ||
+		     ([fr isKindOfClass:[NSView class]] && [(NSView*)fr isDescendantOf:webView]));
+		if(!webViewResponder) {
+			std::fprintf(stderr,
+			             "[FAIL] StudioHostWindow firstResponder is NOT WKWebView: %s\n",
+			             [DescribeResponder(fr) UTF8String]);
+			return 17;
 		}
-		if(![NSApp isActive]) {
-			NSResponder* fr = [studioWindow firstResponder];
-			BOOL webViewResponder =
-			    fr != nil &&
-			    (fr == webView ||
-			     ([fr isKindOfClass:[NSView class]] && [(NSView*)fr isDescendantOf:webView]));
-			if(!webViewResponder) {
+		if(g_foregroundMode) {
+			if(![NSApp isActive]) {
+				EnsureTestAppActive("keyWindow check", studioWindow);
+				[studioWindow makeKeyAndOrderFront:nil];
+				PumpForSeconds(0.1);
+			}
+			if(![NSApp isActive]) {
+				ygo::StudioWebView::Close();
+				PumpForSeconds(0.2);
+				if(ygo::StudioWebView::IsOpen()) {
+					std::fprintf(stderr, "[FAIL] StudioWebView::IsOpen() still true after Close()\n");
+					return 23;
+				}
+				if([[hostWindow childWindows] count] != 0) {
+					std::fprintf(stderr, "[FAIL] hostWindow still has %lu childWindows after Close()\n",
+					             (unsigned long)[[hostWindow childWindows] count]);
+					return 24;
+				}
+				if(![hostWindow isVisible]) {
+					std::fprintf(stderr, "[FAIL] hostWindow is not visible after Close()\n");
+					return 25;
+				}
 				std::fprintf(stderr,
-				             "[FAIL] StudioHostWindow firstResponder is NOT WKWebView in non-interactive session: %s\n",
-				             [DescribeResponder(fr) UTF8String]);
+				             "[SKIP_INTERACTIVE] macOS WindowServer refused app activation (screen locked / loginwindow); "
+				             "non-interactive WKWebView host checks passed.\n");
+				return 42;
+			}
+			if([NSApp keyWindow] != studioWindow) {
+				std::fprintf(stderr,
+				             "[FAIL] [NSApp keyWindow] is NOT StudioHostWindow! keyWindow=%s studioWindow=%s hostWindow=%s\n",
+				             [DescribeWindow([NSApp keyWindow]) UTF8String],
+				             [DescribeWindow(studioWindow) UTF8String],
+				             [DescribeWindow(hostWindow) UTF8String]);
 				return 17;
 			}
-			ygo::StudioWebView::Close();
-			PumpForSeconds(0.2);
-			if(ygo::StudioWebView::IsOpen()) {
-				std::fprintf(stderr, "[FAIL] StudioWebView::IsOpen() still true after Close()\n");
-				return 23;
+		} else {
+			if(![studioWindow isVisible]) {
+				std::fprintf(stderr, "[FAIL] StudioHostWindow is NOT visible after Open()\n");
+				return 17;
 			}
-			if([[hostWindow childWindows] count] != 0) {
-				std::fprintf(stderr, "[FAIL] hostWindow still has %lu childWindows after Close()\n",
-				             (unsigned long)[[hostWindow childWindows] count]);
-				return 24;
+			if(!VerifyDidNotStealFocus("after Open")) {
+				return 27;
 			}
-			if(![hostWindow isVisible]) {
-				std::fprintf(stderr, "[FAIL] hostWindow is not visible after Close()\n");
-				return 25;
-			}
-			std::fprintf(stderr,
-			             "[SKIP_INTERACTIVE] macOS WindowServer refused app activation (screen locked / loginwindow); "
-			             "non-interactive WKWebView host checks passed.\n");
-			return 42;
-		}
-		if([NSApp keyWindow] != studioWindow) {
-			std::fprintf(stderr,
-			             "[FAIL] [NSApp keyWindow] is NOT StudioHostWindow! keyWindow=%s studioWindow=%s hostWindow=%s\n",
-			             [DescribeWindow([NSApp keyWindow]) UTF8String],
-			             [DescribeWindow(studioWindow) UTF8String],
-			             [DescribeWindow(hostWindow) UTF8String]);
-			return 17;
 		}
 
 		// Navigate to Card Creator & Publish tab via a real mouse click on its sidebar button.
@@ -696,9 +776,10 @@ int main(int argc, const char** argv) {
 			return 19;
 		}
 
-		// Test Cmd+V paste via performKeyEquivalent: / paste:
+		// Test Cmd+V paste via performKeyEquivalent: / paste: and restore user's clipboard
 		EnsureTestAppActive("Cmd+V paste", studioWindow);
 		NSPasteboard* pb = [NSPasteboard generalPasteboard];
+		NSString* savedClipboard = [pb stringForType:NSPasteboardTypeString];
 		[pb clearContents];
 		[pb setString:@"xyz" forType:NSPasteboardTypeString];
 		std::fprintf(stderr, "[DIAG] Before Cmd+V: isActive=%d keyWindow=%s firstResponder=%s pasteboard='%s'\n",
@@ -718,6 +799,10 @@ int main(int argc, const char** argv) {
 		     "})()",
 		    2.0,
 		    &pasteErr);
+		[pb clearContents];
+		if(savedClipboard) {
+			[pb setString:savedClipboard forType:NSPasteboardTypeString];
+		}
 		std::fprintf(stderr, "[DIAG] Input state after Cmd+V 'xyz': %s err=%s isActive=%d keyWindow=%s\n",
 		             pastedState ? [[pastedState description] UTF8String] : "<nil>",
 		             pasteErr ? [[pasteErr localizedDescription] UTF8String] : "<none>",
@@ -739,8 +824,15 @@ int main(int argc, const char** argv) {
 		// Dispatch a real mouse click inside [studioWindow frame] and verify zero events leak to hostWindow.
 		NSRect studioBounds = [[studioWindow contentView] bounds];
 		NSPoint centerInStudio = NSMakePoint(studioBounds.size.width * 0.5, studioBounds.size.height * 0.5);
-		PostMouseClick(studioWindow, centerInStudio);
-		PumpForSeconds(0.2);
+		PostMouseClick(studioWindow, centerInStudio, false);
+		PumpForSeconds(0.1);
+		if(!g_foregroundMode) {
+			PostMouseClick(studioWindow, centerInStudio, true);
+			PumpForSeconds(0.15);
+		}
+		if(!VerifyDidNotStealFocus("after click isolation")) {
+			return 27;
+		}
 
 		std::fprintf(stderr,
 		             "[DIAG] Host leak counters: mouseDown=%ld rightMouseDown=%ld mouseUp=%ld keyDown=%ld keyUp=%ld sendMouse=%ld sendKey=%ld\n",
@@ -801,10 +893,20 @@ int main(int argc, const char** argv) {
 			std::fprintf(stderr, "[FAIL] hostWindow is not visible after Close()\n");
 			return 25;
 		}
-		if([NSApp keyWindow] != hostWindow) {
-			std::fprintf(stderr, "[FAIL] hostWindow did not regain keyWindow after Close()! keyWindow=%s\n",
-			             [DescribeWindow([NSApp keyWindow]) UTF8String]);
-			return 26;
+		if(g_foregroundMode) {
+			if([NSApp keyWindow] != hostWindow) {
+				std::fprintf(stderr, "[FAIL] hostWindow did not regain keyWindow after Close()! keyWindow=%s\n",
+				             [DescribeWindow([NSApp keyWindow]) UTF8String]);
+				return 26;
+			}
+		} else {
+			if([studioWindow isVisible]) {
+				std::fprintf(stderr, "[FAIL] studioWindow is still visible after Close()\n");
+				return 26;
+			}
+			if(!VerifyDidNotStealFocus("after Close")) {
+				return 27;
+			}
 		}
 
 		std::fprintf(stdout, "[PASS] All native macOS WKWebView host, input, Cmd+V paste, and click-isolation checks passed.\n");

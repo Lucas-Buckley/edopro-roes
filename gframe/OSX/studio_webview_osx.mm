@@ -82,7 +82,8 @@ NSString* ToNSString(const std::string& str) {
 		if([chars isEqualToString:@"z"])
 			action = @selector(redo:);
 	}
-	if(action && [NSApp sendAction:action to:nil from:self])
+	if(action && ([NSApp sendAction:action to:[self firstResponder] from:self] ||
+	              [NSApp sendAction:action to:nil from:self]))
 		return YES;
 	return NO;
 }
