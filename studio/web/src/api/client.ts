@@ -1,3 +1,20 @@
+import { getStudioTransport } from "./transport";
+
+export {
+  ApiError,
+  ApiRequestError,
+  HttpTransport,
+  getStudioTransport,
+  setStudioTransport,
+  getStudioCapabilities,
+  isWebMode,
+} from "./transport";
+export type {
+  StudioRuntimeMode,
+  StudioCapabilities,
+  StudioTransport,
+} from "./transport";
+
 export type ConflictPolicy =
   | "auto_remap"
   | "prefer_existing"
@@ -123,6 +140,9 @@ export interface StudioSettings {
   github_app_client_id: string;
   p2p_tunnel_mode?: P2PTunnelMode;
   p2p_relay_urls?: string[];
+  edgeProxyUrl?: string;
+  webRelayUrl?: string;
+  officialArtCdnTemplate?: string;
 }
 
 export interface FollowedCreatorEntry {
@@ -150,6 +170,9 @@ export interface SettingsPatch {
   github_app_client_id?: string;
   p2p_tunnel_mode?: P2PTunnelMode;
   p2p_relay_urls?: string[] | string;
+  edgeProxyUrl?: string;
+  webRelayUrl?: string;
+  officialArtCdnTemplate?: string;
 }
 
 export interface CatalogPackItem {
@@ -601,6 +624,14 @@ export interface RoomRequiredPack {
   public_key: string;
 }
 
+export interface WebCrossplayStatus {
+  enabled: boolean;
+  status: string;
+  room_id: string | null;
+  relay_url: string | null;
+  error: string | null;
+}
+
 export interface DecodedRoomPayload {
   host: string;
   port: number;
@@ -611,6 +642,10 @@ export interface DecodedRoomPayload {
   transport_hint: string;
   required_packs: RoomRequiredPack[];
   p2p_ticket?: string;
+  web_relay?: {
+    relay_url: string;
+    room_id: string;
+  };
 }
 
 export interface RoomStatusResponse {
@@ -638,6 +673,7 @@ export interface RoomStatusResponse {
     error: string | null;
     backend: string;
   };
+  web_crossplay?: WebCrossplayStatus;
   join_tunnel?: P2PJoinTunnelStatus;
   guidance_note: string | null;
   room_info: DecodedRoomPayload | null;
@@ -659,6 +695,12 @@ export interface HostRoomRequest {
   use_quick_tunnel?: boolean;
   use_p2p_tunnel?: boolean | null;
   p2p_no_default_relay?: boolean;
+  use_web_relay?: boolean;
+  web_relay_url?: string;
+  web_room_id?: string;
+  edgeProxyUrl?: string;
+  webRelayUrl?: string;
+  officialArtCdnTemplate?: string;
 }
 
 export interface BlockDescriptor {
@@ -757,136 +799,269 @@ export interface PublishPatResponse {
   token_store: string;
 }
 
-export class ApiError extends Error {
-  status: number;
-  error: string;
-  details: Record<string, unknown>;
+// ---------------------------------------------------------------------------
+// Portable Profile Bundle (.edopro-profile.zip)
+// ---------------------------------------------------------------------------
 
-  constructor(
-    status: number,
-    error: string,
-    message: string,
-    details: Record<string, unknown> = {}
-  ) {
-    super(message);
-    this.name = "ApiError";
-    this.status = status;
-    this.error = error;
-    this.details = details;
-  }
+export interface ProfileBundleCreatorIdentity {
+  creator_id: string;
+  verified: boolean;
+  local_draft_creator_id: string;
+  key_creator_ids: string[];
+  public_keys: Record<string, string>;
 }
 
-let cachedToken: string | null = null;
-let bootstrapPromise: Promise<string> | null = null;
-
-function readMetaToken(): string | null {
-  if (typeof document === "undefined") return null;
-  const meta = document.querySelector('meta[name="studio-token"]');
-  const content = meta?.getAttribute("content")?.trim();
-  if (content && !content.startsWith("__")) {
-    return content;
-  }
-  return null;
+export interface ProfileBundleWorkspaceMeta {
+  dir_name: string;
+  card_count: number;
+  pack_key?: string;
+  creator_id?: string;
+  pack_id?: string;
+  display_name?: string;
+  pack_version?: string;
 }
 
-async function resolveStudioToken(forceRefresh = false): Promise<string> {
-  if (!forceRefresh) {
-    if (cachedToken) return cachedToken;
-    const fromMeta = readMetaToken();
-    if (fromMeta) {
-      cachedToken = fromMeta;
-      return fromMeta;
-    }
-  }
+export interface ProfileBundleManifest {
+  version: number;
+  created_at: string;
+  creator_identity: ProfileBundleCreatorIdentity;
+  includes_keys: boolean;
+  keys_encrypted: boolean;
+  includes_auth_token: boolean;
+  workspaces: ProfileBundleWorkspaceMeta[];
+  subscribed_packs: number;
+  friends_count: number;
+  trusted_creators_count: number;
+  decks_count: number;
+  replays_count: number;
+  source_deck_dir: string;
+  source_replay_dir: string;
+  file_sha256: Record<string, string>;
+}
 
-  if (!bootstrapPromise || forceRefresh) {
-    bootstrapPromise = fetch("/api/bootstrap", {
-      method: "GET",
-      headers: { Accept: "application/json" },
-    })
-      .then(async (res) => {
-        if (!res.ok) {
-          throw new ApiError(
-            res.status,
-            "bootstrap_failed",
-            `Failed to bootstrap Studio session (${res.status})`
-          );
-        }
-        const data = (await res.json()) as BootstrapInfo;
-        if (!data.token) {
-          throw new ApiError(
-            500,
-            "missing_token",
-            "Server bootstrap did not return a session token"
-          );
-        }
-        cachedToken = data.token;
-        return data.token;
-      })
-      .finally(() => {
-        bootstrapPromise = null;
-      });
-  }
+export interface ExportProfileBundleOptions {
+  include_keys?: boolean;
+  include_workspaces?: boolean;
+  include_decks?: boolean;
+  include_replays?: boolean;
+  passphrase?: string;
+}
 
-  return bootstrapPromise;
+export interface ExportProfileBundleResponse {
+  ok: boolean;
+  filename: string;
+  manifest: ProfileBundleManifest;
+  size_bytes: number;
+  bundle_b64?: string;
+  output_path?: string;
+}
+
+export interface PreviewProfileBundleRequest {
+  bundle_b64: string;
+  passphrase?: string;
+}
+
+export interface PreviewProfileBundleResponse {
+  ok: boolean;
+  valid: boolean;
+  version: number;
+  created_at: string | null;
+  creator_identity: ProfileBundleCreatorIdentity | null;
+  includes_keys: boolean;
+  keys_encrypted: boolean;
+  passphrase_required: boolean;
+  passphrase_valid: boolean | null;
+  key_creator_ids: string[];
+  includes_auth_token: boolean;
+  workspaces: ProfileBundleWorkspaceMeta[];
+  subscribed_packs: number;
+  friends_count: number;
+  trusted_creators_count: number;
+  decks_count: number;
+  replays_count: number;
+  file_count: number;
+  manifest: ProfileBundleManifest;
+}
+
+export interface ImportProfileBundleRequest {
+  bundle_b64: string;
+  mode: "merge" | "replace";
+  passphrase?: string;
+  overwrite_existing_keys?: boolean;
+}
+
+export interface ImportProfileBundleResponse {
+  ok: boolean;
+  mode: "merge" | "replace";
+  profile: string;
+  manifest: ProfileBundleManifest;
+  keys_installed: string[];
+  keys_skipped: string[];
+  workspaces_imported: string[];
+  decks_imported: string[];
+  replays_imported: string[];
+  decks_dir: string;
+  replays_dir: string;
+  files_written?: number;
+  backup_taken: boolean;
+}
+
+// ---------------------------------------------------------------------------
+// Decks & .ydk
+// ---------------------------------------------------------------------------
+
+export interface DeckSummary {
+  id: string;
+  name: string;
+  main_count: number;
+  extra_count: number;
+  side_count: number;
+  has_custom_cards: boolean;
+  custom_pack_ids: string[];
+  updated_at: string;
+  source_dir: "decks" | "deck" | string;
+}
+
+export interface DeckCustomPackInfo {
+  pack_key: string;
+  creator_id?: string;
+  pack_id?: string;
+  source_url?: string;
+  compat_sha256?: string;
+  public_key?: string;
+  origin?: string;
+  passcodes: number[];
+}
+
+export interface DeckCardMetadata {
+  passcode: number;
+  ot?: number;
+  alias?: number;
+  setcode?: number;
+  type: number;
+  atk: number;
+  def: number;
+  level: number;
+  lscale?: number | null;
+  rscale?: number | null;
+  race: number;
+  attribute: number;
+  category?: number;
+  name: string;
+  desc: string;
+  effect_text: string;
+  is_custom: boolean;
+  source: "official" | "installed_pack" | "workspace" | "registry" | string;
+  pack_key: string | null;
+  creator_id: string | null;
+  pack_id: string | null;
+  art_url: string | null;
+}
+
+export interface DeckDetail {
+  id: string;
+  name: string;
+  main: number[];
+  extra: number[];
+  side: number[];
+  main_count: number;
+  extra_count: number;
+  side_count: number;
+  ydk_text: string;
+  warnings: string[];
+  has_custom_cards: boolean;
+  custom_pack_ids: string[];
+  custom_packs: DeckCustomPackInfo[];
+  cards: Record<string, DeckCardMetadata>;
+  updated_at: string;
+  source_dir: "decks" | "deck" | string;
+}
+
+export interface DeckListResponse {
+  ok: boolean;
+  count: number;
+  decks: DeckSummary[];
+}
+
+export interface DeckDetailResponse {
+  ok: boolean;
+  deck: DeckDetail;
+}
+
+export interface SaveDeckRequest {
+  id: string;
+  main: number[];
+  extra: number[];
+  side: number[];
+  name?: string;
+}
+
+export interface ImportYdkRequest {
+  id: string;
+  ydk_text: string;
+}
+
+export interface ExportYdkResponse {
+  ok: boolean;
+  id: string;
+  ydk: string;
+}
+
+export interface DeleteDeckResponse {
+  ok: boolean;
+  deleted: boolean;
+  id: string;
+  removed_paths: string[];
+}
+
+// ---------------------------------------------------------------------------
+// Companion & Cross-Play
+// ---------------------------------------------------------------------------
+
+export interface CompanionStatusResponse {
+  ok: boolean;
+  enabled: boolean;
+  paired?: boolean;
+  pairing_code?: string | null;
+  pairing_url?: string | null;
+  token?: string | null;
+  token_preview?: string | null;
+  bridge_url?: string | null;
+  device_name?: string | null;
+  created_at?: string | null;
+  expires_at?: string | null;
+  last_seen_at?: string | null;
+  [key: string]: unknown;
+}
+
+export interface CompanionRevokeResponse {
+  ok: boolean;
+  enabled?: boolean;
+  revoked?: boolean;
+  [key: string]: unknown;
+}
+
+export interface JoinCrossplayRoomRequest {
+  room_code: string;
+}
+
+export interface JoinCrossplayRoomResponse {
+  ok: boolean;
+  host: string;
+  port: number;
+  listen: string;
+  relay_url: string;
+  room_id: string;
+  room_info?: DecodedRoomPayload;
+  [key: string]: unknown;
 }
 
 async function requestJson<T>(
   method: "GET" | "POST" | "PUT" | "PATCH" | "DELETE",
   path: string,
-  body?: unknown,
-  retryAuth = true
+  body?: unknown
 ): Promise<T> {
-  const isMutation = method !== "GET";
-  const headers: Record<string, string> = {
-    Accept: "application/json",
-  };
-
-  if (isMutation) {
-    const token = await resolveStudioToken(false);
-    headers["X-Studio-Token"] = token;
-    if (body !== undefined) {
-      headers["Content-Type"] = "application/json";
-    }
-  }
-
-  const res = await fetch(path, {
-    method,
-    headers,
-    body: body !== undefined && isMutation ? JSON.stringify(body) : undefined,
-  });
-
-  const text = await res.text();
-  let parsed: Record<string, unknown> = {};
-  if (text.trim()) {
-    try {
-      parsed = JSON.parse(text) as Record<string, unknown>;
-    } catch {
-      parsed = { message: text };
-    }
-  }
-
-  if (
-    res.status === 403 &&
-    isMutation &&
-    retryAuth &&
-    parsed.error === "missing_or_invalid_studio_token"
-  ) {
-    await resolveStudioToken(true);
-    return requestJson<T>(method, path, body, false);
-  }
-
-  if (!res.ok) {
-    const errCode =
-      typeof parsed.error === "string" ? parsed.error : `http_${res.status}`;
-    const errMsg =
-      typeof parsed.message === "string"
-        ? parsed.message
-        : `Request failed with HTTP ${res.status}`;
-    throw new ApiError(res.status, errCode, errMsg, parsed);
-  }
-
-  return parsed as T;
+  return getStudioTransport().request<T>(method, path, body);
 }
 
 function buildQuery(params: Record<string, string | boolean | number | undefined>): string {
@@ -910,9 +1085,11 @@ export function getArtPreviewUrl(
       ? `${passcodeOrFilename}.png`
       : passcodeOrFilename;
   const cleanPack = packRef.replace(/^\/+|\/+$/g, "");
-  return `/api/art/preview/${encodeURIComponent(cleanPack)}/${encodeURIComponent(
+  const endpoint = `/api/art/preview/${encodeURIComponent(cleanPack)}/${encodeURIComponent(
     filename
   )}?fallback=${fallback ? "1" : "0"}`;
+  const resolved = getStudioTransport().getArtUrl(endpoint);
+  return typeof resolved === "string" ? resolved : endpoint;
 }
 
 export const studioApi = {
@@ -1499,5 +1676,71 @@ export const studioApi = {
       "POST",
       "/api/publish/vault-invite",
       req
+    ),
+
+  // Portable Profile Bundle
+  exportProfileBundle: (opts?: ExportProfileBundleOptions) =>
+    requestJson<ExportProfileBundleResponse>(
+      "POST",
+      "/api/profile/export",
+      opts ?? {}
+    ),
+
+  previewProfileBundle: (payload: PreviewProfileBundleRequest) =>
+    requestJson<PreviewProfileBundleResponse>(
+      "POST",
+      "/api/profile/preview",
+      payload
+    ),
+
+  importProfileBundle: (payload: ImportProfileBundleRequest) =>
+    requestJson<ImportProfileBundleResponse>(
+      "POST",
+      "/api/profile/import",
+      payload
+    ),
+
+  // Decks & .ydk
+  listDecks: () => requestJson<DeckListResponse>("GET", "/api/decks"),
+
+  getDeck: (deckId: string) =>
+    requestJson<DeckDetailResponse>(
+      "GET",
+      `/api/decks/${encodeURIComponent(deckId)}`
+    ),
+
+  saveDeck: (payload: SaveDeckRequest) =>
+    requestJson<DeckDetailResponse>("POST", "/api/decks", payload),
+
+  importYdk: (payload: ImportYdkRequest) =>
+    requestJson<DeckDetailResponse>("POST", "/api/decks/import-ydk", payload),
+
+  exportYdk: (deckId: string) =>
+    requestJson<ExportYdkResponse>(
+      "GET",
+      `/api/decks/${encodeURIComponent(deckId)}/ydk?format=json`
+    ),
+
+  deleteDeck: (deckId: string) =>
+    requestJson<DeleteDeckResponse>(
+      "DELETE",
+      `/api/decks/${encodeURIComponent(deckId)}`
+    ),
+
+  // Companion & Cross-Play
+  getCompanionStatus: () =>
+    requestJson<CompanionStatusResponse>("GET", "/api/companion/status"),
+
+  enableCompanionPairing: () =>
+    requestJson<CompanionStatusResponse>("POST", "/api/companion/enable", {}),
+
+  revokeCompanionPairing: () =>
+    requestJson<CompanionRevokeResponse>("POST", "/api/companion/revoke", {}),
+
+  joinCrossplayRoom: (payload: JoinCrossplayRoomRequest) =>
+    requestJson<JoinCrossplayRoomResponse>(
+      "POST",
+      "/api/room/join-crossplay",
+      payload
     ),
 };

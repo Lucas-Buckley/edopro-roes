@@ -885,3 +885,173 @@ textarea {
     padding: 18px 16px 40px;
   }
 }
+
+/* Web Mode Bootloader & Status Bar */
+.web-boot-panel {
+  background: var(--bg-panel);
+  border: 1px solid var(--accent-cyan-border);
+  border-radius: var(--radius-lg);
+  padding: 20px 22px;
+  margin-bottom: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.web-boot-panel.is-error {
+  border-color: var(--accent-rose-border);
+  background: linear-gradient(180deg, rgba(244, 63, 94, 0.08), var(--bg-panel));
+}
+
+.web-boot-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.web-boot-title-row {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.web-boot-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.web-boot-stage-badge {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 9px;
+  border-radius: 999px;
+  background: var(--accent-cyan-dim);
+  border: 1px solid var(--accent-cyan-border);
+  color: var(--accent-cyan);
+}
+
+.web-boot-stage-badge.is-error {
+  background: var(--accent-rose-dim);
+  border-color: var(--accent-rose-border);
+  color: var(--accent-rose);
+}
+
+.web-boot-pct {
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.web-boot-progress-track {
+  width: 100%;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--bg-input);
+  border: 1px solid var(--border-subtle);
+  overflow: hidden;
+}
+
+.web-boot-progress-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, var(--accent-cyan), var(--accent-emerald));
+  transition: width 180ms ease;
+}
+
+.web-boot-message {
+  margin: 0;
+  font-size: 13px;
+  color: var(--text-secondary);
+  word-break: break-word;
+}
+
+.web-boot-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.web-mode-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 14px;
+  padding: 7px 12px;
+  border-radius: var(--radius-md);
+  background: rgba(18, 24, 38, 0.8);
+  border: 1px solid var(--border-subtle);
+}
+
+.web-mode-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--accent-cyan);
+}
+
+.web-mode-badges {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.web-mode-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-secondary);
+}
+
+.web-mode-chip.is-emerald {
+  background: var(--accent-emerald-dim);
+  border-color: var(--accent-emerald-border);
+  color: var(--accent-emerald);
+}
+
+.web-mode-chip.is-cyan {
+  background: var(--accent-cyan-dim);
+  border-color: var(--accent-cyan-border);
+  color: var(--accent-cyan);
+}
+
+/* Portable Profile Migration & Companion Cards */
+.migration-subcard {
+  padding: 14px;
+  border-radius: var(--radius-md);
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.migration-subcard-title {
+  margin: 0;
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.migration-checkbox-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px 16px;
+}

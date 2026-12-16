@@ -7,6 +7,8 @@ import json
 import os
 import sqlite3
 import threading
+import urllib.error
+from collections.abc import Sequence
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -16,6 +18,7 @@ from studio.compiler.graph_model import VisualCardProgram
 from studio.compiler.lua_codegen import compile_program_to_lua
 from studio.compiler.lua_parser import parse_lua_to_program
 from studio.compiler.psct_translator import blocks_to_psct
+from studio.core.http_client import http_get_text, is_web_runtime
 from studio.core.paths import (
     DEFAULT_PROFILE,
     LOCAL_WORKSPACE_REL,
@@ -93,6 +96,20 @@ _SCRIPT_CACHE_LOCK = threading.Lock()
 _SCRIPT_CACHE_KEY: tuple[tuple[str, int], ...] | None = None
 _SCRIPT_CACHE_INDEX: dict[int, Path] = {}
 
+OFFICIAL_ART_CDN_TEMPLATE = "https://images.ygoprodeck.com/images/cards_small/{code}.jpg"
+OFFICIAL_ART_FULL_CDN_TEMPLATE = "https://images.ygoprodeck.com/images/cards/{code}.jpg"
+OFFICIAL_SCRIPT_RAW_BASE = (
+    "https://raw.githubusercontent.com/ProjectIgnis/CardScripts/master/official/"
+)
+
+_UNSET: Any = object()
+_WEB_ASSETS_LOCK = threading.RLock()
+_WEB_ASSET_CDB_PATH: Path | None = None
+_WEB_ASSET_SCRIPTS_DIRS: tuple[Path, ...] | None = None
+_WEB_ASSET_SCRIPT_RAW_BASE: str | None = None
+_WEB_ASSET_ART_CDN_TEMPLATE: str | None = None
+_WEB_ASSET_ART_FULL_CDN_TEMPLATE: str | None = None
+
 _ART_SUFFIXES = (".png", ".jpg", ".jpeg")
 _NESTED_STEP_LIST_KEYS = (
     "then_steps",
@@ -113,19 +130,158 @@ def _resolve_profile(profile_root: Path | str | None) -> Path:
     return ensure_safe_profile(DEFAULT_PROFILE)
 
 
+def _parse_script_dirs_value(raw: str | Path | Sequence[str | Path]) -> list[Path]:
+    if isinstance(raw, Path):
+        return [raw.expanduser().resolve()]
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            return []
+        cand = Path(text).expanduser()
+        if cand.is_dir() or os.pathsep not in text:
+            return [cand.resolve()]
+        return [
+            Path(part.strip()).expanduser().resolve()
+            for part in text.split(os.pathsep)
+            if part.strip()
+        ]
+    out: list[Path] = []
+    for part in raw:
+        text = str(part).strip()
+        if text:
+            out.append(Path(text).expanduser().resolve())
+    return out
+
+
+def _invalidate_script_cache() -> None:
+    global _SCRIPT_CACHE_KEY
+    with _SCRIPT_CACHE_LOCK:
+        _SCRIPT_CACHE_KEY = None
+
+
+def set_official_web_assets(
+    cdb_path: str | Path | None = _UNSET,
+    scripts_dir: str | Path | Sequence[str | Path] | None = _UNSET,
+    script_raw_base: str | None = _UNSET,
+    art_cdn_template: str | None = _UNSET,
+    art_full_cdn_template: str | None = _UNSET,
+) -> dict[str, Any]:
+    """Configure or clear runtime overrides for official web assets (CDB, scripts, CDN templates)."""
+    global _WEB_ASSET_CDB_PATH
+    global _WEB_ASSET_SCRIPTS_DIRS
+    global _WEB_ASSET_SCRIPT_RAW_BASE
+    global _WEB_ASSET_ART_CDN_TEMPLATE
+    global _WEB_ASSET_ART_FULL_CDN_TEMPLATE
+
+    with _WEB_ASSETS_LOCK:
+        if cdb_path is not _UNSET:
+            if cdb_path is None or (isinstance(cdb_path, str) and not cdb_path.strip()):
+                _WEB_ASSET_CDB_PATH = None
+            else:
+                _WEB_ASSET_CDB_PATH = Path(cdb_path).expanduser().resolve()
+
+        if scripts_dir is not _UNSET:
+            if scripts_dir is None or (isinstance(scripts_dir, str) and not scripts_dir.strip()):
+                _WEB_ASSET_SCRIPTS_DIRS = None
+            else:
+                parsed = _parse_script_dirs_value(scripts_dir)
+                _WEB_ASSET_SCRIPTS_DIRS = tuple(parsed) if parsed else None
+
+        if script_raw_base is not _UNSET:
+            text = str(script_raw_base).strip() if script_raw_base is not None else ""
+            _WEB_ASSET_SCRIPT_RAW_BASE = text or None
+
+        if art_cdn_template is not _UNSET:
+            text = str(art_cdn_template).strip() if art_cdn_template is not None else ""
+            _WEB_ASSET_ART_CDN_TEMPLATE = text or None
+
+        if art_full_cdn_template is not _UNSET:
+            text = str(art_full_cdn_template).strip() if art_full_cdn_template is not None else ""
+            _WEB_ASSET_ART_FULL_CDN_TEMPLATE = text or None
+
+    _invalidate_script_cache()
+    return get_official_web_assets()
+
+
+def reset_official_web_assets() -> dict[str, Any]:
+    """Clear all programmatic official web asset overrides."""
+    return set_official_web_assets(
+        cdb_path=None,
+        scripts_dir=None,
+        script_raw_base=None,
+        art_cdn_template=None,
+        art_full_cdn_template=None,
+    )
+
+
+def _get_script_raw_base() -> str:
+    with _WEB_ASSETS_LOCK:
+        override = _WEB_ASSET_SCRIPT_RAW_BASE
+    if override:
+        return override.rstrip("/") + "/"
+    env_base = os.environ.get("EDOPRO_OFFICIAL_RAW_BASE", "").strip()
+    if env_base:
+        return env_base.rstrip("/") + "/"
+    return OFFICIAL_SCRIPT_RAW_BASE
+
+
+def _get_art_cdn_templates() -> tuple[str, str]:
+    with _WEB_ASSETS_LOCK:
+        art_tmpl = _WEB_ASSET_ART_CDN_TEMPLATE
+        art_full_tmpl = _WEB_ASSET_ART_FULL_CDN_TEMPLATE
+    if not art_tmpl:
+        art_tmpl = (
+            os.environ.get("EDOPRO_OFFICIAL_ART_CDN_TEMPLATE", "").strip()
+            or OFFICIAL_ART_CDN_TEMPLATE
+        )
+    if not art_full_tmpl:
+        art_full_tmpl = (
+            os.environ.get("EDOPRO_OFFICIAL_ART_FULL_CDN_TEMPLATE", "").strip()
+            or OFFICIAL_ART_FULL_CDN_TEMPLATE
+        )
+    return art_tmpl, art_full_tmpl
+
+
+def get_official_web_assets() -> dict[str, Any]:
+    """Return the effective official web asset configuration."""
+    with _WEB_ASSETS_LOCK:
+        override_cdb = _WEB_ASSET_CDB_PATH
+        override_dirs = _WEB_ASSET_SCRIPTS_DIRS
+    art_tmpl, art_full_tmpl = _get_art_cdn_templates()
+    return {
+        "cdb_path": str(override_cdb) if override_cdb is not None else os.environ.get("EDOPRO_OFFICIAL_CDB", ""),
+        "scripts_dirs": (
+            [str(p) for p in override_dirs]
+            if override_dirs is not None
+            else [str(p) for p in _parse_script_dirs_value(os.environ.get("EDOPRO_OFFICIAL_SCRIPTS", ""))]
+        ),
+        "script_raw_base": _get_script_raw_base(),
+        "art_cdn_template": art_tmpl,
+        "art_full_cdn_template": art_full_tmpl,
+    }
+
+
 def find_official_cdb(profile_root: Path | str | None = None) -> Path | None:
     """Locate the official EDOPro cards.cdb file if available."""
     candidates: list[Path] = []
+
+    with _WEB_ASSETS_LOCK:
+        override_cdb = _WEB_ASSET_CDB_PATH
+    if override_cdb is not None:
+        candidates.append(override_cdb)
 
     env_cdb = os.environ.get("EDOPRO_OFFICIAL_CDB", "").strip()
     if env_cdb:
         candidates.append(Path(env_cdb).expanduser().resolve())
 
-    candidates.append((ROES_ROOT / "vendor" / "BabelCDB" / "cards.cdb").resolve())
+    web_mode = is_web_runtime()
+    if not web_mode:
+        candidates.append((ROES_ROOT / "vendor" / "BabelCDB" / "cards.cdb").resolve())
 
     profile = _resolve_profile(profile_root)
     candidates.append((profile / "expansions" / "cards.cdb").resolve())
-    candidates.append((REPO_ROOT / "expansions" / "cards.cdb").resolve())
+    if not web_mode:
+        candidates.append((REPO_ROOT / "expansions" / "cards.cdb").resolve())
 
     for cand in candidates:
         if cand.is_file():
@@ -136,22 +292,27 @@ def find_official_cdb(profile_root: Path | str | None = None) -> Path | None:
 def find_official_script_dirs(profile_root: Path | str | None = None) -> list[Path]:
     """Locate official card script directories in priority order."""
     raw_candidates: list[Path] = []
+    has_explicit_override = False
+
+    with _WEB_ASSETS_LOCK:
+        override_dirs = _WEB_ASSET_SCRIPTS_DIRS
+
+    if override_dirs:
+        has_explicit_override = True
+        for base_dir in override_dirs:
+            raw_candidates.append((base_dir / "official").resolve())
+            raw_candidates.append(base_dir.resolve())
 
     env_scripts = os.environ.get("EDOPRO_OFFICIAL_SCRIPTS", "").strip()
     if env_scripts:
-        env_path = Path(env_scripts).expanduser()
-        if env_path.is_dir():
-            raw_candidates.append(env_path.resolve())
-        elif os.pathsep in env_scripts:
-            for part in env_scripts.split(os.pathsep):
-                part = part.strip()
-                if part:
-                    raw_candidates.append(Path(part).expanduser().resolve())
-        else:
-            raw_candidates.append(env_path.resolve())
+        has_explicit_override = True
+        for base_dir in _parse_script_dirs_value(env_scripts):
+            raw_candidates.append((base_dir / "official").resolve())
+            raw_candidates.append(base_dir.resolve())
 
-    raw_candidates.append((ROES_ROOT / "vendor" / "CardScripts" / "official").resolve())
-    raw_candidates.append((ROES_ROOT / "vendor" / "CardScripts" / "unofficial").resolve())
+    if not is_web_runtime() and not has_explicit_override:
+        raw_candidates.append((ROES_ROOT / "vendor" / "CardScripts" / "official").resolve())
+        raw_candidates.append((ROES_ROOT / "vendor" / "CardScripts" / "unofficial").resolve())
 
     profile = _resolve_profile(profile_root)
     raw_candidates.append((profile / "script" / "official").resolve())
@@ -164,6 +325,98 @@ def find_official_script_dirs(profile_root: Path | str | None = None) -> list[Pa
             seen.add(cand)
             dirs.append(cand)
     return dirs
+
+
+def _get_script_cache_dir(profile_root: Path | str | None = None) -> Path:
+    with _WEB_ASSETS_LOCK:
+        override_dirs = _WEB_ASSET_SCRIPTS_DIRS
+    if override_dirs:
+        base_dir = override_dirs[0]
+        official_sub = base_dir / "official"
+        return official_sub.resolve() if official_sub.is_dir() else base_dir.resolve()
+
+    env_scripts = os.environ.get("EDOPRO_OFFICIAL_SCRIPTS", "").strip()
+    if env_scripts:
+        parsed = _parse_script_dirs_value(env_scripts)
+        if parsed:
+            base_dir = parsed[0]
+            official_sub = base_dir / "official"
+            return official_sub.resolve() if official_sub.is_dir() else base_dir.resolve()
+
+    profile = _resolve_profile(profile_root)
+    return (profile / "script" / "official").resolve()
+
+
+def _load_official_script_with_path(
+    passcode: int | str,
+    *,
+    profile_root: Path | str | None = None,
+    allow_remote_fetch: bool | None = None,
+    timeout: float = 10.0,
+) -> tuple[str | None, Path | None]:
+    code = _parse_int_filter(passcode)
+    if code <= 0:
+        raise ValueError(f"Invalid passcode: {passcode!r}")
+
+    script_dirs = find_official_script_dirs(profile_root=profile_root)
+    script_index = _get_script_index(script_dirs)
+    script_file = script_index.get(code)
+    if script_file is None or not script_file.is_file():
+        script_file = None
+        for sdir in script_dirs:
+            cand = sdir / f"c{code}.lua"
+            if cand.is_file():
+                script_file = cand
+                break
+
+    if script_file is not None and script_file.is_file():
+        return script_file.read_text(encoding="utf-8", errors="replace"), script_file
+
+    should_fetch = is_web_runtime() if allow_remote_fetch is None else bool(allow_remote_fetch)
+    if not should_fetch:
+        return None, None
+
+    raw_base = _get_script_raw_base()
+    if not raw_base:
+        return None, None
+
+    url = f"{raw_base.rstrip('/')}/c{code}.lua"
+    try:
+        lua_text = http_get_text(url, timeout=timeout)
+    except urllib.error.HTTPError as exc:
+        if hasattr(exc, "close"):
+            exc.close()
+        return None, None
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError):
+        return None, None
+    except Exception:
+        return None, None
+
+    if not isinstance(lua_text, str) or not lua_text.strip():
+        return None, None
+
+    cache_dir = _get_script_cache_dir(profile_root=profile_root)
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    dest_path = (cache_dir / f"c{code}.lua").resolve()
+    _atomic_write_text(dest_path, lua_text)
+    _invalidate_script_cache()
+    return lua_text, dest_path
+
+
+def load_official_script(
+    passcode: int | str,
+    profile_root: Path | str | None = None,
+    allow_remote_fetch: bool | None = None,
+    timeout: float = 10.0,
+) -> str | None:
+    """Load an official card's Lua script from local cache or remote raw base in web mode."""
+    lua_text, _ = _load_official_script_with_path(
+        passcode,
+        profile_root=profile_root,
+        allow_remote_fetch=allow_remote_fetch,
+        timeout=timeout,
+    )
+    return lua_text
 
 
 def _get_script_index(script_dirs: list[Path]) -> dict[int, Path]:
@@ -258,11 +511,46 @@ def _trim_cdb_strings(raw_strs: tuple[Any, ...] | list[Any]) -> list[str]:
     return out
 
 
+def _find_official_pics_dirs(profile_root: Path | str | None = None) -> list[Path]:
+    candidates: list[Path] = []
+    profile = _resolve_profile(profile_root)
+    candidates.append((profile / "pics").resolve())
+    if not is_web_runtime():
+        candidates.append((ROES_ROOT / "vendor" / "pics").resolve())
+        candidates.append((ROES_ROOT / "pics").resolve())
+        candidates.append((REPO_ROOT / "pics").resolve())
+    dirs: list[Path] = []
+    seen: set[Path] = set()
+    for cand in candidates:
+        if cand.is_dir() and cand not in seen:
+            seen.add(cand)
+            dirs.append(cand)
+    return dirs
+
+
+def _find_local_official_art(code: int, pics_dirs: Sequence[Path]) -> Path | None:
+    for pdir in pics_dirs:
+        art = _find_art_path(pdir, code)
+        if art is not None:
+            return art
+    return None
+
+
+def _format_art_url(template: str, code: int) -> str:
+    if "{code}" in template or "{passcode}" in template:
+        return template.format(code=code, passcode=code)
+    if "{}" in template:
+        return template.format(code)
+    return template
+
+
 def _row_to_official_card(
     row: tuple[Any, ...],
     script_index: dict[int, Path],
     *,
     include_strings: bool = False,
+    pics_dirs: Sequence[Path] = (),
+    art_templates: tuple[str, str] | None = None,
 ) -> dict[str, Any]:
     code = int(row[0])
     card_type = int(row[4] or 0)
@@ -291,6 +579,16 @@ def _row_to_official_card(
         "has_script": code in script_index,
         "is_staple": code in _STAPLE_PASSCODE_SET,
     }
+    local_art = _find_local_official_art(code, pics_dirs) if pics_dirs else None
+    if local_art is not None:
+        card["has_art"] = True
+        card["art_path"] = str(local_art)
+    else:
+        art_tmpl, art_full_tmpl = art_templates if art_templates is not None else _get_art_cdn_templates()
+        if art_tmpl:
+            card["art_url"] = _format_art_url(art_tmpl, code)
+        if art_full_tmpl:
+            card["art_full_url"] = _format_art_url(art_full_tmpl, code)
     if code in STAPLE_SHOWCASE_TITLES:
         card["staple_title"] = STAPLE_SHOWCASE_TITLES[code]
     if include_strings:
@@ -331,6 +629,8 @@ def search_official_cards(
 
     script_dirs = find_official_script_dirs(profile_root=profile_root)
     script_index = _get_script_index(script_dirs)
+    pics_dirs = _find_official_pics_dirs(profile_root=profile_root)
+    art_templates = _get_art_cdn_templates()
 
     where_clauses: list[str] = []
     params: list[Any] = []
@@ -400,7 +700,15 @@ def search_official_cards(
                 [*params, *order_params, eff_limit, eff_offset],
             ).fetchall()
 
-        items = [_row_to_official_card(row, script_index) for row in paged_rows]
+        items = [
+            _row_to_official_card(
+                row,
+                script_index,
+                pics_dirs=pics_dirs,
+                art_templates=art_templates,
+            )
+            for row in paged_rows
+        ]
 
         staple_placeholders = ",".join("?" for _ in STAPLE_SHOWCASE_PASSCODES)
         staple_rows = conn.execute(
@@ -409,7 +717,15 @@ def search_official_cards(
             list(STAPLE_SHOWCASE_PASSCODES),
         ).fetchall()
         staple_rows.sort(key=lambda r: _STAPLE_ORDER_INDEX.get(int(r[0]), 9999))
-        staples = [_row_to_official_card(row, script_index) for row in staple_rows]
+        staples = [
+            _row_to_official_card(
+                row,
+                script_index,
+                pics_dirs=pics_dirs,
+                art_templates=art_templates,
+            )
+            for row in staple_rows
+        ]
     finally:
         conn.close()
 
@@ -547,6 +863,7 @@ def _call_program_to_psct(
 def inspect_official_card(
     passcode: int | str,
     profile_root: Path | str | None = None,
+    allow_remote_fetch: bool | None = None,
 ) -> dict[str, Any]:
     """Fetch official card metadata, parse its Lua script (if any), and compute coverage."""
     code = _parse_int_filter(passcode)
@@ -559,6 +876,8 @@ def inspect_official_card(
 
     script_dirs = find_official_script_dirs(profile_root=profile_root)
     script_index = _get_script_index(script_dirs)
+    pics_dirs = _find_official_pics_dirs(profile_root=profile_root)
+    art_templates = _get_art_cdn_templates()
 
     str_cols = ", ".join(f"COALESCE(t.str{i}, '')" for i in range(1, 17))
     sql = (
@@ -577,14 +896,24 @@ def inspect_official_card(
     if row is None:
         raise KeyError(f"Official card {code} not found in {cdb_path}")
 
-    card = _row_to_official_card(row, script_index, include_strings=True)
-    script_file = script_index.get(code)
-    has_script = script_file is not None and script_file.is_file()
-    lua_source = ""
+    card = _row_to_official_card(
+        row,
+        script_index,
+        include_strings=True,
+        pics_dirs=pics_dirs,
+        art_templates=art_templates,
+    )
+    loaded_lua, script_file = _load_official_script_with_path(
+        code,
+        profile_root=profile_root,
+        allow_remote_fetch=allow_remote_fetch,
+    )
+    has_script = loaded_lua is not None and script_file is not None
+    card["has_script"] = has_script
+    lua_source = loaded_lua or ""
 
     registry = BlockRegistry(include_defaults=True)
-    if has_script and script_file is not None:
-        lua_source = script_file.read_text(encoding="utf-8", errors="replace")
+    if has_script:
         program = parse_lua_to_program(
             lua_source,
             passcode=code,
@@ -825,6 +1154,9 @@ def clone_official_card_to_workspace(
 
 __all__ = [
     "CARD_TYPE_MASKS",
+    "OFFICIAL_ART_CDN_TEMPLATE",
+    "OFFICIAL_ART_FULL_CDN_TEMPLATE",
+    "OFFICIAL_SCRIPT_RAW_BASE",
     "STAPLE_SHOWCASE_ENTRIES",
     "STAPLE_SHOWCASE_PASSCODES",
     "STAPLE_SHOWCASE_TITLES",
@@ -841,6 +1173,10 @@ __all__ = [
     "compute_program_coverage",
     "find_official_cdb",
     "find_official_script_dirs",
+    "get_official_web_assets",
     "inspect_official_card",
+    "load_official_script",
+    "reset_official_web_assets",
     "search_official_cards",
+    "set_official_web_assets",
 ]

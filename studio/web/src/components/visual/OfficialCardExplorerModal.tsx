@@ -21,6 +21,7 @@ import {
   type OfficialCloneResponse,
   type WorkspacePackSummary,
 } from "../../api/client";
+import { createArtErrorHandler, useArtUrl } from "../../api/useArtUrl";
 
 export interface OfficialCardExplorerModalProps {
   open: boolean;
@@ -176,6 +177,37 @@ function getCoverageSummary(
         ? issues.join(" · ")
         : `${coverage.preset_steps}/${coverage.total_steps} steps`,
   };
+}
+
+function OfficialCardArtThumb({
+  passcode,
+  name,
+  width = 58,
+  height = 84,
+}: {
+  passcode: number;
+  name: string;
+  width?: number;
+  height?: number;
+}) {
+  const src = useArtUrl(null, passcode, { fallback: true });
+  const handleError = createArtErrorHandler({ officialCode: passcode });
+  return (
+    <img
+      src={src}
+      alt={name}
+      onError={handleError}
+      style={{
+        width,
+        height,
+        objectFit: "cover",
+        borderRadius: 4,
+        border: "1px solid var(--border-strong)",
+        background: "var(--bg-input)",
+        flexShrink: 0,
+      }}
+    />
+  );
 }
 
 export function OfficialCardExplorerModal({
@@ -652,8 +684,13 @@ export function OfficialCardExplorerModal({
                 <div className="oce-preview-content">
                   {/* Card Title & Coverage Header */}
                   <div className="oce-preview-head">
-                    <div>
-                      <div className="oce-preview-title-row">
+                    <div style={{ display: "flex", gap: 12, alignItems: "flex-start" }}>
+                      <OfficialCardArtThumb
+                        passcode={inspection.card.passcode}
+                        name={inspection.card.name}
+                      />
+                      <div>
+                        <div className="oce-preview-title-row">
                         <h3 className="oce-preview-name">
                           {inspection.card.name}
                         </h3>
@@ -675,6 +712,7 @@ export function OfficialCardExplorerModal({
                               {inspection.card.rscale ?? inspection.card.lscale}
                             </span>
                           )}
+                        </div>
                       </div>
                     </div>
 

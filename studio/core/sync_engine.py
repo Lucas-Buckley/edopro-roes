@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from studio.core.crypto_tofu import verify_creator_catalog_signature, verify_pack_tofu
+from studio.core.http_client import http_get_bytes, http_request
 from studio.core.paths import (
     DEFAULT_PROFILE,
     LEGACY_ROES_STATE_REL,
@@ -55,7 +56,7 @@ from studio.core.schemas import (
 )
 from studio.publish.art_vault import ArtVaultError, decode_vault_invite, fetch_vault_art_file
 from studio.publish.card_renderer import render_procedural_card_png
-from studio.publish.github_auth import GitHubAuthError, HttpFn, github_http_request
+from studio.publish.github_auth import GitHubAuthError, HttpFn
 
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
@@ -523,15 +524,45 @@ def _http_get(
                 raise ValueError(f"HTTP response exceeds {_MAX_HTTP_BYTES} byte limit: {url}")
             return int(st or 200), hdrs, raw
 
-    status, resp_headers, raw = github_http_request(
-        url, method="GET", headers=headers, http_fn=http_fn
-    )
-    if len(raw) > _MAX_HTTP_BYTES:
+    try:
+        resp = http_request(
+            url,
+            method="GET",
+            headers={"User-Agent": "EDOPro-Custom-Studio/1.0", **(headers or {})},
+        )
+    except urllib.error.HTTPError as exc:
+        raw_err = exc.read() if hasattr(exc, "read") else b""
+        err_headers = dict(getattr(exc, "headers", {}) or {})
+        raw = bytes(raw_err)
+        if len(raw) > _MAX_HTTP_BYTES:
+            raise ValueError(f"HTTP response exceeds {_MAX_HTTP_BYTES} byte limit: {url}")
+        return int(getattr(exc, "code", 500)), err_headers, raw
+    except urllib.error.URLError as exc:
+        raise GitHubAuthError(f"Network error contacting {url}: {exc.reason}") from exc
+
+    if len(resp.body) > _MAX_HTTP_BYTES:
         raise ValueError(f"HTTP response exceeds {_MAX_HTTP_BYTES} byte limit: {url}")
-    return status, resp_headers, raw
+    return int(resp.status), dict(resp.headers), bytes(resp.body)
 
 
 def _http_get_bytes(url: str, *, http_fn: HttpFn | None = None) -> bytes:
+    if http_fn is None:
+        parsed = urllib.parse.urlsplit(url)
+        if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+            raise ValueError(f"Unsupported HTTP URL: {url!r}")
+        try:
+            raw = http_get_bytes(
+                url,
+                headers={"User-Agent": "EDOPro-Custom-Studio/1.0"},
+            )
+        except urllib.error.HTTPError:
+            raise
+        except urllib.error.URLError as exc:
+            raise GitHubAuthError(f"Network error contacting {url}: {exc.reason}") from exc
+        if len(raw) > _MAX_HTTP_BYTES:
+            raise ValueError(f"HTTP response exceeds {_MAX_HTTP_BYTES} byte limit: {url}")
+        return raw
+
     status, _, raw = _http_get(url, http_fn=http_fn)
     if status >= 400:
         raise urllib.error.HTTPError(url, status, f"HTTP {status}", {}, None)  # type: ignore[arg-type]

@@ -1,17 +1,25 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
+  ArrowDownToLine,
+  ArrowUpFromLine,
   BookOpen,
   Check,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
   Copy,
+  Database,
+  Download,
   Eye,
+  FolderSync,
   GitCompare,
   Globe,
+  KeyRound,
   Layers,
+  Link2,
   Lock,
+  Plug,
   Plus,
   RefreshCw,
   RotateCcw,
@@ -23,14 +31,18 @@ import {
   ShieldCheck,
   SlidersHorizontal,
   Trash2,
+  Unplug,
+  Upload,
   X,
 } from "lucide-react";
 import {
   ApiError,
-  getArtPreviewUrl,
+  getStudioTransport,
+  isWebMode,
   studioApi,
   type CatalogFetchResponse,
   type CatalogPackItem,
+  type CompanionStatusResponse,
   type ConflictPolicy,
   type ConflictReport,
   type ConflictsResponse,
@@ -38,11 +50,128 @@ import {
   type P2PTunnelMode,
   type PackInfoResponse,
   type PackSubscription,
+  type PreviewProfileBundleResponse,
   type StudioSettings,
   type StudioStatus,
   type SubscribePackRequest,
 } from "../api/client";
+import {
+  OFFICIAL_ART_CDN_TEMPLATE,
+  createArtErrorHandler,
+  useArtUrl,
+} from "../api/useArtUrl";
+import { BrowserWorkerTransport } from "../api/workerTransport";
 import type { ToastKind } from "../components/ToastBanner";
+import {
+  CompanionBridgeClient,
+  DEFAULT_COMPANION_PORTS,
+} from "../runtime/companionBridge";
+import { fromBase64, toBase64 } from "../runtime/studioWorker";
+import {
+  ProfileVfsStore,
+  isDirectorySyncSupported,
+  syncVfsToDirectory,
+  type StorageQuotaInfo,
+} from "../runtime/vfsStorage";
+
+interface StoredWebSettings {
+  edgeProxyUrl?: string;
+  webRelayUrl?: string;
+  officialArtCdnTemplate?: string;
+}
+
+const WEB_SETTINGS_STORAGE_KEY = "edopro_studio_web_settings_v1";
+
+function loadStoredWebSettings(): StoredWebSettings {
+  try {
+    if (typeof window === "undefined" || !window.localStorage) {
+      return {};
+    }
+    const raw = window.localStorage.getItem(WEB_SETTINGS_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return {};
+    }
+    const rec = parsed as Record<string, unknown>;
+    return {
+      edgeProxyUrl:
+        typeof rec.edgeProxyUrl === "string" ? rec.edgeProxyUrl : undefined,
+      webRelayUrl:
+        typeof rec.webRelayUrl === "string" ? rec.webRelayUrl : undefined,
+      officialArtCdnTemplate:
+        typeof rec.officialArtCdnTemplate === "string"
+          ? rec.officialArtCdnTemplate
+          : undefined,
+    };
+  } catch {
+    return {};
+  }
+}
+
+function saveStoredWebSettings(patch: StoredWebSettings): void {
+  try {
+    if (typeof window === "undefined" || !window.localStorage) {
+      return;
+    }
+    const current = loadStoredWebSettings();
+    const next: StoredWebSettings = { ...current, ...patch };
+    window.localStorage.setItem(WEB_SETTINGS_STORAGE_KEY, JSON.stringify(next));
+  } catch {
+    // Ignore storage quota/security errors.
+  }
+}
+
+function readInitialSubscribeQuery(): string {
+  try {
+    if (typeof window === "undefined") return "";
+    return new URLSearchParams(window.location.search).get("subscribe")?.trim() || "";
+  } catch {
+    return "";
+  }
+}
+
+function formatStorageBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  let val = bytes;
+  let idx = 0;
+  while (val >= 1024 && idx < units.length - 1) {
+    val /= 1024;
+    idx += 1;
+  }
+  return `${val >= 10 || idx === 0 ? val.toFixed(0) : val.toFixed(1)} ${units[idx]}`;
+}
+
+function PackPreviewCardArt({
+  packKey,
+  passcode,
+  name,
+  officialArtCdnTemplate,
+}: {
+  packKey: string;
+  passcode: number;
+  name: string;
+  officialArtCdnTemplate?: string;
+}) {
+  const src = useArtUrl(packKey, passcode, {
+    fallback: true,
+    template: officialArtCdnTemplate,
+  });
+  const onError = createArtErrorHandler({
+    packRef: packKey,
+    officialCode: passcode,
+  });
+  return (
+    <img
+      className="preview-card-art"
+      src={src}
+      alt={name}
+      loading="lazy"
+      onError={onError}
+    />
+  );
+}
 
 interface PacksPageProps {
   status: StudioStatus | null;
@@ -153,12 +282,25 @@ export function PacksPage({
   onRefresh,
   notify,
 }: PacksPageProps) {
-  const [sourceInput, setSourceInput] = useState("");
+  const webMode = isWebMode();
+  const activeTransport = getStudioTransport();
+  const workerTransport =
+    activeTransport instanceof BrowserWorkerTransport ? activeTransport : null;
+  const directorySyncSupported = webMode && isDirectorySyncSupported();
+
+  const [sourceInput, setSourceInput] = useState(() =>
+    readInitialSubscribeQuery()
+  );
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [creatorIdOverride, setCreatorIdOverride] = useState("");
   const [packIdOverride, setPackIdOverride] = useState("");
   const [vaultInviteInput, setVaultInviteInput] = useState("");
   const [picUrlInput, setPicUrlInput] = useState("");
+  const [copiedPackLinkKey, setCopiedPackLinkKey] = useState<string | null>(null);
+
+  const [storageInfo, setStorageInfo] = useState<StorageQuotaInfo | null>(() =>
+    workerTransport?.getBootStatus().storageInfo ?? null
+  );
 
   const [subscribing, setSubscribing] = useState(false);
   const [syncingAll, setSyncingAll] = useState(false);
@@ -238,6 +380,83 @@ export function PacksPage({
     (status?.settings?.p2p_relay_urls || []).join(", ")
   );
 
+  // Web Mode & Cross-Play Settings drafts
+  const initialStoredWeb = useMemo(() => loadStoredWebSettings(), []);
+  const [edgeProxyUrlDraft, setEdgeProxyUrlDraft] = useState(
+    () =>
+      status?.settings?.edgeProxyUrl ??
+      initialStoredWeb.edgeProxyUrl ??
+      workerTransport?.capabilities.defaultEdgeProxyUrl ??
+      ""
+  );
+  const [webRelayUrlDraft, setWebRelayUrlDraft] = useState(
+    () => status?.settings?.webRelayUrl ?? initialStoredWeb.webRelayUrl ?? ""
+  );
+  const [officialArtCdnDraft, setOfficialArtCdnDraft] = useState(
+    () =>
+      status?.settings?.officialArtCdnTemplate ??
+      initialStoredWeb.officialArtCdnTemplate ??
+      OFFICIAL_ART_CDN_TEMPLATE
+  );
+
+  // Portable Profile Migration & Live Companion Sync state (conditional React toggle; never <details>)
+  const [showMigrationPanel, setShowMigrationPanel] = useState(false);
+  const [exportIncludeKeys, setExportIncludeKeys] = useState(true);
+  const [exportIncludeWorkspaces, setExportIncludeWorkspaces] = useState(true);
+  const [exportIncludeDecks, setExportIncludeDecks] = useState(true);
+  const [exportIncludeReplays, setExportIncludeReplays] = useState(true);
+  const [exportPassphrase, setExportPassphrase] = useState("");
+  const [exportingBundle, setExportingBundle] = useState(false);
+
+  const [importBundleB64, setImportBundleB64] = useState("");
+  const [importFileName, setImportFileName] = useState("");
+  const [importPassphrase, setImportPassphrase] = useState("");
+  const [importPreview, setImportPreview] =
+    useState<PreviewProfileBundleResponse | null>(null);
+  const [previewingBundle, setPreviewingBundle] = useState(false);
+  const [importMode, setImportMode] = useState<"merge" | "replace">("merge");
+  const [overwriteExistingKeys, setOverwriteExistingKeys] = useState(false);
+  const [importingBundle, setImportingBundle] = useState(false);
+
+  // Desktop Companion host state
+  const [companionStatus, setCompanionStatus] =
+    useState<CompanionStatusResponse | null>(null);
+  const [companionLoading, setCompanionLoading] = useState(false);
+  const [companionBusy, setCompanionBusy] = useState(false);
+  const [companionPairingCode, setCompanionPairingCode] = useState<string | null>(
+    null
+  );
+  const [companionCodeExpiresAt, setCompanionCodeExpiresAt] = useState<
+    number | null
+  >(null);
+  const [copiedCompanionCode, setCopiedCompanionCode] = useState(false);
+
+  // Web Companion client state
+  const companionBridgeRef = useRef<CompanionBridgeClient | null>(null);
+  const [companionPortInput, setCompanionPortInput] = useState(
+    String(DEFAULT_COMPANION_PORTS[0])
+  );
+  const [companionCodeInput, setCompanionCodeInput] = useState("");
+  const [companionDetectedUrl, setCompanionDetectedUrl] = useState<string | null>(
+    null
+  );
+  const [companionPaired, setCompanionPaired] = useState(false);
+  const [companionDetecting, setCompanionDetecting] = useState(false);
+  const [companionSyncing, setCompanionSyncing] = useState<
+    "pair" | "push" | "pull" | null
+  >(null);
+  const [mirroringDirectory, setMirroringDirectory] = useState(false);
+
+  const refreshStorageInfo = async () => {
+    if (!workerTransport) return;
+    try {
+      const info = await workerTransport.getStorageInfo();
+      setStorageInfo(info);
+    } catch {
+      // Ignore storage info errors when worker is still booting.
+    }
+  };
+
   useEffect(() => {
     let cancelled = false;
     const loadSettings = async () => {
@@ -245,11 +464,42 @@ export function PacksPage({
       try {
         const res = await studioApi.getSettings();
         if (cancelled) return;
-        setStudioSettings(res.settings);
+        if (res.settings.allow_vanilla_lan_override !== undefined) {
+          // Loaded settings cleanly.
+        }
+        const stored = loadStoredWebSettings();
+        const resolvedEdgeProxy =
+          res.settings.edgeProxyUrl ??
+          stored.edgeProxyUrl ??
+          workerTransport?.capabilities.defaultEdgeProxyUrl ??
+          "";
+        const resolvedWebRelay =
+          res.settings.webRelayUrl ?? stored.webRelayUrl ?? "";
+        const resolvedArtTemplate =
+          res.settings.officialArtCdnTemplate ??
+          stored.officialArtCdnTemplate ??
+          OFFICIAL_ART_CDN_TEMPLATE;
+
+        setStudioSettings({
+          ...res.settings,
+          edgeProxyUrl: resolvedEdgeProxy,
+          webRelayUrl: resolvedWebRelay,
+          officialArtCdnTemplate: resolvedArtTemplate,
+        });
         setFollowedCreators(res.followed_creators || {});
         setOauthClientIdDraft(res.settings.github_oauth_client_id || "");
         setAppClientIdDraft(res.settings.github_app_client_id || "");
         setP2pRelaysDraft((res.settings.p2p_relay_urls || []).join(", "));
+        setEdgeProxyUrlDraft(resolvedEdgeProxy);
+        setWebRelayUrlDraft(resolvedWebRelay);
+        setOfficialArtCdnDraft(resolvedArtTemplate);
+        if (
+          workerTransport &&
+          (res.settings.edgeProxyUrl !== undefined ||
+            stored.edgeProxyUrl !== undefined)
+        ) {
+          workerTransport.setEdgeProxyUrl(resolvedEdgeProxy);
+        }
       } catch {
         // Fall back to status values if /api/settings is temporarily unreachable
       } finally {
@@ -260,7 +510,45 @@ export function PacksPage({
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [workerTransport]);
+
+  useEffect(() => {
+    if (!workerTransport) return;
+    let cancelled = false;
+    void workerTransport
+      .getStorageInfo()
+      .then((info) => {
+        if (!cancelled) setStorageInfo(info);
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [workerTransport]);
+
+  useEffect(() => {
+    if (webMode || !showMigrationPanel) return;
+    let cancelled = false;
+    setCompanionLoading(true);
+    void studioApi
+      .getCompanionStatus()
+      .then((res) => {
+        if (!cancelled) {
+          setCompanionStatus(res);
+          if (!res.pairing_active) {
+            setCompanionPairingCode(null);
+            setCompanionCodeExpiresAt(null);
+          }
+        }
+      })
+      .catch(() => undefined)
+      .finally(() => {
+        if (!cancelled) setCompanionLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [webMode, showMigrationPanel]);
 
   useEffect(() => {
     if (!status?.settings) return;
@@ -268,11 +556,19 @@ export function PacksPage({
       ...prev,
       ...status.settings,
       conflict_policy: status.conflict_policy || status.settings!.conflict_policy,
+      edgeProxyUrl:
+        status.settings!.edgeProxyUrl ?? prev.edgeProxyUrl ?? edgeProxyUrlDraft,
+      webRelayUrl:
+        status.settings!.webRelayUrl ?? prev.webRelayUrl ?? webRelayUrlDraft,
+      officialArtCdnTemplate:
+        status.settings!.officialArtCdnTemplate ??
+        prev.officialArtCdnTemplate ??
+        officialArtCdnDraft,
     }));
     if (status.followed_creators) {
       setFollowedCreators(status.followed_creators);
     }
-  }, [status]);
+  }, [status, edgeProxyUrlDraft, webRelayUrlDraft, officialArtCdnDraft]);
 
   const packs = useMemo(() => {
     const subs = status?.subscriptions || {};
@@ -438,7 +734,32 @@ export function PacksPage({
     setSavingSettings(true);
     try {
       const res = await studioApi.updateSettings(patch);
-      setStudioSettings(res.settings);
+      const nextWebSettings: StoredWebSettings = {
+        edgeProxyUrl:
+          patch.edgeProxyUrl ??
+          res.settings.edgeProxyUrl ??
+          edgeProxyUrlDraft,
+        webRelayUrl:
+          patch.webRelayUrl ?? res.settings.webRelayUrl ?? webRelayUrlDraft,
+        officialArtCdnTemplate:
+          patch.officialArtCdnTemplate ??
+          res.settings.officialArtCdnTemplate ??
+          officialArtCdnDraft,
+      };
+      if (
+        patch.edgeProxyUrl !== undefined ||
+        patch.webRelayUrl !== undefined ||
+        patch.officialArtCdnTemplate !== undefined
+      ) {
+        saveStoredWebSettings(nextWebSettings);
+      }
+      if (patch.edgeProxyUrl !== undefined && workerTransport) {
+        workerTransport.setEdgeProxyUrl(patch.edgeProxyUrl);
+      }
+      setStudioSettings({
+        ...res.settings,
+        ...nextWebSettings,
+      });
       setFollowedCreators(res.followed_creators || {});
       setOauthClientIdDraft(res.settings.github_oauth_client_id || "");
       setAppClientIdDraft(res.settings.github_app_client_id || "");
@@ -452,6 +773,412 @@ export function PacksPage({
       );
     } finally {
       setSavingSettings(false);
+    }
+  };
+
+  const handleEdgeProxyDraftChange = (value: string) => {
+    setEdgeProxyUrlDraft(value);
+    saveStoredWebSettings({ edgeProxyUrl: value.trim() });
+    if (workerTransport) {
+      workerTransport.setEdgeProxyUrl(value);
+    }
+  };
+
+  const handleSaveWebSettings = async () => {
+    const cleanedEdge = edgeProxyUrlDraft.trim().replace(/\/+$/, "");
+    const cleanedRelay = webRelayUrlDraft.trim().replace(/\/+$/, "");
+    const cleanedArt =
+      officialArtCdnDraft.trim() || OFFICIAL_ART_CDN_TEMPLATE;
+    setEdgeProxyUrlDraft(cleanedEdge);
+    setWebRelayUrlDraft(cleanedRelay);
+    setOfficialArtCdnDraft(cleanedArt);
+    await handleUpdateSettings(
+      {
+        edgeProxyUrl: cleanedEdge,
+        webRelayUrl: cleanedRelay,
+        officialArtCdnTemplate: cleanedArt,
+      },
+      "Web Mode & Cross-Play settings saved",
+      cleanedEdge
+        ? `Edge proxy active: ${cleanedEdge}`
+        : "Using direct browser requests / built-in defaults."
+    );
+  };
+
+  const handleCopySubscribeLink = async (sub: PackSubscription) => {
+    const source =
+      sub.canonical_source || sub.source || sub.source_url || sub.pack_key;
+    try {
+      const url = new URL(window.location.href);
+      url.searchParams.delete("token");
+      url.searchParams.set("subscribe", source);
+      await navigator.clipboard.writeText(url.toString());
+      setCopiedPackLinkKey(sub.pack_key);
+      window.setTimeout(() => {
+        setCopiedPackLinkKey((prev) =>
+          prev === sub.pack_key ? null : prev
+        );
+      }, 1800);
+      notify(
+        "info",
+        "Subscribe link copied",
+        `Share ?subscribe=${source} so friends can subscribe in one click.`
+      );
+    } catch {
+      notify(
+        "warning",
+        "Clipboard unavailable",
+        `Share source: ?subscribe=${encodeURIComponent(source)}`
+      );
+    }
+  };
+
+  const handleExportProfileBundle = async () => {
+    setExportingBundle(true);
+    try {
+      const res = await studioApi.exportProfileBundle({
+        include_keys: exportIncludeKeys,
+        include_workspaces: exportIncludeWorkspaces,
+        include_decks: exportIncludeDecks,
+        include_replays: exportIncludeReplays,
+        passphrase: exportPassphrase.trim() || undefined,
+      });
+      if (!res.bundle_b64) {
+        throw new Error("Server did not return bundle bytes");
+      }
+      const bytes = fromBase64(res.bundle_b64);
+      const blob = new Blob([new Uint8Array(bytes)], {
+        type: "application/zip",
+      });
+      const blobUrl = URL.createObjectURL(blob);
+      const anchor = document.createElement("a");
+      anchor.href = blobUrl;
+      anchor.download = res.filename || "edopro-profile.edopro-profile.zip";
+      document.body.appendChild(anchor);
+      anchor.click();
+      anchor.remove();
+      window.setTimeout(() => URL.revokeObjectURL(blobUrl), 1000);
+      void refreshStorageInfo();
+      notify(
+        "success",
+        `Exported ${anchor.download}`,
+        `${formatStorageBytes(res.size_bytes)} • ${res.manifest.workspaces.length} workspace(s), ${res.manifest.decks_count} deck(s), ${res.manifest.replays_count} replay(s)`
+      );
+    } catch (err) {
+      notify(
+        "error",
+        "Profile export failed",
+        err instanceof Error ? err.message : "Could not export profile bundle"
+      );
+    } finally {
+      setExportingBundle(false);
+    }
+  };
+
+  const runBundlePreview = async (bundleB64: string, passphrase: string) => {
+    if (!bundleB64) return;
+    setPreviewingBundle(true);
+    try {
+      const preview = await studioApi.previewProfileBundle({
+        bundle_b64: bundleB64,
+        passphrase: passphrase.trim() || undefined,
+      });
+      setImportPreview(preview);
+    } catch (err) {
+      setImportPreview(null);
+      notify(
+        "error",
+        "Invalid profile bundle",
+        err instanceof Error ? err.message : "Could not inspect .edopro-profile.zip"
+      );
+    } finally {
+      setPreviewingBundle(false);
+    }
+  };
+
+  const handleImportFileChange = async (file: File | null) => {
+    if (!file) {
+      setImportBundleB64("");
+      setImportFileName("");
+      setImportPreview(null);
+      return;
+    }
+    try {
+      const buffer = await file.arrayBuffer();
+      const b64 = toBase64(new Uint8Array(buffer));
+      setImportBundleB64(b64);
+      setImportFileName(file.name);
+      await runBundlePreview(b64, importPassphrase);
+    } catch (err) {
+      notify(
+        "error",
+        "Could not read bundle file",
+        err instanceof Error ? err.message : "Failed to read file"
+      );
+    }
+  };
+
+  const handleImportProfileBundle = async () => {
+    if (!importBundleB64) {
+      notify("warning", "Select a .edopro-profile.zip file first");
+      return;
+    }
+    setImportingBundle(true);
+    try {
+      const res = await studioApi.importProfileBundle({
+        bundle_b64: importBundleB64,
+        mode: importMode,
+        passphrase: importPassphrase.trim() || undefined,
+        overwrite_existing_keys: overwriteExistingKeys,
+      });
+      await onRefresh();
+      void refreshStorageInfo();
+      setImportBundleB64("");
+      setImportFileName("");
+      setImportPreview(null);
+      setImportPassphrase("");
+      notify(
+        "success",
+        `Imported profile bundle (${res.mode})`,
+        [
+          `${res.workspaces_imported.length} workspace(s)`,
+          `${res.decks_imported.length} deck(s)`,
+          `${res.replays_imported.length} replay(s)`,
+          `${res.keys_installed.length} key(s)`,
+        ].join(" • ")
+      );
+    } catch (err) {
+      notify(
+        "error",
+        "Profile import failed",
+        err instanceof Error ? err.message : "Could not import profile bundle"
+      );
+    } finally {
+      setImportingBundle(false);
+    }
+  };
+
+  const handleEnableCompanionPairing = async () => {
+    setCompanionBusy(true);
+    try {
+      const res = await studioApi.enableCompanionPairing();
+      setCompanionPairingCode(res.pairing_code || null);
+      setCompanionCodeExpiresAt(
+        typeof res.expires_at === "number" ? res.expires_at : null
+      );
+      const statusRes = await studioApi.getCompanionStatus();
+      setCompanionStatus(statusRes);
+      notify(
+        "success",
+        "Website Companion Pairing Enabled",
+        res.pairing_code
+          ? `Enter port ${window.location.port || "local"} and code ${res.pairing_code} on the Website.`
+          : undefined
+      );
+    } catch (err) {
+      notify(
+        "error",
+        "Could not enable companion pairing",
+        err instanceof Error ? err.message : "Companion pairing failed"
+      );
+    } finally {
+      setCompanionBusy(false);
+    }
+  };
+
+  const handleRevokeCompanionPairing = async () => {
+    setCompanionBusy(true);
+    try {
+      await studioApi.revokeCompanionPairing();
+      setCompanionPairingCode(null);
+      setCompanionCodeExpiresAt(null);
+      const statusRes = await studioApi.getCompanionStatus();
+      setCompanionStatus(statusRes);
+      notify("info", "Website Companion Pairing Revoked");
+    } catch (err) {
+      notify(
+        "error",
+        "Could not revoke companion pairing",
+        err instanceof Error ? err.message : "Revoke failed"
+      );
+    } finally {
+      setCompanionBusy(false);
+    }
+  };
+
+  const handleCopyCompanionCode = async () => {
+    if (!companionPairingCode) return;
+    try {
+      await navigator.clipboard.writeText(companionPairingCode);
+      setCopiedCompanionCode(true);
+      window.setTimeout(() => setCopiedCompanionCode(false), 1800);
+    } catch {
+      notify("warning", "Clipboard unavailable", "Copy the 6-digit code manually.");
+    }
+  };
+
+  const getCompanionBridge = () => {
+    if (!companionBridgeRef.current) {
+      companionBridgeRef.current = new CompanionBridgeClient();
+    }
+    return companionBridgeRef.current;
+  };
+
+  const handleDetectCompanion = async () => {
+    setCompanionDetecting(true);
+    try {
+      const bridge = getCompanionBridge();
+      const trimmed = companionPortInput.trim();
+      const res = await bridge.detect(
+        trimmed ? { target: trimmed } : { ports: DEFAULT_COMPANION_PORTS }
+      );
+      if (res.detected && res.baseUrl) {
+        setCompanionDetectedUrl(res.baseUrl);
+        try {
+          const parsedUrl = new URL(res.baseUrl);
+          if (parsedUrl.port) {
+            setCompanionPortInput(parsedUrl.port);
+          }
+        } catch {
+          // Ignore URL parse issues.
+        }
+        setCompanionPaired(res.paired);
+        notify(
+          res.paired ? "success" : "info",
+          res.paired
+            ? `Connected to Desktop Studio (${res.baseUrl})`
+            : `Detected Desktop Studio at ${res.baseUrl}`,
+          res.paired
+            ? "Ready for 1-click Push/Pull sync."
+            : res.pairingActive
+              ? "Pairing is active — enter the 6-digit code to sync."
+              : "Enable Website Companion Pairing in Desktop Studio first."
+        );
+      } else {
+        setCompanionDetectedUrl(null);
+        setCompanionPaired(false);
+        notify(
+          "warning",
+          "No Desktop Studio instance detected",
+          "Start the Desktop App and enable Website Companion Pairing, then verify the port."
+        );
+      }
+    } catch (err) {
+      notify(
+        "error",
+        "Companion detection failed",
+        err instanceof Error ? err.message : "Could not probe localhost"
+      );
+    } finally {
+      setCompanionDetecting(false);
+    }
+  };
+
+  const ensureCompanionPaired = async (): Promise<CompanionBridgeClient> => {
+    const bridge = getCompanionBridge();
+    const target = companionPortInput.trim() || companionDetectedUrl || "";
+    if (target) {
+      bridge.setBaseUrl(target);
+    }
+    if (!bridge.isPaired()) {
+      const code = companionCodeInput.trim();
+      if (!/^\d{6}$/.test(code)) {
+        throw new Error(
+          "Enter the Desktop App's localhost port and 6-digit pairing code."
+        );
+      }
+      await bridge.pair(code, target || undefined);
+      setCompanionPaired(true);
+      setCompanionDetectedUrl(bridge.getBaseUrl());
+    }
+    return bridge;
+  };
+
+  const handleCompanionPairOnly = async () => {
+    setCompanionSyncing("pair");
+    try {
+      const bridge = await ensureCompanionPaired();
+      notify(
+        "success",
+        "Paired with Desktop Studio",
+        bridge.getBaseUrl() || undefined
+      );
+    } catch (err) {
+      setCompanionPaired(false);
+      notify(
+        "error",
+        "Companion pairing failed",
+        err instanceof Error ? err.message : "Could not pair with Desktop App"
+      );
+    } finally {
+      setCompanionSyncing(null);
+    }
+  };
+
+  const handleCompanionSync = async (direction: "push" | "pull") => {
+    setCompanionSyncing(direction);
+    try {
+      const bridge = await ensureCompanionPaired();
+      const syncOpts = {
+        mode: importMode,
+        passphrase: exportPassphrase.trim() || undefined,
+      };
+      const result =
+        direction === "push"
+          ? await bridge.pushToDesktop(syncOpts)
+          : await bridge.pullFromDesktop(syncOpts);
+      setCompanionPaired(bridge.isPaired());
+      if (direction === "pull") {
+        await onRefresh();
+        void refreshStorageInfo();
+      }
+      notify(
+        "success",
+        direction === "push"
+          ? "Pushed Browser Profile to Desktop"
+          : "Pulled Desktop Profile to Browser",
+        `${result.baseUrl} • ${formatStorageBytes(result.exportResult.size_bytes)}`
+      );
+    } catch (err) {
+      const bridge = getCompanionBridge();
+      setCompanionPaired(bridge.isPaired());
+      notify(
+        "error",
+        direction === "push"
+          ? "Push to Desktop failed"
+          : "Pull from Desktop failed",
+        err instanceof Error ? err.message : "Companion sync failed"
+      );
+    } finally {
+      setCompanionSyncing(null);
+    }
+  };
+
+  const handleMirrorToDirectory = async () => {
+    setMirroringDirectory(true);
+    try {
+      const diff = await syncVfsToDirectory(new ProfileVfsStore());
+      notify(
+        "success",
+        "Mirrored Browser Profile to Local Folder",
+        `${diff.written} file(s) written cleanly.`
+      );
+    } catch (err) {
+      if (
+        err &&
+        typeof err === "object" &&
+        "name" in err &&
+        (err as { name?: unknown }).name === "AbortError"
+      ) {
+        return;
+      }
+      notify(
+        "error",
+        "Folder mirror failed",
+        err instanceof Error ? err.message : "Could not mirror profile to directory"
+      );
+    } finally {
+      setMirroringDirectory(false);
     }
   };
 
@@ -780,6 +1507,36 @@ export function PacksPage({
           </p>
         </div>
         <div className="header-actions">
+          {webMode ? (
+            <span
+              className={`badge ${
+                storageInfo?.persisted ? "badge-emerald" : "badge-cyan"
+              }`}
+              title={
+                storageInfo
+                  ? `IndexedDB storage: ${formatStorageBytes(
+                      storageInfo.usageBytes
+                    )} used${
+                      storageInfo.quotaBytes > 0
+                        ? ` of ${formatStorageBytes(storageInfo.quotaBytes)}`
+                        : ""
+                    }`
+                  : "Browser IndexedDB profile storage"
+              }
+            >
+              <Database size={13} />
+              <span>
+                {storageInfo?.persisted
+                  ? "Persistent Browser Storage active"
+                  : "Browser Storage (IndexedDB)"}
+                {storageInfo && storageInfo.quotaBytes > 0
+                  ? ` · ${formatStorageBytes(
+                      storageInfo.usageBytes
+                    )} / ${formatStorageBytes(storageInfo.quotaBytes)}`
+                  : ""}
+              </span>
+            </span>
+          ) : null}
           <button
             type="button"
             className="btn btn-cyan"
@@ -1081,7 +1838,7 @@ export function PacksPage({
                   id="settings-conflict-policy"
                   className="select"
                   value={currentPolicy}
-                  disabled={savingSettings || updatingPolicy || settingsLoading}
+                  disabled={savingSettings || updatingPolicy}
                   onChange={(e) =>
                     handleUpdateSettings(
                       { conflict_policy: e.target.value as ConflictPolicy },
@@ -1125,7 +1882,7 @@ export function PacksPage({
                   <input
                     type="checkbox"
                     checked={Boolean(studioSettings.allow_vanilla_lan_override)}
-                    disabled={savingSettings || settingsLoading}
+                    disabled={savingSettings}
                     onChange={(e) =>
                       handleUpdateSettings(
                         { allow_vanilla_lan_override: e.target.checked },
@@ -1243,7 +2000,7 @@ export function PacksPage({
                     id="settings-p2p-tunnel-mode"
                     className="select"
                     value={studioSettings.p2p_tunnel_mode || "auto"}
-                    disabled={savingSettings || settingsLoading}
+                    disabled={savingSettings}
                     onChange={(e) =>
                       handleUpdateSettings(
                         { p2p_tunnel_mode: e.target.value as P2PTunnelMode },
@@ -1308,6 +2065,698 @@ export function PacksPage({
                   <span>{savingSettings ? "Saving..." : "Save Relay Settings"}</span>
                 </button>
               </div>
+            </div>
+
+            {/* Web Mode & Cross-Play Settings */}
+            <div
+              style={{
+                paddingTop: 12,
+                borderTop: "1px solid var(--border-subtle)",
+                display: "flex",
+                flexDirection: "column",
+                gap: 10,
+              }}
+            >
+              <div className="grid-2">
+                <div className="field-group">
+                  <label className="field-label" htmlFor="settings-edge-proxy-url">
+                    Edge Proxy URL (Web Mode GitHub CORS Proxy)
+                  </label>
+                  <input
+                    id="settings-edge-proxy-url"
+                    type="text"
+                    className="input mono"
+                    value={edgeProxyUrlDraft}
+                    onChange={(e) => handleEdgeProxyDraftChange(e.target.value)}
+                    placeholder="https://proxy.example.com (for CORS-blocked GitHub OAuth/Releases)"
+                  />
+                  <span style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
+                    Used in Browser Web Mode to proxy GitHub OAuth device flow
+                    and release downloads.
+                  </span>
+                </div>
+
+                <div className="field-group">
+                  <label className="field-label" htmlFor="settings-web-relay-url">
+                    Web Room Relay URL (Browser &lt;-&gt; Desktop Cross-Play)
+                  </label>
+                  <input
+                    id="settings-web-relay-url"
+                    type="text"
+                    className="input mono"
+                    value={webRelayUrlDraft}
+                    onChange={(e) => setWebRelayUrlDraft(e.target.value)}
+                    placeholder="wss://relay.example.com (blank = default relay)"
+                  />
+                  <span style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
+                    WebSocket room relay URL for Browser &lt;-&gt; Desktop
+                    cross-play duels.
+                  </span>
+                </div>
+              </div>
+
+              <div className="field-group">
+                <label className="field-label" htmlFor="settings-official-art-cdn">
+                  Official Card Art CDN Template
+                </label>
+                <input
+                  id="settings-official-art-cdn"
+                  type="text"
+                  className="input mono"
+                  value={officialArtCdnDraft}
+                  onChange={(e) => setOfficialArtCdnDraft(e.target.value)}
+                  placeholder={OFFICIAL_ART_CDN_TEMPLATE}
+                />
+                <span style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
+                  Template containing <span className="mono">{"{code}"}</span>{" "}
+                  for official YGOPRODeck artwork previews in Web Mode.
+                </span>
+              </div>
+
+              <div style={{ display: "flex", justifyContent: "flex-end" }}>
+                <button
+                  type="button"
+                  className="btn btn-cyan btn-sm"
+                  disabled={savingSettings || settingsLoading}
+                  onClick={() => void handleSaveWebSettings()}
+                >
+                  <Save size={13} />
+                  <span>{savingSettings ? "Saving..." : "Save Web Settings"}</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        ) : null}
+      </section>
+
+      {/* Portable Profile Migration (Website <-> Desktop App) */}
+      <section className="panel" style={{ marginBottom: 16 }}>
+        <div
+          className="panel-header"
+          style={{ marginBottom: showMigrationPanel ? 14 : 0, cursor: "pointer" }}
+          onClick={() => setShowMigrationPanel((v) => !v)}
+        >
+          <h2 className="panel-title">
+            <FolderSync size={16} color="var(--accent-amber)" />
+            <span>Portable Profile Migration</span>
+            <span className="badge badge-cyan">Website &lt;-&gt; Desktop App</span>
+            {webMode && storageInfo ? (
+              <span
+                className={`badge ${
+                  storageInfo.persisted ? "badge-emerald" : "badge-amber"
+                }`}
+              >
+                <Database size={11} />
+                <span>
+                  {storageInfo.persisted
+                    ? "Persistent Browser Storage active"
+                    : "Best-Effort Storage"}
+                </span>
+              </span>
+            ) : null}
+          </h2>
+          <button
+            type="button"
+            className="btn btn-ghost btn-sm"
+            onClick={(e) => {
+              e.stopPropagation();
+              setShowMigrationPanel((v) => !v);
+            }}
+            aria-expanded={showMigrationPanel}
+          >
+            <span>{showMigrationPanel ? "Collapse" : "Open Migration"}</span>
+            {showMigrationPanel ? (
+              <ChevronUp size={14} />
+            ) : (
+              <ChevronDown size={14} />
+            )}
+          </button>
+        </div>
+
+        {showMigrationPanel ? (
+          <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+            <div className="grid-2">
+              {/* Export Profile Bundle */}
+              <div className="migration-subcard">
+                <h3 className="migration-subcard-title">
+                  <Download size={15} color="var(--accent-amber)" />
+                  <span>Export Profile Bundle (.edopro-profile.zip)</span>
+                </h3>
+                <p
+                  style={{
+                    margin: 0,
+                    fontSize: 12,
+                    color: "var(--text-secondary)",
+                  }}
+                >
+                  Package your creator keys, workspaces, subscribed packs,
+                  friends, decks, and replays into a portable{" "}
+                  <span className="mono">.edopro-profile.zip</span> archive.
+                </p>
+
+                <div className="migration-checkbox-grid">
+                  <label className="checkbox-row">
+                    <input
+                      type="checkbox"
+                      checked={exportIncludeKeys}
+                      onChange={(e) => setExportIncludeKeys(e.target.checked)}
+                    />
+                    <span style={{ fontSize: 12.5 }}>Include keys</span>
+                  </label>
+                  <label className="checkbox-row">
+                    <input
+                      type="checkbox"
+                      checked={exportIncludeWorkspaces}
+                      onChange={(e) =>
+                        setExportIncludeWorkspaces(e.target.checked)
+                      }
+                    />
+                    <span style={{ fontSize: 12.5 }}>Workspaces</span>
+                  </label>
+                  <label className="checkbox-row">
+                    <input
+                      type="checkbox"
+                      checked={exportIncludeDecks}
+                      onChange={(e) => setExportIncludeDecks(e.target.checked)}
+                    />
+                    <span style={{ fontSize: 12.5 }}>Decks</span>
+                  </label>
+                  <label className="checkbox-row">
+                    <input
+                      type="checkbox"
+                      checked={exportIncludeReplays}
+                      onChange={(e) => setExportIncludeReplays(e.target.checked)}
+                    />
+                    <span style={{ fontSize: 12.5 }}>Replays</span>
+                  </label>
+                </div>
+
+                <div className="field-group">
+                  <label
+                    className="field-label"
+                    htmlFor="migration-export-passphrase"
+                  >
+                    Passphrase (optional, encrypts Creator Keypair)
+                  </label>
+                  <input
+                    id="migration-export-passphrase"
+                    type="password"
+                    className="input"
+                    value={exportPassphrase}
+                    onChange={(e) => setExportPassphrase(e.target.value)}
+                    placeholder="Optional passphrase to encrypt Ed25519 keys"
+                  />
+                </div>
+
+                <div
+                  style={{
+                    display: "flex",
+                    flexWrap: "wrap",
+                    gap: 8,
+                    alignItems: "center",
+                  }}
+                >
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-sm"
+                    disabled={exportingBundle}
+                    onClick={() => void handleExportProfileBundle()}
+                  >
+                    <Download size={14} />
+                    <span>
+                      {exportingBundle
+                        ? "Exporting..."
+                        : "Export .edopro-profile.zip"}
+                    </span>
+                  </button>
+
+                  {directorySyncSupported ? (
+                    <button
+                      type="button"
+                      className="btn btn-cyan btn-sm"
+                      disabled={mirroringDirectory}
+                      onClick={() => void handleMirrorToDirectory()}
+                    >
+                      <FolderSync size={14} />
+                      <span>
+                        {mirroringDirectory
+                          ? "Mirroring..."
+                          : "Mirror Profile to Local Folder"}
+                      </span>
+                    </button>
+                  ) : null}
+                </div>
+              </div>
+
+              {/* Import Profile Bundle */}
+              <div className="migration-subcard">
+                <h3 className="migration-subcard-title">
+                  <Upload size={15} color="var(--accent-cyan)" />
+                  <span>Import Profile Bundle (.edopro-profile.zip)</span>
+                </h3>
+                <p
+                  style={{
+                    margin: 0,
+                    fontSize: 12,
+                    color: "var(--text-secondary)",
+                  }}
+                >
+                  Inspect a portable bundle before applying it as{" "}
+                  <strong>Merge</strong> (recommended) or{" "}
+                  <strong>Replace</strong>.
+                </p>
+
+                <div className="field-group">
+                  <label className="field-label" htmlFor="migration-import-file">
+                    Bundle Archive (.zip / .edopro-profile.zip)
+                  </label>
+                  <input
+                    id="migration-import-file"
+                    type="file"
+                    accept=".zip,.edopro-profile.zip"
+                    className="input"
+                    onChange={(e) =>
+                      void handleImportFileChange(e.target.files?.[0] ?? null)
+                    }
+                  />
+                  {importFileName ? (
+                    <span style={{ fontSize: 11.5, color: "var(--accent-cyan)" }}>
+                      Selected: <span className="mono">{importFileName}</span>
+                    </span>
+                  ) : null}
+                </div>
+
+                <div className="inline-form">
+                  <div className="input-grow">
+                    <label
+                      className="field-label"
+                      htmlFor="migration-import-passphrase"
+                    >
+                      Passphrase (if keys are encrypted)
+                    </label>
+                    <input
+                      id="migration-import-passphrase"
+                      type="password"
+                      className="input"
+                      value={importPassphrase}
+                      onChange={(e) => setImportPassphrase(e.target.value)}
+                      placeholder="Optional decryption passphrase"
+                    />
+                  </div>
+                  {importBundleB64 ? (
+                    <div style={{ display: "flex", alignItems: "flex-end" }}>
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-ghost"
+                        disabled={previewingBundle}
+                        onClick={() =>
+                          void runBundlePreview(importBundleB64, importPassphrase)
+                        }
+                      >
+                        <RefreshCw
+                          size={13}
+                          className={previewingBundle ? "spin" : ""}
+                        />
+                        <span>Preview</span>
+                      </button>
+                    </div>
+                  ) : null}
+                </div>
+
+                {importPreview ? (
+                  <div
+                    className={`callout ${
+                      importPreview.passphrase_required &&
+                      !importPreview.passphrase_valid
+                        ? "callout-amber"
+                        : "callout-cyan"
+                    }`}
+                    style={{ flexDirection: "column", gap: 6 }}
+                  >
+                    <div
+                      style={{
+                        display: "flex",
+                        flexWrap: "wrap",
+                        gap: 6,
+                        alignItems: "center",
+                      }}
+                    >
+                      <strong>Manifest Summary</strong>
+                      <span className="badge mono">
+                        {importPreview.workspaces.length} workspace(s)
+                      </span>
+                      <span className="badge mono">
+                        {importPreview.subscribed_packs} pack(s)
+                      </span>
+                      <span className="badge mono">
+                        {importPreview.friends_count} friend(s)
+                      </span>
+                      <span className="badge mono">
+                        {importPreview.decks_count} deck(s)
+                      </span>
+                      <span className="badge mono">
+                        {importPreview.replays_count} replay(s)
+                      </span>
+                    </div>
+                    <div style={{ fontSize: 12 }}>
+                      Creator ID:{" "}
+                      <span className="mono">
+                        {importPreview.creator_identity?.creator_id || "none"}
+                      </span>{" "}
+                      • Keys:{" "}
+                      {importPreview.includes_keys
+                        ? importPreview.keys_encrypted
+                          ? importPreview.passphrase_valid
+                            ? "Encrypted (passphrase unlocked)"
+                            : "Encrypted (passphrase required)"
+                          : `Included (${importPreview.key_creator_ids.join(", ") || "unencrypted"})`
+                        : "Not included"}
+                    </div>
+                  </div>
+                ) : null}
+
+                <div className="grid-2" style={{ gap: 10 }}>
+                  <div className="field-group">
+                    <label
+                      className="field-label"
+                      htmlFor="migration-import-mode"
+                    >
+                      Import Mode
+                    </label>
+                    <select
+                      id="migration-import-mode"
+                      className="select"
+                      value={importMode}
+                      onChange={(e) =>
+                        setImportMode(
+                          e.target.value === "replace" ? "replace" : "merge"
+                        )
+                      }
+                    >
+                      <option value="merge">Merge (Recommended)</option>
+                      <option value="replace">Replace Existing Profile</option>
+                    </select>
+                  </div>
+                  <div
+                    style={{
+                      display: "flex",
+                      alignItems: "flex-end",
+                      paddingBottom: 6,
+                    }}
+                  >
+                    <label className="checkbox-row">
+                      <input
+                        type="checkbox"
+                        checked={overwriteExistingKeys}
+                        onChange={(e) =>
+                          setOverwriteExistingKeys(e.target.checked)
+                        }
+                      />
+                      <span style={{ fontSize: 12 }}>
+                        Overwrite existing keys
+                      </span>
+                    </label>
+                  </div>
+                </div>
+
+                <div>
+                  <button
+                    type="button"
+                    className="btn btn-cyan btn-sm"
+                    disabled={!importBundleB64 || importingBundle}
+                    onClick={() => void handleImportProfileBundle()}
+                  >
+                    <Upload size={14} />
+                    <span>
+                      {importingBundle ? "Importing..." : "Import Bundle"}
+                    </span>
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            {/* Live Desktop Companion Sync */}
+            <div className="migration-subcard">
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  flexWrap: "wrap",
+                  gap: 10,
+                }}
+              >
+                <h3 className="migration-subcard-title">
+                  {webMode ? (
+                    <Plug size={15} color="var(--accent-emerald)" />
+                  ) : (
+                    <KeyRound size={15} color="var(--accent-emerald)" />
+                  )}
+                  <span>
+                    {webMode
+                      ? "Live Desktop Companion Sync"
+                      : "Website Companion Pairing"}
+                  </span>
+                </h3>
+                {webMode ? (
+                  <span
+                    className={`badge ${
+                      companionPaired ? "badge-emerald" : "badge-amber"
+                    }`}
+                  >
+                    {companionPaired
+                      ? `Paired (${companionDetectedUrl || companionPortInput})`
+                      : companionDetectedUrl
+                        ? `Detected (${companionDetectedUrl})`
+                        : "Not paired"}
+                  </span>
+                ) : (
+                  <span
+                    className={`badge ${
+                      companionStatus?.enabled ? "badge-emerald" : "badge-amber"
+                    }`}
+                  >
+                    {companionLoading
+                      ? "Checking..."
+                      : companionStatus?.enabled
+                        ? `Enabled (${companionStatus.paired_count ?? 0} paired)`
+                        : "Disabled"}
+                  </span>
+                )}
+              </div>
+
+              {!webMode ? (
+                <div
+                  style={{
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 10,
+                  }}
+                >
+                  <p
+                    style={{
+                      margin: 0,
+                      fontSize: 12,
+                      color: "var(--text-secondary)",
+                    }}
+                  >
+                    Allow the EDOPro Studio Website to securely push or pull
+                    your profile over localhost (port{" "}
+                    <span className="mono">
+                      {window.location.port || "local"}
+                    </span>
+                    ). Pairing stays in memory only and expires automatically.
+                  </p>
+
+                  {companionPairingCode ? (
+                    <div className="code-box">
+                      <span>
+                        Pairing Code:{" "}
+                        <strong style={{ fontSize: 15, letterSpacing: "0.14em" }}>
+                          {companionPairingCode}
+                        </strong>
+                        {companionCodeExpiresAt ? (
+                          <span
+                            style={{
+                              marginLeft: 10,
+                              fontSize: 11,
+                              color: "var(--text-secondary)",
+                            }}
+                          >
+                            (expires{" "}
+                            {new Date(
+                              companionCodeExpiresAt * 1000
+                            ).toLocaleTimeString()}
+                            )
+                          </span>
+                        ) : null}
+                      </span>
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-ghost"
+                        onClick={() => void handleCopyCompanionCode()}
+                      >
+                        {copiedCompanionCode ? (
+                          <Check size={13} />
+                        ) : (
+                          <Copy size={13} />
+                        )}
+                        <span>
+                          {copiedCompanionCode ? "Copied" : "Copy Code"}
+                        </span>
+                      </button>
+                    </div>
+                  ) : null}
+
+                  <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
+                    <button
+                      type="button"
+                      className="btn btn-cyan btn-sm"
+                      disabled={companionBusy}
+                      onClick={() => void handleEnableCompanionPairing()}
+                    >
+                      <KeyRound size={13} />
+                      <span>
+                        {companionBusy
+                          ? "Updating..."
+                          : companionPairingCode
+                            ? "Generate New Code"
+                            : "Enable Website Companion Pairing"}
+                      </span>
+                    </button>
+                    {companionStatus?.enabled ? (
+                      <button
+                        type="button"
+                        className="btn btn-danger btn-sm"
+                        disabled={companionBusy}
+                        onClick={() => void handleRevokeCompanionPairing()}
+                      >
+                        <Unplug size={13} />
+                        <span>Revoke Pairing</span>
+                      </button>
+                    ) : null}
+                  </div>
+                </div>
+              ) : (
+                <div
+                  style={{
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 10,
+                  }}
+                >
+                  <p
+                    style={{
+                      margin: 0,
+                      fontSize: 12,
+                      color: "var(--text-secondary)",
+                    }}
+                  >
+                    Connect directly to your running Desktop App over{" "}
+                    <span className="mono">127.0.0.1</span> to push browser
+                    decks/cards to Desktop or pull your Desktop profile into the
+                    browser.
+                  </p>
+
+                  <div className="grid-2" style={{ gap: 10 }}>
+                    <div className="field-group">
+                      <label
+                        className="field-label"
+                        htmlFor="companion-port-input"
+                      >
+                        Desktop Companion Port or Localhost URL
+                      </label>
+                      <div className="inline-form">
+                        <div className="input-grow">
+                          <input
+                            id="companion-port-input"
+                            type="text"
+                            className="input mono"
+                            value={companionPortInput}
+                            onChange={(e) => {
+                              setCompanionPortInput(e.target.value);
+                              setCompanionPaired(false);
+                              companionBridgeRef.current?.clearPairing();
+                            }}
+                            placeholder="e.g. 7910 or http://127.0.0.1:7910"
+                          />
+                        </div>
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-ghost"
+                          disabled={companionDetecting}
+                          onClick={() => void handleDetectCompanion()}
+                        >
+                          <Search size={13} />
+                          <span>
+                            {companionDetecting ? "Detecting..." : "Detect"}
+                          </span>
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="field-group">
+                      <label
+                        className="field-label"
+                        htmlFor="companion-code-input"
+                      >
+                        6-Digit Pairing Code (from Desktop App)
+                      </label>
+                      <input
+                        id="companion-code-input"
+                        type="text"
+                        className="input mono"
+                        value={companionCodeInput}
+                        onChange={(e) => setCompanionCodeInput(e.target.value)}
+                        placeholder="6-digit code"
+                        maxLength={6}
+                      />
+                    </div>
+                  </div>
+
+                  <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
+                    {!companionPaired ? (
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-ghost"
+                        disabled={companionSyncing !== null}
+                        onClick={() => void handleCompanionPairOnly()}
+                      >
+                        <Plug size={13} />
+                        <span>
+                          {companionSyncing === "pair" ? "Pairing..." : "Pair"}
+                        </span>
+                      </button>
+                    ) : null}
+                    <button
+                      type="button"
+                      className="btn btn-primary btn-sm"
+                      disabled={companionSyncing !== null}
+                      onClick={() => void handleCompanionSync("push")}
+                    >
+                      <ArrowUpFromLine size={13} />
+                      <span>
+                        {companionSyncing === "push"
+                          ? "Pushing..."
+                          : "Push Profile to Desktop"}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-cyan btn-sm"
+                      disabled={companionSyncing !== null}
+                      onClick={() => void handleCompanionSync("pull")}
+                    >
+                      <ArrowDownToLine size={13} />
+                      <span>
+                        {companionSyncing === "pull"
+                          ? "Pulling..."
+                          : "Pull Profile from Desktop"}
+                      </span>
+                    </button>
+                  </div>
+                </div>
+              )}
             </div>
           </div>
         ) : null}
@@ -1429,6 +2878,24 @@ export function PacksPage({
                   </button>
                   <button
                     type="button"
+                    className="btn btn-sm btn-ghost"
+                    disabled={isBusy}
+                    onClick={() => void handleCopySubscribeLink(sub)}
+                    title="Copy shareable ?subscribe=... link"
+                  >
+                    {copiedPackLinkKey === sub.pack_key ? (
+                      <Check size={13} />
+                    ) : (
+                      <Link2 size={13} />
+                    )}
+                    <span>
+                      {copiedPackLinkKey === sub.pack_key
+                        ? "Link Copied"
+                        : "Copy Subscribe Link"}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
                     className="btn btn-sm btn-danger"
                     disabled={isBusy}
                     onClick={() => setUnsubscribeTarget(sub)}
@@ -1536,15 +3003,11 @@ export function PacksPage({
                   <div className="preview-card-list">
                     {filteredPreviewCards.map((card) => (
                       <div key={card.passcode} className="preview-card-item">
-                        <img
-                          className="preview-card-art"
-                          src={getArtPreviewUrl(
-                            previewData.pack_key,
-                            card.passcode,
-                            true
-                          )}
-                          alt={card.name}
-                          loading="lazy"
+                        <PackPreviewCardArt
+                          packKey={previewData.pack_key}
+                          passcode={card.passcode}
+                          name={card.name}
+                          officialArtCdnTemplate={officialArtCdnDraft}
                         />
                         <div style={{ minWidth: 0, flex: 1 }}>
                           <div

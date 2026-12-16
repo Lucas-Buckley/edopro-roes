@@ -8,6 +8,7 @@ import {
   ChevronDown,
   ChevronUp,
   Copy,
+  Download,
   ExternalLink,
   FlaskConical,
   Github,
@@ -23,6 +24,9 @@ import {
   XCircle,
 } from "lucide-react";
 import {
+  getStudioCapabilities,
+  getStudioTransport,
+  isWebMode,
   studioApi,
   type CardRecord,
   type DependencyUpdateItem,
@@ -187,6 +191,17 @@ export function PublishPanel({
   const [managingKey, setManagingKey] = useState(false);
   const [showMigrationAndKeys, setShowMigrationAndKeys] = useState(false);
 
+  // 6. Web Mode CORS Edge Proxy, session-only token notice, & .edopro-profile.zip backup
+  const webMode = isWebMode();
+  const [edgeProxyUrl, setEdgeProxyUrl] = useState<string>(
+    () => getStudioCapabilities().defaultEdgeProxyUrl || ""
+  );
+  const [showEdgeProxyConfig, setShowEdgeProxyConfig] = useState(false);
+  const [edgeProxyDraft, setEdgeProxyDraft] = useState("");
+  const [savingEdgeProxy, setSavingEdgeProxy] = useState(false);
+  const [downloadingBundle, setDownloadingBundle] = useState(false);
+  const keyBackupSectionRef = useRef<HTMLDivElement | null>(null);
+
   useEffect(() => {
     setMovedToInput(movedTo || "");
   }, [movedTo]);
@@ -240,6 +255,31 @@ export function PublishPanel({
       clearPollTimer();
     };
   }, [refreshAuthStatus, clearPollTimer]);
+
+  useEffect(() => {
+    if (!webMode) return;
+    let cancelled = false;
+    studioApi
+      .getSettings()
+      .then((res) => {
+        if (cancelled) return;
+        const configured = (
+          res.settings?.edgeProxyUrl ??
+          getStudioCapabilities().defaultEdgeProxyUrl ??
+          ""
+        )
+          .trim()
+          .replace(/\/+$/, "");
+        setEdgeProxyUrl(configured);
+        setEdgeProxyDraft(configured);
+      })
+      .catch(() => {
+        // Ignore non-fatal settings lookup failure
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [webMode]);
 
   const checkPinnedDepUpdates = useCallback(async () => {
     if (!creatorId || !packId) {
@@ -597,12 +637,113 @@ export function PublishPanel({
     try {
       await studioApi.publishAuthLogout();
       await refreshAuthStatus();
-      onToast("info", "Cleared stored Studio GitHub credentials.");
+      onToast(
+        "info",
+        webMode
+          ? "Signed out and cleared session-only GitHub token."
+          : "Cleared stored Studio GitHub credentials."
+      );
     } catch (err) {
       onToast(
         "error",
         err instanceof Error ? err.message : "Failed to sign out"
       );
+    }
+  };
+
+  const handleSaveEdgeProxy = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const normalized = edgeProxyDraft.trim().replace(/\/+$/, "");
+    setSavingEdgeProxy(true);
+    try {
+      const res = await studioApi.updateSettings({ edgeProxyUrl: normalized });
+      const nextUrl = (res.settings?.edgeProxyUrl ?? normalized)
+        .trim()
+        .replace(/\/+$/, "");
+      setEdgeProxyUrl(nextUrl);
+      const transport = getStudioTransport() as {
+        setEdgeProxyUrl?: (url: string) => void;
+      };
+      transport.setEdgeProxyUrl?.(nextUrl);
+      setShowEdgeProxyConfig(false);
+      onToast(
+        "success",
+        nextUrl
+          ? `Saved CORS Edge Proxy URL: ${nextUrl}`
+          : "Cleared CORS Edge Proxy URL."
+      );
+    } catch (err) {
+      onToast(
+        "error",
+        err instanceof Error ? err.message : "Failed to save Edge Proxy URL"
+      );
+    } finally {
+      setSavingEdgeProxy(false);
+    }
+  };
+
+  const handleDownloadProfileBackup = async () => {
+    setDownloadingBundle(true);
+    try {
+      const res = await studioApi.exportProfileBundle({
+        include_keys: true,
+        include_workspaces: true,
+        include_decks: true,
+        include_replays: true,
+      });
+      if (!res.bundle_b64) {
+        throw new Error("Profile bundle export did not return ZIP bytes.");
+      }
+      const raw = atob(res.bundle_b64);
+      const bytes = new Uint8Array(raw.length);
+      for (let i = 0; i < raw.length; i += 1) {
+        bytes[i] = raw.charCodeAt(i);
+      }
+      const blob = new Blob([bytes], { type: "application/zip" });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = res.filename || "edopro-studio.edopro-profile.zip";
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+      onToast(
+        "success",
+        `Downloaded ${link.download} (${(res.size_bytes / 1024).toFixed(1)} KiB) with your Ed25519 signing keys!`
+      );
+    } catch (err) {
+      onToast(
+        "error",
+        err instanceof Error
+          ? err.message
+          : "Failed to export .edopro-profile.zip backup"
+      );
+    } finally {
+      setDownloadingBundle(false);
+    }
+  };
+
+  const handleOpenKeyExportBackup = async () => {
+    setShowMigrationAndKeys(true);
+    setManagingKey(true);
+    try {
+      const res = await studioApi.exportCreatorKey(creatorId);
+      setExportedKeyJson(JSON.stringify(res.keypair, null, 2));
+      onToast("success", `Loaded Ed25519 key backup for ${creatorId}.`);
+      window.setTimeout(() => {
+        keyBackupSectionRef.current?.scrollIntoView({
+          behavior: "smooth",
+          block: "nearest",
+        });
+      }, 60);
+    } catch (err) {
+      onToast(
+        "error",
+        err instanceof Error ? err.message : "Failed to export signing key"
+      );
+    } finally {
+      setManagingKey(false);
     }
   };
 
@@ -1035,6 +1176,94 @@ export function PublishPanel({
             </div>
           </div>
 
+          {webMode ? (
+            <div style={{ display: "flex", flexDirection: "column", gap: 8, marginBottom: 12 }}>
+              <div
+                className={`callout ${edgeProxyUrl ? "callout-cyan" : "callout-amber"}`}
+                style={{
+                  justifyContent: "space-between",
+                  alignItems: "center",
+                  flexWrap: "wrap",
+                  gap: 8,
+                  fontSize: 12,
+                }}
+              >
+                <div style={{ display: "flex", alignItems: "flex-start", gap: 8, flex: 1, minWidth: 220 }}>
+                  {edgeProxyUrl ? (
+                    <Globe size={15} style={{ flexShrink: 0, marginTop: 2 }} />
+                  ) : (
+                    <AlertTriangle size={15} style={{ flexShrink: 0, marginTop: 2 }} />
+                  )}
+                  <div>
+                    {edgeProxyUrl ? (
+                      <>
+                        <strong>CORS Edge Proxy Active:</strong> Device Flow &amp;
+                        GitHub Releases route through{" "}
+                        <span className="mono">{edgeProxyUrl}</span>.
+                      </>
+                    ) : (
+                      <>
+                        <strong>CORS Edge Proxy Not Configured:</strong>{" "}
+                        Browser Web Mode requires <span className="mono">settings.edgeProxyUrl</span>{" "}
+                        to proxy GitHub Device Flow &amp; Release API requests.
+                        Configure it in <strong>Custom Packs → Studio Settings</strong>{" "}
+                        (or pass <span className="mono">?edge_proxy=https://...</span>),
+                        or click Configure here.
+                      </>
+                    )}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-sm"
+                  onClick={() => {
+                    setEdgeProxyDraft(edgeProxyUrl);
+                    setShowEdgeProxyConfig((v) => !v);
+                  }}
+                >
+                  <span>
+                    {showEdgeProxyConfig
+                      ? "Hide Proxy"
+                      : edgeProxyUrl
+                      ? "Change Proxy"
+                      : "Configure Edge Proxy"}
+                  </span>
+                </button>
+              </div>
+
+              {showEdgeProxyConfig ? (
+                <form
+                  onSubmit={handleSaveEdgeProxy}
+                  className="inline-form"
+                  style={{
+                    padding: 10,
+                    borderRadius: "var(--radius-sm)",
+                    background: "var(--bg-elevated)",
+                    border: "1px solid var(--border-subtle)",
+                  }}
+                >
+                  <div className="input-grow">
+                    <input
+                      type="url"
+                      className="input mono"
+                      value={edgeProxyDraft}
+                      onChange={(e) => setEdgeProxyDraft(e.target.value)}
+                      placeholder="https://edopro-edge-proxy.your-worker.workers.dev"
+                      aria-label="CORS Edge Proxy URL"
+                    />
+                  </div>
+                  <button
+                    type="submit"
+                    className="btn btn-cyan btn-sm"
+                    disabled={savingEdgeProxy}
+                  >
+                    <span>{savingEdgeProxy ? "Saving..." : "Save Edge Proxy"}</span>
+                  </button>
+                </form>
+              ) : null}
+            </div>
+          ) : null}
+
           {authStatus?.authenticated ? (
             <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
               <div className="list-row">
@@ -1067,6 +1296,11 @@ export function PublishPanel({
                           {formatAuthModeLabel(activeAuthMode)}
                         </span>
                       ) : null}
+                      {webMode ? (
+                        <span className="badge badge-amber" style={{ fontSize: 10.5 }}>
+                          Session-only GitHub token
+                        </span>
+                      ) : null}
                     </div>
                   </div>
                 </div>
@@ -1086,10 +1320,24 @@ export function PublishPanel({
                     onClick={handleLogout}
                   >
                     <LogOut size={13} />
-                    <span>Sign Out</span>
+                    <span>{webMode ? "Sign Out & Clear Token" : "Sign Out"}</span>
                   </button>
                 </div>
               </div>
+
+              {webMode ? (
+                <div className="callout callout-amber" style={{ fontSize: 12 }}>
+                  <Lock size={14} style={{ flexShrink: 0, marginTop: 1 }} />
+                  <div>
+                    <strong>Session-only GitHub token:</strong> Stored only for
+                    this browser session and excluded from{" "}
+                    <span className="mono">.edopro-profile.zip</span> backups. On
+                    a shared or locked-down laptop, click{" "}
+                    <strong>Sign Out &amp; Clear Token</strong> immediately after
+                    publishing.
+                  </div>
+                </div>
+              ) : null}
 
               {grantedRepos && grantedRepos.length > 0 ? (
                 <div className="callout callout-cyan" style={{ fontSize: 12 }}>
@@ -1451,6 +1699,19 @@ export function PublishPanel({
                   </form>
                 ) : null}
               </div>
+
+              {webMode ? (
+                <div className="callout" style={{ fontSize: 11.5 }}>
+                  <Lock size={13} style={{ flexShrink: 0, marginTop: 1 }} />
+                  <span>
+                    <strong>Session-only GitHub token:</strong> In Browser Mode,
+                    your GitHub token stays strictly in this browser session and
+                    is never exported in{" "}
+                    <span className="mono">.edopro-profile.zip</span> — sign out
+                    anytime on shared or locked-down laptops.
+                  </span>
+                </div>
+              ) : null}
             </div>
           )}
         </section>
@@ -1684,6 +1945,35 @@ export function PublishPanel({
           </div>
         </div>
 
+        {webMode && !dryRun ? (
+          <div
+            className={`callout ${edgeProxyUrl ? "callout-cyan" : "callout-amber"}`}
+            style={{ fontSize: 12, marginBottom: 12 }}
+          >
+            {edgeProxyUrl ? (
+              <Globe size={14} style={{ flexShrink: 0, marginTop: 1 }} />
+            ) : (
+              <AlertTriangle size={14} style={{ flexShrink: 0, marginTop: 1 }} />
+            )}
+            <span>
+              {edgeProxyUrl ? (
+                <>
+                  GitHub Release API uploads will route through your CORS Edge
+                  Proxy (<span className="mono">{edgeProxyUrl}</span>).
+                </>
+              ) : (
+                <>
+                  Live GitHub Release publishing in Browser Mode requires a
+                  configured CORS Edge Proxy (<span className="mono">settings.edgeProxyUrl</span>).
+                  Configure it above or in <strong>Custom Packs → Studio Settings</strong>,
+                  or enable <strong>Dry Run</strong> to test bundle signing
+                  offline.
+                </>
+              )}
+            </span>
+          </div>
+        ) : null}
+
         <div
           style={{
             display: "flex",
@@ -1796,12 +2086,91 @@ export function PublishPanel({
                 Ed25519 TOFU Key: {publishResult.public_key}
               </div>
             ) : null}
+
+            {webMode && !publishResult.dry_run ? (
+              <div
+                className="callout callout-amber"
+                style={{
+                  flexDirection: "column",
+                  gap: 10,
+                  marginTop: 4,
+                }}
+              >
+                <div
+                  style={{
+                    display: "flex",
+                    alignItems: "flex-start",
+                    gap: 8,
+                    fontWeight: 600,
+                  }}
+                >
+                  <KeyRound size={16} style={{ flexShrink: 0, marginTop: 1 }} />
+                  <div>
+                    <div>Backup Your Creator Signing Key</div>
+                    <div
+                      style={{
+                        fontWeight: 400,
+                        fontSize: 12,
+                        marginTop: 3,
+                        lineHeight: 1.45,
+                      }}
+                    >
+                      In Browser Web Mode, your Ed25519 signing key for{" "}
+                      <span className="mono">{creatorId}</span> is stored in
+                      browser IndexedDB/OPFS. Download a{" "}
+                      <span className="mono">.edopro-profile.zip</span> backup
+                      or export your key JSON now so clearing browser data never
+                      locks you out of updating{" "}
+                      <span className="mono">{packKey}</span>.
+                    </div>
+                  </div>
+                </div>
+                <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-sm"
+                    disabled={downloadingBundle}
+                    onClick={handleDownloadProfileBackup}
+                  >
+                    {downloadingBundle ? (
+                      <RefreshCw size={13} className="spin" />
+                    ) : (
+                      <Download size={13} />
+                    )}
+                    <span>
+                      {downloadingBundle
+                        ? "Exporting Backup..."
+                        : "Download .edopro-profile.zip Backup"}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-cyan btn-sm"
+                    disabled={managingKey}
+                    onClick={handleOpenKeyExportBackup}
+                  >
+                    <KeyRound size={13} />
+                    <span>Export Ed25519 Key JSON</span>
+                  </button>
+                  {authStatus?.authenticated ? (
+                    <button
+                      type="button"
+                      className="btn btn-danger btn-sm"
+                      onClick={handleLogout}
+                    >
+                      <LogOut size={13} />
+                      <span>Sign Out Now (Shared Laptop)</span>
+                    </button>
+                  ) : null}
+                </div>
+              </div>
+            ) : null}
           </div>
         ) : null}
       </section>
 
       {/* 5. Creator Identity Anchor, Host Migration (moved_to) & Key Backup */}
-      <section className="panel" style={{ marginTop: 0 }}>
+      <section className="panel" style={{ marginTop: 0 }} ref={keyBackupSectionRef}>
         <div className="panel-header">
           <h3 className="panel-title">
             <ShieldCheck size={16} color="var(--accent-emerald)" />

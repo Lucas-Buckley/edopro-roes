@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import json
 import os
 import sys
@@ -597,6 +598,44 @@ def _build_parser() -> argparse.ArgumentParser:
     p_off_bench.add_argument("--staples-only", action="store_true", help="Benchmark curated staple showcase cards only")
     p_off_bench.add_argument("--verify-ocgcore", action="store_true", help="Verify round-tripped Lua in ygopro-core")
 
+    # profile
+    p_prof = sub.add_parser("profile", parents=[common], help="Export, preview, and import portable profile bundles")
+    sp_prof = p_prof.add_subparsers(dest="profile_cmd", required=True)
+
+    p_prof_exp = sp_prof.add_parser("export", parents=[common], help="Export profile as a portable .edopro-profile.zip bundle")
+    p_prof_exp.add_argument("--output", "-o", default=None, help="Output bundle file path (.edopro-profile.zip)")
+    p_prof_exp.add_argument("--no-keys", action="store_true", help="Exclude Ed25519 creator signing keys")
+    p_prof_exp.add_argument("--no-workspaces", action="store_true", help="Exclude creator workspaces")
+    p_prof_exp.add_argument("--no-decks", action="store_true", help="Exclude saved .ydk decks")
+    p_prof_exp.add_argument("--no-replays", action="store_true", help="Exclude replay files and archives")
+    p_prof_exp.add_argument("--include-auth-token", action="store_true", help="Include stored GitHub token (off by default)")
+    p_prof_exp.add_argument("--passphrase", default=None, help="Passphrase to encrypt bundled creator keys")
+
+    p_prof_prev = sp_prof.add_parser("preview", parents=[common], help="Verify and preview a .edopro-profile.zip bundle")
+    p_prof_prev.add_argument("path", help="Path to .edopro-profile.zip bundle")
+    p_prof_prev.add_argument("--passphrase", default=None, help="Optional passphrase to verify encrypted creator keys")
+
+    p_prof_imp = sp_prof.add_parser("import", parents=[common], help="Import a .edopro-profile.zip bundle into the profile")
+    p_prof_imp.add_argument("path", help="Path to .edopro-profile.zip bundle")
+    p_prof_imp.add_argument("--mode", choices=("merge", "replace"), default="merge", help="Import mode (merge|replace)")
+    p_prof_imp.add_argument("--passphrase", default=None, help="Passphrase to decrypt encrypted creator keys")
+    p_prof_imp.add_argument("--overwrite-keys", action="store_true", help="Overwrite existing local creator keys in merge mode")
+
+    # decks
+    p_decks = sub.add_parser("decks", parents=[common], help="Manage .ydk decks and custom-card detection")
+    sp_decks = p_decks.add_subparsers(dest="decks_cmd", required=True)
+    sp_decks.add_parser("list", parents=[common], help="List .ydk decks in profile")
+    p_dshow = sp_decks.add_parser("show", parents=[common], help="Show deck contents and card metadata")
+    p_dshow.add_argument("deck_id", metavar="id", help="Deck ID")
+    p_dimp = sp_decks.add_parser("import-ydk", parents=[common], help="Import a .ydk file into profile")
+    p_dimp.add_argument("deck_id", metavar="id", help="Target deck ID")
+    p_dimp.add_argument("file", help="Path to .ydk file (or '-' for stdin)")
+    p_dexp = sp_decks.add_parser("export-ydk", parents=[common], help="Export a deck as .ydk")
+    p_dexp.add_argument("deck_id", metavar="id", help="Deck ID")
+    p_dexp.add_argument("--output", "-o", default=None, help="Optional output .ydk file path")
+    p_ddel = sp_decks.add_parser("delete", parents=[common], help="Delete a deck")
+    p_ddel.add_argument("deck_id", metavar="id", help="Deck ID")
+
     return parser
 
 
@@ -1017,6 +1056,67 @@ def _dispatch(service: StudioService, args: argparse.Namespace) -> dict[str, Any
                 staples_only=args.staples_only,
                 verify_ocgcore=args.verify_ocgcore,
             )
+
+    if cmd == "profile":
+        pc = args.profile_cmd
+        if pc == "export":
+            if args.output is not None:
+                return service.export_profile_bundle(
+                    output_path=args.output,
+                    include_keys=not args.no_keys,
+                    include_workspaces=not args.no_workspaces,
+                    include_decks=not args.no_decks,
+                    include_replays=not args.no_replays,
+                    include_auth_token=args.include_auth_token,
+                    passphrase=args.passphrase,
+                    include_base64=False,
+                )
+            res = service.export_profile_bundle(
+                include_keys=not args.no_keys,
+                include_workspaces=not args.no_workspaces,
+                include_decks=not args.no_decks,
+                include_replays=not args.no_replays,
+                include_auth_token=args.include_auth_token,
+                passphrase=args.passphrase,
+                include_base64=True,
+            )
+            raw_bytes = base64.b64decode(res.pop("bundle_b64"))
+            dest = Path(res["filename"]).resolve()
+            dest.write_bytes(raw_bytes)
+            res["output_path"] = str(dest)
+            return res
+        if pc == "preview":
+            return service.preview_profile_bundle(
+                bundle_path=args.path,
+                passphrase=args.passphrase,
+            )
+        if pc == "import":
+            return service.import_profile_bundle(
+                bundle_path=args.path,
+                mode=args.mode,
+                passphrase=args.passphrase,
+                overwrite_existing_keys=args.overwrite_keys,
+            )
+
+    if cmd == "decks":
+        dc = args.decks_cmd
+        if dc == "list":
+            return service.decks_list()
+        if dc == "show":
+            return service.decks_get(args.deck_id)
+        if dc == "import-ydk":
+            ydk_text = _read_text_input(args.file)
+            return service.decks_import_ydk(args.deck_id, ydk_text)
+        if dc == "export-ydk":
+            res = service.decks_export_ydk(args.deck_id)
+            if args.output is not None:
+                dest = Path(args.output).expanduser().resolve()
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_text(res["ydk"], encoding="utf-8")
+                res = {**res, "output_path": str(dest)}
+            return res
+        if dc == "delete":
+            return service.decks_delete(args.deck_id)
 
     raise ValueError(f"Unsupported command: {cmd!r}")
 

@@ -1,0 +1,70 @@
+name: Build & Verify ocgcore WASM
+
+on:
+  push:
+    branches: [master]
+    paths:
+      - "studio/wasm_ocgcore/**"
+      - "subprojects/ocgcore/**"
+      - ".github/workflows/build-ocgcore-wasm.yml"
+  pull_request:
+    branches: [master]
+    paths:
+      - "studio/wasm_ocgcore/**"
+      - "subprojects/ocgcore/**"
+      - ".github/workflows/build-ocgcore-wasm.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-ocgcore-wasm-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test-wasm:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Set up Emscripten SDK
+        uses: mymindstorm/setup-emsdk@v14
+        with:
+          version: "latest"
+
+      - name: Cache pinned upstream CardScripts
+        uses: actions/cache@v4
+        with:
+          path: roes/vendor
+          key: roes-vendor-${{ hashFiles('roes/deps/pins.json') }}
+
+      - name: Fetch pinned upstream CardScripts (headless)
+        working-directory: roes
+        run: python3.12 tools/setup_deps.py setup --skip-client
+
+      - name: Build ocgcore.mjs and ocgcore.wasm
+        run: bash studio/wasm_ocgcore/build_ocgcore_wasm.sh
+
+      - name: Run Node duel verification
+        run: node studio/wasm_ocgcore/test_ocgcore_wasm.mjs
+
+      - name: Upload ocgcore WASM runtime artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ocgcore-wasm
+          path: |
+            studio/web/public/runtime/ocgcore.mjs
+            studio/web/public/runtime/ocgcore.wasm

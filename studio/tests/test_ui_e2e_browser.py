@@ -1703,7 +1703,10 @@ class StudioBrowserE2ETests(unittest.TestCase):
                 "l => (l.innerText || '').includes('Allow custom decks in LAN rooms with vanilla clients'))"
                 "?.querySelector('input[type=\"checkbox\"]')"
             )
-            cdp.wait_js(f"Boolean({lan_checkbox_js})", desc="Option 5A LAN override checkbox")
+            cdp.wait_js(
+                f"Boolean({lan_checkbox_js}) && !({lan_checkbox_js}).disabled",
+                desc="Option 5A LAN override checkbox",
+            )
             self.assertFalse(bool(cdp.eval_js(f"{lan_checkbox_js}.checked")))
 
             cdp.click_element(lan_checkbox_js, desc="Option 5A LAN override toggle")

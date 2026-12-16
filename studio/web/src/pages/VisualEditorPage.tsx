@@ -26,6 +26,7 @@ import {
   type PackSubscription,
   type WorkspacePackSummary,
 } from "../api/client";
+import { createArtErrorHandler, useArtUrl } from "../api/useArtUrl";
 import { BlockPalette } from "../components/visual/BlockPalette";
 import { CustomBlockModal } from "../components/visual/CustomBlockModal";
 import { OfficialCardExplorerModal } from "../components/visual/OfficialCardExplorerModal";
@@ -626,6 +627,28 @@ export function VisualEditorPage({
   const [inspectedOfficial, setInspectedOfficial] =
     useState<OfficialCardInspection | null>(null);
   const [cloningOfficial, setCloningOfficial] = useState<boolean>(false);
+  const [officialCdnTemplate, setOfficialCdnTemplate] = useState<
+    string | undefined
+  >(undefined);
+
+  useEffect(() => {
+    let cancelled = false;
+    studioApi
+      .getSettings()
+      .then((res) => {
+        if (cancelled) return;
+        const tpl = res.settings?.officialArtCdnTemplate?.trim();
+        if (tpl) {
+          setOfficialCdnTemplate(tpl);
+        }
+      })
+      .catch(() => {
+        // Optional setting; fall back to default CDN template
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   const syncTimerRef = useRef<number | null>(null);
   const skipNextCompileRef = useRef<boolean>(false);
@@ -1857,6 +1880,71 @@ export function VisualEditorPage({
     return `preset:${selectedPresetId}`;
   }, [sourceMode, selectedPackKey, selectedPresetId]);
 
+  const activeCardExistsInPack = useMemo(
+    () =>
+      cardsInPack.some(
+        (c) => Number(c.passcode) === Number(program.passcode)
+      ),
+    [cardsInPack, program.passcode]
+  );
+
+  const activeOfficialCode = inspectedOfficial
+    ? inspectedOfficial.card.passcode
+    : null;
+
+  const activeArtPreviewPath = useMemo(() => {
+    if (inspectedOfficial) {
+      const cardWithUrl = inspectedOfficial.card as { art_url?: string };
+      const trimmed = cardWithUrl.art_url?.trim();
+      return trimmed ? trimmed : undefined;
+    }
+    if (
+      (sourceMode === "workspace" || sourceMode === "subscribed") &&
+      selectedPackKey &&
+      program.passcode > 0 &&
+      activeCardExistsInPack
+    ) {
+      return `/api/art/preview/${encodeURIComponent(selectedPackKey)}/${
+        program.passcode
+      }.png?fallback=1`;
+    }
+    return undefined;
+  }, [
+    activeCardExistsInPack,
+    inspectedOfficial,
+    program.passcode,
+    selectedPackKey,
+    sourceMode,
+  ]);
+
+  const activeCardArtUrl = useArtUrl(
+    activeArtPreviewPath,
+    activeOfficialCode,
+    { template: officialCdnTemplate }
+  );
+
+  const handleActiveCardArtError = useMemo(
+    () =>
+      createArtErrorHandler({
+        pathOrEndpoint: activeArtPreviewPath,
+        officialCode: activeOfficialCode,
+        packRef:
+          !inspectedOfficial &&
+          (sourceMode === "workspace" || sourceMode === "subscribed") &&
+          activeCardExistsInPack
+            ? selectedPackKey
+            : undefined,
+      }),
+    [
+      activeArtPreviewPath,
+      activeCardExistsInPack,
+      activeOfficialCode,
+      inspectedOfficial,
+      selectedPackKey,
+      sourceMode,
+    ]
+  );
+
   return (
     <div className="ve-root">
       <style>{VISUAL_EDITOR_CSS}</style>
@@ -2060,6 +2148,13 @@ export function VisualEditorPage({
       {inspectedOfficial && (
         <div className="ve-official-banner">
           <div className="ve-official-banner-left">
+            <img
+              key={`official-${inspectedOfficial.card.passcode}`}
+              className="ve-card-thumb"
+              src={activeCardArtUrl}
+              onError={handleActiveCardArtError}
+              alt={inspectedOfficial.card.name}
+            />
             <span className="badge badge-cyan">
               <Library size={12} />
               <span>Official Example</span>
@@ -2132,6 +2227,16 @@ export function VisualEditorPage({
       {/* Active Card Info + Verification Status Strip */}
       <div className="ve-status-strip">
         <div className="ve-card-meta-pill">
+          {activeCardArtUrl &&
+          (Boolean(inspectedOfficial) || activeCardExistsInPack) ? (
+            <img
+              key={`${activeArtPreviewPath ?? "official"}-${activeOfficialCode ?? 0}`}
+              className="ve-card-thumb ve-card-thumb-sm"
+              src={activeCardArtUrl}
+              onError={handleActiveCardArtError}
+              alt={program.name || `Card ${program.passcode}`}
+            />
+          ) : null}
           <Sparkles size={13} color="var(--accent-amber)" />
           <input
             type="text"
@@ -2483,6 +2588,21 @@ const VISUAL_EDITOR_CSS = `
   flex-wrap: wrap;
   align-items: center;
   gap: 8px;
+}
+
+.ve-card-thumb {
+  width: 30px;
+  height: 44px;
+  object-fit: cover;
+  border-radius: 4px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-input);
+  flex-shrink: 0;
+}
+
+.ve-card-thumb-sm {
+  width: 24px;
+  height: 35px;
 }
 
 .ve-card-name-input {

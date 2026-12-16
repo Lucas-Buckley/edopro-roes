@@ -13,11 +13,11 @@ import {
   XCircle,
 } from "lucide-react";
 import {
-  getArtPreviewUrl,
   studioApi,
   type CardRecord,
   type MechanicsDescriptor,
 } from "../../api/client";
+import { createArtErrorHandler, useArtUrl } from "../../api/useArtUrl";
 import { ArtDropzone } from "./ArtDropzone";
 import type { BlockRange } from "./MechanicsEditor";
 import type { CardVerifyResult } from "./PublishPanel";
@@ -339,6 +339,41 @@ function createEmptyDraft(
     monster_effect: "",
     strings: [],
   };
+}
+
+function CardListThumb({
+  packKey,
+  passcode,
+  alt,
+  rev,
+}: {
+  packKey: string;
+  passcode: number;
+  alt: string;
+  rev: number;
+}) {
+  const rawSrc = useArtUrl(packKey, passcode, { fallback: true });
+  const src =
+    rev > 0 && rawSrc && !rawSrc.startsWith("blob:") && !rawSrc.startsWith("data:")
+      ? `${rawSrc}${rawSrc.includes("?") ? "&" : "?"}v=${rev}`
+      : rawSrc;
+  const handleError = createArtErrorHandler({ packRef: packKey, officialCode: passcode });
+  return (
+    <img
+      src={src}
+      alt={alt}
+      onError={handleError}
+      style={{
+        width: 38,
+        height: 55,
+        objectFit: "cover",
+        borderRadius: 3,
+        border: "1px solid var(--border-strong)",
+        background: "var(--bg-input)",
+        flexShrink: 0,
+      }}
+    />
+  );
 }
 
 export function CardFormEditor({
@@ -955,18 +990,11 @@ export function CardFormEditor({
                     width: "100%",
                   }}
                 >
-                  <img
-                    src={`${getArtPreviewUrl(packKey, card.passcode, true)}&v=${rev}`}
+                  <CardListThumb
+                    packKey={packKey}
+                    passcode={card.passcode}
                     alt={card.name}
-                    style={{
-                      width: 38,
-                      height: 55,
-                      objectFit: "cover",
-                      borderRadius: 3,
-                      border: "1px solid var(--border-strong)",
-                      background: "var(--bg-input)",
-                      flexShrink: 0,
-                    }}
+                    rev={rev}
                   />
                   <div style={{ minWidth: 0, flex: 1 }}>
                     <div

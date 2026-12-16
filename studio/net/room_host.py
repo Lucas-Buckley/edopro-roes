@@ -10,15 +10,16 @@ import os
 import re
 import shutil
 import socket
+import ssl
 import subprocess
 import threading
 import time
 import zlib
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
-from studio.net import p2p_tunnel, upnp
+from studio.net import p2p_tunnel, upnp, ws_room_bridge
 
 ROOM_CODE_PREFIX = "EDOPRO-ROOM-"
 _ROOM_CODE_VERSION = 1
@@ -401,6 +402,23 @@ def _validate_required_packs(raw_packs: Any) -> list[dict[str, str]]:
     return validated
 
 
+def _validate_web_relay(raw_web_relay: Any) -> dict[str, str]:
+    if not isinstance(raw_web_relay, dict):
+        raise ValueError("web_relay must be a dictionary")
+    relay_url = _validate_str_field(raw_web_relay, "relay_url").strip()
+    room_id = _validate_str_field(raw_web_relay, "room_id").strip()
+    if not relay_url:
+        raise ValueError("web_relay.relay_url must be a non-empty string")
+    if any(ch.isspace() or ch in ("\r", "\n") for ch in relay_url):
+        raise ValueError("web_relay.relay_url contains invalid control characters")
+    if not ws_room_bridge.validate_room_id(room_id):
+        raise ValueError("web_relay.room_id must match ^[A-Za-z0-9_-]{4,64}$")
+    return {
+        "relay_url": ws_room_bridge.normalize_relay_base_url(relay_url),
+        "room_id": room_id,
+    }
+
+
 def _normalize_room_payload(payload: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(payload, dict):
         raise ValueError("Room payload must be a dictionary")
@@ -411,7 +429,7 @@ def _normalize_room_payload(payload: dict[str, Any]) -> dict[str, Any]:
 
     port = _validate_port(payload.get("port"))
 
-    normalized = {
+    normalized: dict[str, Any] = {
         "host": host,
         "port": port,
         "room_name": _validate_str_field(payload, "room_name"),
@@ -424,6 +442,8 @@ def _normalize_room_payload(payload: dict[str, Any]) -> dict[str, Any]:
     p2p_ticket = _validate_str_field(payload, "p2p_ticket").strip()
     if p2p_ticket:
         normalized["p2p_ticket"] = p2p_ticket
+    if payload.get("web_relay") is not None:
+        normalized["web_relay"] = _validate_web_relay(payload.get("web_relay"))
     return normalized
 
 
@@ -451,6 +471,9 @@ def encode_room_code(payload: dict[str, Any]) -> str:
     }
     if normalized.get("p2p_ticket"):
         wire["pt"] = normalized["p2p_ticket"]
+    if normalized.get("web_relay"):
+        wr = normalized["web_relay"]
+        wire["wr"] = [wr["relay_url"], wr["room_id"]]
     raw_json = json.dumps(wire, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
     compressed = zlib.compress(raw_json, level=9)
     encoded = base64.urlsafe_b64encode(compressed).rstrip(b"=").decode("ascii")
@@ -531,6 +554,17 @@ def decode_room_code(code: str) -> dict[str, Any]:
     }
     if wire.get("pt"):
         reconstructed["p2p_ticket"] = wire.get("pt")
+    if "wr" in wire and wire["wr"] is not None:
+        raw_wr = wire["wr"]
+        if isinstance(raw_wr, list) and len(raw_wr) == 2:
+            reconstructed["web_relay"] = {
+                "relay_url": raw_wr[0],
+                "room_id": raw_wr[1],
+            }
+        elif isinstance(raw_wr, dict):
+            reconstructed["web_relay"] = raw_wr
+        else:
+            raise ValueError("Malformed web_relay descriptor in room code")
     return _normalize_room_payload(reconstructed)
 
 
@@ -573,6 +607,16 @@ def _start_cloudflared_tunnel(
     return None, None
 
 
+def _disabled_web_crossplay() -> dict[str, Any]:
+    return {
+        "enabled": False,
+        "status": "disabled",
+        "room_id": None,
+        "relay_url": None,
+        "error": None,
+    }
+
+
 class RoomHostManager:
     """Manages an active hosted room, its invite code, UPnP lease, and child process."""
 
@@ -596,6 +640,10 @@ class RoomHostManager:
         self.p2p_relays: list[str] = []
         self.p2p_custom_relays: list[str] = []
         self.p2p_error: str | None = None
+        self.ws_host_bridge: ws_room_bridge.DesktopWsHostBridge | None = None
+        self.web_relay_url: str | None = None
+        self.web_room_id: str | None = None
+        self.web_crossplay: dict[str, Any] = _disabled_web_crossplay()
 
     def __enter__(self) -> RoomHostManager:
         return self
@@ -625,6 +673,12 @@ class RoomHostManager:
         p2p_relay_urls: list[str] | None = None,
         p2p_no_default_relay: bool = False,
         p2p_timeout: float = 10.0,
+        web_relay_url: str | None = None,
+        web_room_id: str | None = None,
+        use_web_relay: bool = False,
+        web_relay_timeout: float = 5.0,
+        on_control_message: Callable[[dict[str, Any]], None] | None = None,
+        web_ssl_context: ssl.SSLContext | None = None,
     ) -> dict[str, Any]:
         """Start hosting a room, discovering endpoints and generating an invite code."""
         if self.active:
@@ -738,6 +792,54 @@ class RoomHostManager:
                 }
             )
 
+        ws_bridge: ws_room_bridge.DesktopWsHostBridge | None = None
+        web_crossplay = _disabled_web_crossplay()
+        raw_relay_url = (web_relay_url or "").strip()
+        if not raw_relay_url and use_web_relay:
+            raw_relay_url = str(os.environ.get("EDOPRO_WEB_RELAY_URL") or "").strip()
+
+        if use_web_relay or raw_relay_url:
+            candidate_room_id = (web_room_id or "").strip() or ws_room_bridge.generate_room_id()
+            if not raw_relay_url:
+                web_crossplay = {
+                    "enabled": True,
+                    "status": "unavailable",
+                    "room_id": candidate_room_id,
+                    "relay_url": None,
+                    "error": "web_relay_url is not configured",
+                }
+            else:
+                normalized_relay_url: str | None = raw_relay_url
+                try:
+                    normalized_relay_url = ws_room_bridge.normalize_relay_base_url(raw_relay_url)
+                    if not ws_room_bridge.validate_room_id(candidate_room_id):
+                        raise ValueError("web_room_id must match ^[A-Za-z0-9_-]{4,64}$")
+                    candidate_bridge = ws_room_bridge.DesktopWsHostBridge(
+                        normalized_relay_url,
+                        candidate_room_id,
+                        valid_port,
+                        on_control_message=on_control_message,
+                        connect_timeout=web_relay_timeout,
+                        ssl_context=web_ssl_context,
+                    )
+                    candidate_bridge.start()
+                    ws_bridge = candidate_bridge
+                    web_crossplay = {
+                        "enabled": True,
+                        "status": "connected",
+                        "room_id": candidate_room_id,
+                        "relay_url": normalized_relay_url,
+                        "error": None,
+                    }
+                except Exception as exc:
+                    web_crossplay = {
+                        "enabled": True,
+                        "status": "error",
+                        "room_id": candidate_room_id,
+                        "relay_url": normalized_relay_url,
+                        "error": str(exc),
+                    }
+
         proc: subprocess.Popen[Any] | None = None
         if edopro_binary is not None:
             resolved = self._resolve_binary(edopro_binary)
@@ -750,6 +852,8 @@ class RoomHostManager:
                     stderr=subprocess.DEVNULL,
                 )
             except Exception:
+                if ws_bridge is not None:
+                    ws_bridge.stop()
                 _terminate_process(tunnel_proc)
                 _terminate_process(p2p_proc)
                 if upnp_mapping:
@@ -777,9 +881,16 @@ class RoomHostManager:
         }
         if p2p_ticket:
             room_payload["p2p_ticket"] = p2p_ticket
+        if ws_bridge is not None and web_crossplay.get("status") == "connected":
+            room_payload["web_relay"] = {
+                "relay_url": str(web_crossplay["relay_url"]),
+                "room_id": str(web_crossplay["room_id"]),
+            }
         try:
             code = encode_room_code(room_payload)
         except Exception:
+            if ws_bridge is not None:
+                ws_bridge.stop()
             _terminate_process(proc)
             _terminate_process(tunnel_proc)
             _terminate_process(p2p_proc)
@@ -806,6 +917,10 @@ class RoomHostManager:
         self.p2p_relays = p2p_relays
         self.p2p_custom_relays = p2p_custom_relays
         self.p2p_error = p2p_error
+        self.ws_host_bridge = ws_bridge
+        self.web_relay_url = web_crossplay.get("relay_url")
+        self.web_room_id = web_crossplay.get("room_id")
+        self.web_crossplay = web_crossplay
 
         return self.status()
 
@@ -836,6 +951,15 @@ class RoomHostManager:
             self.discovery.get("guidance_note") if isinstance(self.discovery, dict) else None
         )
         p2p_running = self.p2p_process is not None and self.p2p_process.poll() is None
+        web_crossplay = copy.deepcopy(self.web_crossplay)
+        if (
+            self.ws_host_bridge is not None
+            and web_crossplay.get("status") == "connected"
+            and not self.ws_host_bridge.is_running()
+        ):
+            web_crossplay["status"] = "disconnected"
+            if self.ws_host_bridge.last_error and not web_crossplay.get("error"):
+                web_crossplay["error"] = self.ws_host_bridge.last_error
         return {
             "active": self.active,
             "room_code": self.room_code,
@@ -860,6 +984,7 @@ class RoomHostManager:
                 "error": self.p2p_error,
                 "backend": "iroh",
             },
+            "web_crossplay": web_crossplay,
             "guidance_note": guidance_note,
             "room_info": copy.deepcopy(self.room_info),
         }
@@ -874,6 +999,9 @@ class RoomHostManager:
         proc_stopped = _terminate_process(self.process)
         tunnel_stopped = _terminate_process(self.tunnel_process)
         p2p_stopped = _terminate_process(self.p2p_process)
+        ws_bridge_stopped = False
+        if self.ws_host_bridge is not None:
+            ws_bridge_stopped = bool(self.ws_host_bridge.stop().get("was_active"))
 
         self.active = False
         self.room_code = None
@@ -893,6 +1021,10 @@ class RoomHostManager:
         self.p2p_relays = []
         self.p2p_custom_relays = []
         self.p2p_error = None
+        self.ws_host_bridge = None
+        self.web_relay_url = None
+        self.web_room_id = None
+        self.web_crossplay = _disabled_web_crossplay()
 
         return {
             "ok": True,
@@ -901,7 +1033,61 @@ class RoomHostManager:
             "process_stopped": proc_stopped,
             "tunnel_stopped": tunnel_stopped,
             "p2p_stopped": p2p_stopped,
+            "ws_bridge_stopped": ws_bridge_stopped,
         }
+
+
+def host_room(
+    port: int = 7911,
+    *,
+    manager: RoomHostManager | None = None,
+    **kwargs: Any,
+) -> dict[str, Any]:
+    """Start hosting a room via ``RoomHostManager`` and return status plus active handles."""
+    mgr = manager if manager is not None else RoomHostManager()
+    status = mgr.start(port=port, **kwargs)
+    return {
+        **status,
+        "manager": mgr,
+        "ws_host_bridge": mgr.ws_host_bridge,
+    }
+
+
+def join_crossplay_room(
+    room_code: str | dict[str, Any],
+    *,
+    listen_host: str = "127.0.0.1",
+    listen_port: int = 0,
+    on_control_message: Callable[[dict[str, Any]], None] | None = None,
+    connect_timeout: float = 10.0,
+    ssl_context: ssl.SSLContext | None = None,
+) -> dict[str, Any]:
+    """Connect Desktop EDOPro as a guest to a cross-play WebSocket-relayed room."""
+    payload = decode_room_code(room_code) if isinstance(room_code, str) else _normalize_room_payload(room_code)
+    web_relay = payload.get("web_relay")
+    if not isinstance(web_relay, dict):
+        raise ValueError("Room invite does not contain web_relay cross-play metadata")
+
+    bridge = ws_room_bridge.DesktopWsGuestBridge(
+        relay_base_url=str(web_relay["relay_url"]),
+        room_id=str(web_relay["room_id"]),
+        listen_host=listen_host,
+        listen_port=listen_port,
+        on_control_message=on_control_message,
+        connect_timeout=connect_timeout,
+        ssl_context=ssl_context,
+    )
+    bridge.start()
+    return {
+        "ok": True,
+        "host": bridge.listen_host,
+        "port": bridge.listen_port,
+        "listen": f"{bridge.listen_host}:{bridge.listen_port}",
+        "relay_url": bridge.relay_base_url,
+        "room_id": bridge.room_id,
+        "room_info": payload,
+        "bridge": bridge,
+    }
 
 
 __all__ = [
@@ -910,4 +1096,6 @@ __all__ = [
     "decode_room_code",
     "discover_best_endpoints",
     "encode_room_code",
+    "host_room",
+    "join_crossplay_room",
 ]

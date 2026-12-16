@@ -60,5 +60,11 @@ studio/local/
 studio/tunnel/target/
 studio/web/node_modules/
 studio/web/dist/
+studio/web/dist-web/
+studio/web/public/runtime/studio_pkg.zip
+studio/web/public/runtime/ocgcore.wasm
+studio/web/public/runtime/ocgcore.mjs
+studio/web/public/assets/official/*.gz
+studio/web/public/assets/official/*.zip
 **/__pycache__/
 *.pyc

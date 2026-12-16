@@ -7,7 +7,8 @@ import {
   Sparkles,
   Upload,
 } from "lucide-react";
-import { getArtPreviewUrl, studioApi } from "../../api/client";
+import { studioApi } from "../../api/client";
+import { createArtErrorHandler, useArtUrl } from "../../api/useArtUrl";
 
 export interface ArtDropzoneProps {
   packKey: string;
@@ -67,9 +68,21 @@ export function ArtDropzone({
   } | null>(null);
 
   const canOperate = Boolean(packKey && passcode && passcode > 0);
-  const previewSrc = canOperate
-    ? `${getArtPreviewUrl(packKey, passcode as number, true)}&v=${artRevision}`
-    : "";
+  const rawPreviewSrc = useArtUrl(
+    canOperate ? packKey : null,
+    canOperate ? (passcode as number) : null,
+    { fallback: true }
+  );
+  const previewSrc =
+    artRevision > 0 &&
+    rawPreviewSrc &&
+    !rawPreviewSrc.startsWith("blob:") &&
+    !rawPreviewSrc.startsWith("data:")
+      ? `${rawPreviewSrc}${rawPreviewSrc.includes("?") ? "&" : "?"}v=${artRevision}`
+      : rawPreviewSrc;
+  const handlePreviewError = createArtErrorHandler(
+    canOperate ? { packRef: packKey, officialCode: passcode as number } : undefined
+  );
 
   const handleFileUpload = async (file: File) => {
     if (!canOperate || !passcode) {
@@ -209,6 +222,7 @@ export function ArtDropzone({
             key={`${packKey}-${passcode}-${artRevision}`}
             src={previewSrc}
             alt={cardName || `Card ${passcode}`}
+            onError={handlePreviewError}
             style={{
               width: "100%",
               maxWidth: 230,

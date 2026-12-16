@@ -1,23 +1,30 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Blocks,
+  Check,
   Cpu,
   FolderPlus,
+  Image as ImageIcon,
   Layers,
+  Link2,
   Plus,
   RefreshCw,
   Rocket,
   ShieldCheck,
   Sparkles,
+  Upload,
   X,
 } from "lucide-react";
 import {
+  getStudioTransport,
+  isWebMode,
   studioApi,
   type CardRecord,
   type CreatorIdentityResponse,
   type MechanicsDescriptor,
   type WorkspacePackSummary,
 } from "../api/client";
+import { createArtErrorHandler, useArtUrl } from "../api/useArtUrl";
 import { CardFormEditor } from "../components/creator/CardFormEditor";
 import {
   MechanicsEditor,
@@ -120,6 +127,164 @@ function toHex4(val: number): string {
   return `0x${Math.max(0, val).toString(16).padStart(4, "0")}`;
 }
 
+const MAX_ART_UPLOAD_BYTES = 16 * 1024 * 1024;
+const MAX_CANVAS_ART_WIDTH = 842;
+const MAX_CANVAS_ART_HEIGHT = 1228;
+
+function readBlobAsDataUrl(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === "string") {
+        resolve(reader.result);
+      } else {
+        reject(new Error("Could not read image file"));
+      }
+    };
+    reader.onerror = () => {
+      reject(reader.error ?? new Error("FileReader failed to read image"));
+    };
+    reader.readAsDataURL(file);
+  });
+}
+
+function loadImageElement(src: string): Promise<HTMLImageElement> {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => resolve(img);
+    img.onerror = () => reject(new Error("Could not decode image file"));
+    img.src = src;
+  });
+}
+
+async function normalizeArtworkFileForUpload(
+  file: File
+): Promise<{ imageBase64: string; filename: string }> {
+  const lower = file.name.toLowerCase();
+  const isPng = file.type === "image/png" || lower.endsWith(".png");
+  const isJpeg =
+    file.type === "image/jpeg" ||
+    lower.endsWith(".jpg") ||
+    lower.endsWith(".jpeg");
+  const isWebp = file.type === "image/webp" || lower.endsWith(".webp");
+
+  if (!isPng && !isJpeg && !isWebp) {
+    throw new Error("Unsupported image format. Choose a PNG, JPEG, or WebP file.");
+  }
+  if (file.size <= 0 || file.size > MAX_ART_UPLOAD_BYTES) {
+    throw new Error("Image file must be between 1 byte and 16 MiB.");
+  }
+
+  const rawDataUrl = await readBlobAsDataUrl(file);
+  if (!isWebp && file.size <= 4 * 1024 * 1024) {
+    return { imageBase64: rawDataUrl, filename: file.name };
+  }
+
+  const img = await loadImageElement(rawDataUrl);
+  const srcW = Math.max(1, img.naturalWidth || 421);
+  const srcH = Math.max(1, img.naturalHeight || 614);
+  const scale = Math.min(
+    1,
+    MAX_CANVAS_ART_WIDTH / srcW,
+    MAX_CANVAS_ART_HEIGHT / srcH
+  );
+  const targetW = Math.max(1, Math.round(srcW * scale));
+  const targetH = Math.max(1, Math.round(srcH * scale));
+
+  const canvas = document.createElement("canvas");
+  canvas.width = targetW;
+  canvas.height = targetH;
+  const ctx = canvas.getContext("2d");
+  if (!ctx) {
+    if (isWebp) {
+      throw new Error("Canvas 2D context unavailable to convert WebP to PNG.");
+    }
+    return { imageBase64: rawDataUrl, filename: file.name };
+  }
+  ctx.drawImage(img, 0, 0, targetW, targetH);
+  const pngDataUrl = canvas.toDataURL("image/png");
+  const baseName = file.name.replace(/\.[^.]+$/, "") || "card_art";
+  return { imageBase64: pngDataUrl, filename: `${baseName}.png` };
+}
+
+function CreatorPackCardThumb({
+  packKey,
+  card,
+  revision,
+  selected,
+  onSelect,
+}: {
+  packKey: string;
+  card: CardRecord;
+  revision: number;
+  selected: boolean;
+  onSelect: (passcode: number) => void;
+}) {
+  const endpoint = `/api/art/preview/${encodeURIComponent(packKey)}/${
+    card.passcode
+  }.png?fallback=1${revision ? `&v=${revision}` : ""}`;
+  const artSrc = useArtUrl(endpoint, card.passcode);
+  const onArtError = useMemo(
+    () =>
+      createArtErrorHandler({
+        pathOrEndpoint: endpoint,
+        officialCode: card.passcode,
+        packRef: packKey,
+      }),
+    [endpoint, card.passcode, packKey]
+  );
+
+  return (
+    <button
+      type="button"
+      onClick={() => onSelect(card.passcode)}
+      title={`${card.name} (${card.passcode})`}
+      style={{
+        display: "inline-flex",
+        alignItems: "center",
+        gap: 7,
+        padding: "4px 8px 4px 5px",
+        borderRadius: "var(--radius-sm)",
+        border: `1px solid ${
+          selected ? "var(--accent-cyan-border)" : "var(--border-subtle)"
+        }`,
+        background: selected ? "var(--accent-cyan-dim)" : "var(--bg-elevated)",
+        color: "var(--text-primary)",
+        cursor: "pointer",
+        flexShrink: 0,
+        maxWidth: 195,
+      }}
+    >
+      <img
+        key={`${endpoint}`}
+        src={artSrc}
+        onError={onArtError}
+        alt={card.name}
+        style={{
+          width: 24,
+          height: 35,
+          objectFit: "cover",
+          borderRadius: 3,
+          border: "1px solid var(--border-strong)",
+          background: "var(--bg-input)",
+          flexShrink: 0,
+        }}
+      />
+      <span
+        style={{
+          fontSize: 11.5,
+          fontWeight: selected ? 600 : 500,
+          overflow: "hidden",
+          textOverflow: "ellipsis",
+          whiteSpace: "nowrap",
+        }}
+      >
+        {card.name}
+      </span>
+    </button>
+  );
+}
+
 export function CreatorPublishPage(props: {
   onToast?: (kind: "success" | "error" | "info", msg: string) => void;
   onOpenVisualEditor?: (workspaceKey: string, passcode: number) => void;
@@ -163,6 +328,14 @@ export function CreatorPublishPage(props: {
   >({});
   const [cards, setCards] = useState<CardRecord[]>([]);
   const [selectedPasscode, setSelectedPasscode] = useState<number | null>(null);
+
+  const webMode = isWebMode();
+  const quickArtInputRef = useRef<HTMLInputElement | null>(null);
+  const [draggingQuickArt, setDraggingQuickArt] = useState(false);
+  const [uploadingQuickArt, setUploadingQuickArt] = useState(false);
+  const [showPathImport, setShowPathImport] = useState(false);
+  const [quickArtPath, setQuickArtPath] = useState("");
+  const [copiedShareLink, setCopiedShareLink] = useState(false);
 
   // Per-pack UI metadata & shared state
   const [subView, setSubView] = useState<SubView>("cards");
@@ -376,6 +549,14 @@ export function CreatorPublishPage(props: {
   };
 
   const handleArtUpdated = (passcode: number, _kind: "uploaded" | "fallback") => {
+    if (selectedPackKey) {
+      const transport = getStudioTransport() as {
+        invalidateArtCache?: (prefix?: string) => void;
+      };
+      transport.invalidateArtCache?.(
+        `/api/art/preview/${encodeURIComponent(selectedPackKey)}/${passcode}`
+      );
+    }
     setArtRevisions((prev) => ({
       ...prev,
       [passcode]: (prev[passcode] || 0) + 1,
@@ -383,6 +564,132 @@ export function CreatorPublishPage(props: {
     setCards((prev) =>
       prev.map((c) => (c.passcode === passcode ? { ...c, has_art: true } : c))
     );
+  };
+
+  const selectedCard = useMemo(
+    () => cards.find((c) => c.passcode === selectedPasscode) ?? null,
+    [cards, selectedPasscode]
+  );
+
+  const selectedCardArtEndpoint = useMemo(() => {
+    if (!selectedPackKey || !selectedCard) return undefined;
+    const rev = artRevisions[selectedCard.passcode] || 0;
+    return `/api/art/preview/${encodeURIComponent(selectedPackKey)}/${
+      selectedCard.passcode
+    }.png?fallback=1${rev ? `&v=${rev}` : ""}`;
+  }, [artRevisions, selectedCard, selectedPackKey]);
+
+  const selectedCardArtUrl = useArtUrl(
+    selectedCardArtEndpoint,
+    selectedCard?.passcode
+  );
+
+  const handleSelectedCardArtError = useMemo(
+    () =>
+      createArtErrorHandler({
+        pathOrEndpoint: selectedCardArtEndpoint,
+        officialCode: selectedCard?.passcode,
+        packRef: selectedPackKey || undefined,
+      }),
+    [selectedCard?.passcode, selectedCardArtEndpoint, selectedPackKey]
+  );
+
+  const packShareLink = useMemo(() => {
+    if (!selectedPackKey) return "";
+    const rawSource =
+      typeof manifest?.source_url === "string"
+        ? manifest.source_url.trim()
+        : "";
+    if (rawSource) {
+      if (/\.json(\?.*)?$/i.test(rawSource)) {
+        return rawSource;
+      }
+      const gh = rawSource.match(/github\.com[/:]([^/]+)\/([^/.#?]+)/i);
+      if (gh) {
+        return `https://github.com/${gh[1]}/${gh[2]}/releases/latest/download/pack.json`;
+      }
+      return rawSource;
+    }
+    const handle =
+      typeof manifest?.creator_handle === "string"
+        ? manifest.creator_handle.trim()
+        : "";
+    if (handle) {
+      return `https://github.com/${handle}/edopro-custom-packs/releases/latest/download/pack.json`;
+    }
+    return selectedPackKey;
+  }, [manifest, selectedPackKey]);
+
+  const handleCopyPackShareLink = async () => {
+    if (!packShareLink) return;
+    try {
+      await navigator.clipboard.writeText(packShareLink);
+      setCopiedShareLink(true);
+      window.setTimeout(() => setCopiedShareLink(false), 1800);
+      emitToast("success", `Copied Pack Share Link: ${packShareLink}`);
+    } catch {
+      emitToast("error", "Clipboard access unavailable in this context.");
+    }
+  };
+
+  const handleQuickArtFileUpload = async (file: File) => {
+    if (!selectedPackKey || !selectedCard) {
+      emitToast("error", "Select or create a card before uploading artwork.");
+      return;
+    }
+    setUploadingQuickArt(true);
+    try {
+      const { imageBase64, filename } = await normalizeArtworkFileForUpload(file);
+      await studioApi.importCardArt({
+        pack: selectedPackKey,
+        passcode: selectedCard.passcode,
+        image_base64: imageBase64,
+        filename,
+      });
+      handleArtUpdated(selectedCard.passcode, "uploaded");
+      emitToast(
+        "success",
+        `Imported artwork for ${selectedCard.name} (${filename}).`
+      );
+    } catch (err) {
+      emitToast(
+        "error",
+        err instanceof Error ? err.message : "Failed to import card artwork"
+      );
+    } finally {
+      setUploadingQuickArt(false);
+    }
+  };
+
+  const handleQuickArtPathImport = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedPackKey || !selectedCard) return;
+    const trimmed = quickArtPath.trim();
+    if (!trimmed) {
+      emitToast("error", "Enter a local PNG or JPG file path first.");
+      return;
+    }
+    setUploadingQuickArt(true);
+    try {
+      await studioApi.importCardArt({
+        pack: selectedPackKey,
+        passcode: selectedCard.passcode,
+        src_path: trimmed,
+      });
+      setQuickArtPath("");
+      handleArtUpdated(selectedCard.passcode, "uploaded");
+      emitToast(
+        "success",
+        `Imported artwork from path for ${selectedCard.name}.`
+      );
+    } catch (err) {
+      emitToast(
+        "error",
+        err instanceof Error ? err.message : "Failed to import artwork from path"
+      );
+    } finally {
+      setUploadingQuickArt(false);
+    }
   };
 
   const handleMechanicsSaved = (next: MechanicsDescriptor) => {
@@ -553,6 +860,21 @@ export function CreatorPublishPage(props: {
 
             {manifest ? (
               <div className="toolbar-group">
+                {packShareLink ? (
+                  <button
+                    type="button"
+                    className="btn btn-cyan btn-sm"
+                    onClick={handleCopyPackShareLink}
+                    title={`Copy pack share link: ${packShareLink}`}
+                  >
+                    {copiedShareLink ? <Check size={13} /> : <Link2 size={13} />}
+                    <span>
+                      {copiedShareLink
+                        ? "Copied Share Link"
+                        : "Copy Pack Share Link"}
+                    </span>
+                  </button>
+                ) : null}
                 {manifest.passcode_block ? (
                   <span
                     className="badge badge-cyan mono"
@@ -594,6 +916,198 @@ export function CreatorPublishPage(props: {
               <p style={{ color: "var(--text-secondary)", marginTop: 10 }}>
                 Loading workspace pack {selectedPackKey}...
               </p>
+            </div>
+          ) : null}
+
+          {manifest && subView === "cards" && cards.length > 0 ? (
+            <div
+              className="panel"
+              style={{
+                padding: "10px 14px",
+                marginBottom: 14,
+                display: "flex",
+                flexDirection: "column",
+                gap: 10,
+              }}
+            >
+              <div
+                style={{
+                  display: "flex",
+                  flexWrap: "wrap",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 10,
+                }}
+              >
+                <div
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    gap: 8,
+                    overflowX: "auto",
+                    maxWidth: "100%",
+                    paddingBottom: 2,
+                  }}
+                >
+                  {cards.map((c) => (
+                    <CreatorPackCardThumb
+                      key={c.passcode}
+                      packKey={selectedPackKey}
+                      card={c}
+                      revision={artRevisions[c.passcode] || 0}
+                      selected={selectedPasscode === c.passcode}
+                      onSelect={setSelectedPasscode}
+                    />
+                  ))}
+                </div>
+
+                {selectedCard ? (
+                  <div
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      gap: 8,
+                      flexWrap: "wrap",
+                    }}
+                  >
+                    <img
+                      key={selectedCardArtEndpoint || String(selectedCard.passcode)}
+                      src={selectedCardArtUrl}
+                      onError={handleSelectedCardArtError}
+                      alt={selectedCard.name}
+                      style={{
+                        width: 32,
+                        height: 46,
+                        objectFit: "cover",
+                        borderRadius: 4,
+                        border: "1px solid var(--border-strong)",
+                        background: "var(--bg-input)",
+                      }}
+                    />
+                    <input
+                      ref={quickArtInputRef}
+                      type="file"
+                      accept="image/png,image/jpeg,image/webp"
+                      style={{ display: "none" }}
+                      onChange={async (e) => {
+                        const file = e.target.files?.[0];
+                        e.target.value = "";
+                        if (file) {
+                          await handleQuickArtFileUpload(file);
+                        }
+                      }}
+                    />
+                    <div
+                      role="button"
+                      tabIndex={0}
+                      onClick={() => {
+                        if (!uploadingQuickArt) {
+                          quickArtInputRef.current?.click();
+                        }
+                      }}
+                      onKeyDown={(e) => {
+                        if (
+                          (e.key === "Enter" || e.key === " ") &&
+                          !uploadingQuickArt
+                        ) {
+                          e.preventDefault();
+                          quickArtInputRef.current?.click();
+                        }
+                      }}
+                      onDragEnter={(e) => {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        setDraggingQuickArt(true);
+                      }}
+                      onDragOver={(e) => {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        setDraggingQuickArt(true);
+                      }}
+                      onDragLeave={(e) => {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        setDraggingQuickArt(false);
+                      }}
+                      onDrop={async (e) => {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        setDraggingQuickArt(false);
+                        const file = e.dataTransfer.files?.[0];
+                        if (file) {
+                          await handleQuickArtFileUpload(file);
+                        }
+                      }}
+                      style={{
+                        display: "inline-flex",
+                        alignItems: "center",
+                        gap: 6,
+                        padding: "5px 10px",
+                        borderRadius: "var(--radius-sm)",
+                        border: `1px dashed ${
+                          draggingQuickArt
+                            ? "var(--accent-cyan)"
+                            : "var(--border-strong)"
+                        }`,
+                        background: draggingQuickArt
+                          ? "var(--accent-cyan-dim)"
+                          : "var(--bg-elevated)",
+                        fontSize: 12,
+                        cursor: uploadingQuickArt ? "wait" : "pointer",
+                      }}
+                      title="Drop or select PNG, JPEG, or WebP artwork for the selected card"
+                    >
+                      {uploadingQuickArt ? (
+                        <RefreshCw size={13} className="spin" />
+                      ) : (
+                        <Upload size={13} color="var(--accent-cyan)" />
+                      )}
+                      <span>
+                        {uploadingQuickArt
+                          ? "Importing..."
+                          : "Drop/Upload Art (PNG/JPG/WebP)"}
+                      </span>
+                    </div>
+
+                    {!webMode ? (
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-sm"
+                        onClick={() => setShowPathImport((v) => !v)}
+                      >
+                        <ImageIcon size={13} />
+                        <span>{showPathImport ? "Hide Path" : "From Path"}</span>
+                      </button>
+                    ) : null}
+                  </div>
+                ) : null}
+              </div>
+
+              {!webMode && showPathImport && selectedCard ? (
+                <form
+                  onSubmit={handleQuickArtPathImport}
+                  className="inline-form"
+                  style={{ paddingTop: 6, borderTop: "1px solid var(--border-subtle)" }}
+                >
+                  <div className="input-grow">
+                    <input
+                      type="text"
+                      className="input mono"
+                      value={quickArtPath}
+                      onChange={(e) => setQuickArtPath(e.target.value)}
+                      placeholder="/path/to/card-art.png (Desktop local file path)"
+                      aria-label="Artwork local file path"
+                    />
+                  </div>
+                  <button
+                    type="submit"
+                    className="btn btn-cyan btn-sm"
+                    disabled={uploadingQuickArt}
+                  >
+                    <span>Import Path</span>
+                  </button>
+                </form>
+              ) : null}
             </div>
           ) : null}
 

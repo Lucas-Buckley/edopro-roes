@@ -1,0 +1,50 @@
+{
+  "version": 1,
+  "generated_at": "2026-12-16T05:05:32Z",
+  "card_count": 14798,
+  "cdb_gz": {
+    "filename": "cards-web.cdb.gz",
+    "sha256": "d4e1cff53b12126033ef8bab288a983d6e5aa6c41c35243ebe906c76629810fd",
+    "bytes": 1686260,
+    "raw_sha256": "48eefb03c0e5b94e4e4e0afe9cca8da2e806e5aaac9cb972de94700649ba2dfb",
+    "raw_bytes": 6955008
+  },
+  "lua_core_zip": {
+    "filename": "lua-core.zip",
+    "sha256": "3becabc3dbf625a12dada743dccac171fa3270cbc50f66ca6cec115c2b9d13c7",
+    "bytes": 126726,
+    "file_count": 27,
+    "files": [
+      "archetype_setcode_constants.lua",
+      "card_counter_constants.lua",
+      "cards_specific_functions.lua",
+      "chain.lua",
+      "constant.lua",
+      "debug_utility.lua",
+      "deprecated_functions.lua",
+      "proc_equip.lua",
+      "proc_fusion.lua",
+      "proc_fusion_spell.lua",
+      "proc_gemini.lua",
+      "proc_link.lua",
+      "proc_maximum.lua",
+      "proc_normal.lua",
+      "proc_pendulum.lua",
+      "proc_persistent.lua",
+      "proc_ritual.lua",
+      "proc_rush.lua",
+      "proc_skill.lua",
+      "proc_spirit.lua",
+      "proc_synchro.lua",
+      "proc_union.lua",
+      "proc_unofficial.lua",
+      "proc_workaround.lua",
+      "proc_xyz.lua",
+      "rankup_functions.lua",
+      "utility.lua"
+    ]
+  },
+  "official_art_cdn_template": "https://images.ygoprodeck.com/images/cards_small/{code}.jpg",
+  "official_art_full_cdn_template": "https://images.ygoprodeck.com/images/cards/{code}.jpg",
+  "official_script_raw_base": "https://raw.githubusercontent.com/ProjectIgnis/CardScripts/master/official/"
+}

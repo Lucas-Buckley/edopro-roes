@@ -1,24 +1,144 @@
 import { useCallback, useEffect, useState } from "react";
 import { RefreshCw } from "lucide-react";
-import { studioApi, type StudioStatus } from "./api/client";
+import {
+  getStudioTransport,
+  isWebMode,
+  studioApi,
+  type StudioStatus,
+} from "./api/client";
 import { NavSidebar, type StudioTab } from "./components/NavSidebar";
 import {
   ToastBanner,
   type ToastKind,
   type ToastMessage,
 } from "./components/ToastBanner";
+import { WebBootBanner } from "./components/WebBootBanner";
 import { CreatorPublishPage } from "./pages/CreatorPublishPage";
+import { DeckBuilderPage } from "./pages/DeckBuilderPage";
+import {
+  DuelPage,
+  type ActiveMultiplayerDuelSession,
+  type CustomCardInspectorSeed,
+} from "./pages/DuelPage";
 import { FriendsTrustPage } from "./pages/FriendsTrustPage";
 import { PacksPage } from "./pages/PacksPage";
-import { PlayRoomPage } from "./pages/PlayRoomPage";
+import {
+  PlayRoomPage,
+  type CrossPlayDuelSession,
+} from "./pages/PlayRoomPage";
 import { VisualEditorPage } from "./pages/VisualEditorPage";
 
+const VALID_TABS: ReadonlySet<StudioTab> = new Set([
+  "packs",
+  "friends",
+  "play",
+  "decks",
+  "duel",
+  "visual",
+  "creator",
+]);
+
+function parseInitialDeepLink(): {
+  tab: StudioTab;
+  roomInput: string;
+} {
+  if (typeof window === "undefined") {
+    return { tab: "packs", roomInput: "" };
+  }
+  const params = new URLSearchParams(window.location.search);
+  const rawRoom = (params.get("room") || "").trim();
+  const rawSubscribe = (params.get("subscribe") || "").trim();
+  const rawTab = (params.get("tab") || "").trim() as StudioTab;
+  if (VALID_TABS.has(rawTab)) {
+    return { tab: rawTab, roomInput: rawRoom };
+  }
+  if (rawRoom) {
+    return { tab: "play", roomInput: rawRoom };
+  }
+  if (rawSubscribe) {
+    return { tab: "packs", roomInput: "" };
+  }
+  return { tab: "packs", roomInput: "" };
+}
+
+function adaptCrossPlaySessionToDuelSession(
+  session: CrossPlayDuelSession,
+  onLeave: () => void
+): ActiveMultiplayerDuelSession {
+  const customCardsMap: Record<number, CustomCardInspectorSeed> = {};
+  for (const manifest of session.stagedManifests || []) {
+    for (const card of manifest.cards || []) {
+      customCardsMap[card.passcode] = {
+        name: card.name,
+        desc: card.effectText,
+        artUrl: card.artUrl ?? undefined,
+        packId: manifest.packId,
+        packKey: manifest.packKey,
+        creatorId: manifest.creatorId,
+        creatorAnchor: manifest.creatorAnchor,
+        sourceUrl: manifest.sourceUrl,
+        type: card.type,
+        atk: card.atk,
+        def: card.def,
+        level: card.level,
+        lscale: card.lscale,
+        rscale: card.rscale,
+        race: card.race,
+        attribute: card.attribute,
+        strings: card.strings,
+      };
+    }
+  }
+  for (const card of session.stagedOpponentCards || []) {
+    if (!customCardsMap[card.passcode]) {
+      customCardsMap[card.passcode] = {
+        name: card.name,
+        desc: card.effectText,
+        artUrl: card.artUrl ?? undefined,
+        type: card.type,
+        atk: card.atk,
+        def: card.def,
+        level: card.level,
+        lscale: card.lscale,
+        rscale: card.rscale,
+        race: card.race,
+        attribute: card.attribute,
+        strings: card.strings,
+      };
+    }
+  }
+  const playerNames: [string, string] =
+    session.selfSeat === 0
+      ? [session.playerName, session.opponentName]
+      : [session.opponentName, session.playerName];
+  return {
+    mode: "multiplayer",
+    roomClient: session.roomClient,
+    localPlayer: session.selfSeat,
+    playerNames,
+    wasmHost: session.bridge ?? null,
+    initialBoardState: session.initialBoardState,
+    customCardsMap,
+    onLeaveDuel: onLeave,
+  };
+}
+
 export function App() {
-  const [activeTab, setActiveTab] = useState<StudioTab>("packs");
+  const webMode = isWebMode();
+  const initialLink = parseInitialDeepLink();
+  const [activeTab, setActiveTab] = useState<StudioTab>(initialLink.tab);
+  const [initialRoomInput, setInitialRoomInput] = useState<string>(
+    initialLink.roomInput
+  );
+  const [selectedDeckId, setSelectedDeckId] = useState<string>("");
+  const [activeDuelSession, setActiveDuelSession] =
+    useState<ActiveMultiplayerDuelSession | null>(null);
   const [status, setStatus] = useState<StudioStatus | null>(null);
   const [serverVersion, setServerVersion] = useState("");
   const [roomActive, setRoomActive] = useState(false);
   const [loading, setLoading] = useState(true);
+  const [bootReady, setBootReady] = useState<boolean>(() => !webMode);
+  const [bootAttempt, setBootAttempt] = useState(0);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
   const [visualTarget, setVisualTarget] = useState<{
     workspaceKey?: string;
@@ -55,6 +175,37 @@ export function App() {
     []
   );
 
+  const handleDeckNotify = useCallback(
+    (message: string, tone?: "success" | "error" | "info") => {
+      notify(tone ?? "info", message);
+    },
+    [notify]
+  );
+
+  const handlePlaytestDeck = useCallback((deckId: string) => {
+    setSelectedDeckId(deckId);
+    setActiveDuelSession(null);
+    setActiveTab("duel");
+  }, []);
+
+  const handleHostWithDeck = useCallback((deckId: string) => {
+    setSelectedDeckId(deckId);
+    setActiveTab("play");
+  }, []);
+
+  const handleEnterMultiplayerDuel = useCallback(
+    (session: CrossPlayDuelSession) => {
+      const cleanup = () => {
+        void session.onCleanup?.();
+        setActiveDuelSession(null);
+        setActiveTab("play");
+      };
+      setActiveDuelSession(adaptCrossPlaySessionToDuelSession(session, cleanup));
+      setActiveTab("duel");
+    },
+    []
+  );
+
   const refreshStatus = useCallback(async () => {
     try {
       const nextStatus = await studioApi.getStatus();
@@ -68,11 +219,18 @@ export function App() {
     }
   }, [notify]);
 
+  const handleBootRetry = useCallback(() => {
+    setBootAttempt((n) => n + 1);
+  }, []);
+
   useEffect(() => {
     let cancelled = false;
     (async () => {
       setLoading(true);
       try {
+        await getStudioTransport().ready();
+        if (cancelled) return;
+        setBootReady(true);
         const [boot, st, room] = await Promise.all([
           studioApi.getBootstrap(),
           studioApi.getStatus(),
@@ -86,10 +244,14 @@ export function App() {
         if (!cancelled) {
           notify(
             "error",
-            "Could not connect to Studio backend",
+            webMode
+              ? "Could not initialize Browser Studio runtime"
+              : "Could not connect to Studio backend",
             err instanceof Error
               ? err.message
-              : "Verify the local Studio server is running."
+              : webMode
+                ? "Verify browser WebAssembly / IndexedDB access and retry."
+                : "Verify the local Studio server is running."
           );
         }
       } finally {
@@ -99,7 +261,7 @@ export function App() {
     return () => {
       cancelled = true;
     };
-  }, [notify]);
+  }, [bootAttempt, notify, webMode]);
 
   return (
     <div className="studio-shell">
@@ -112,7 +274,9 @@ export function App() {
       />
 
       <main className="main-content">
-        {loading && !status ? (
+        {webMode ? <WebBootBanner onRetry={handleBootRetry} /> : null}
+
+        {!webMode && loading && !status ? (
           <div className="panel" style={{ textAlign: "center", padding: 48 }}>
             <RefreshCw size={24} className="spin" color="var(--accent-cyan)" />
             <p style={{ color: "var(--text-secondary)", marginTop: 12 }}>
@@ -121,7 +285,7 @@ export function App() {
           </div>
         ) : null}
 
-        {activeTab === "packs" && (
+        {bootReady && activeTab === "packs" && (
           <PacksPage
             status={status}
             loading={loading}
@@ -130,7 +294,7 @@ export function App() {
           />
         )}
 
-        {activeTab === "friends" && (
+        {bootReady && activeTab === "friends" && (
           <FriendsTrustPage
             status={status}
             onRefresh={refreshStatus}
@@ -138,23 +302,48 @@ export function App() {
           />
         )}
 
-        {activeTab === "play" && (
+        {bootReady && activeTab === "play" && (
           <PlayRoomPage
             status={status}
             onRefreshStatus={refreshStatus}
             onRoomActiveChange={setRoomActive}
             notify={notify}
+            initialRoomInput={initialRoomInput}
+            initialDeckId={selectedDeckId}
+            onEnterDuel={(session) => {
+              setInitialRoomInput("");
+              handleEnterMultiplayerDuel(session as CrossPlayDuelSession);
+            }}
           />
         )}
 
-        {activeTab === "visual" && (
+        {bootReady && activeTab === "decks" && (
+          <DeckBuilderPage
+            onPlaytestDeck={handlePlaytestDeck}
+            onHostWithDeck={handleHostWithDeck}
+            onRefresh={refreshStatus}
+            notify={handleDeckNotify}
+          />
+        )}
+
+        {bootReady && activeTab === "duel" && (
+          <DuelPage
+            status={status}
+            activeSession={activeDuelSession}
+            initialDeckId={selectedDeckId}
+            onRefreshStatus={refreshStatus}
+            notify={notify}
+          />
+        )}
+
+        {bootReady && activeTab === "visual" && (
           <VisualEditorPage
             onToast={handleToast}
             activeWorkspaceKey={visualTarget.workspaceKey}
             activePasscode={visualTarget.passcode}
           />
         )}
-        {activeTab === "creator" && (
+        {bootReady && activeTab === "creator" && (
           <CreatorPublishPage
             onToast={handleToast}
             onOpenVisualEditor={handleOpenVisualEditor}

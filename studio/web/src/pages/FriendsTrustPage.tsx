@@ -1,5 +1,6 @@
 import { useMemo, useState } from "react";
 import {
+  Database,
   Download,
   KeyRound,
   Plus,
@@ -12,11 +13,48 @@ import {
   Users,
 } from "lucide-react";
 import {
+  getStudioCapabilities,
+  isWebMode,
   studioApi,
+  type PackSubscription,
   type StudioStatus,
   type VaultInviteResponse,
 } from "../api/client";
+import { createArtErrorHandler, useArtUrl } from "../api/useArtUrl";
 import type { ToastKind } from "../components/ToastBanner";
+
+function FriendPackArtThumb({
+  packKey,
+  passcode,
+  label,
+}: {
+  packKey: string;
+  passcode: number;
+  label: string;
+}) {
+  const src = useArtUrl(packKey, passcode, { fallback: true });
+  const onError = createArtErrorHandler({
+    packRef: packKey,
+    officialCode: passcode,
+  });
+  return (
+    <img
+      src={src}
+      alt={label}
+      loading="lazy"
+      onError={onError}
+      style={{
+        width: 34,
+        height: 48,
+        objectFit: "cover",
+        borderRadius: 4,
+        border: "1px solid var(--border-strong)",
+        background: "var(--bg-input)",
+        flexShrink: 0,
+      }}
+    />
+  );
+}
 
 interface FriendsTrustPageProps {
   status: StudioStatus | null;
@@ -29,6 +67,9 @@ export function FriendsTrustPage({
   onRefresh,
   notify,
 }: FriendsTrustPageProps) {
+  const webMode = isWebMode();
+  const capabilities = getStudioCapabilities();
+
   // Friend form state
   const [friendId, setFriendId] = useState("");
   const [friendSource, setFriendSource] = useState("");
@@ -66,6 +107,24 @@ export function FriendsTrustPage({
   }, [status]);
 
   const vaultKeys = status?.vault_credentials_keys || [];
+
+  const subscriptionsBySource = useMemo(() => {
+    const map = new Map<string, PackSubscription>();
+    for (const sub of Object.values(status?.subscriptions || {})) {
+      const candidates = [
+        sub.pack_key,
+        sub.source,
+        sub.canonical_source,
+        sub.source_url,
+      ];
+      for (const c of candidates) {
+        if (typeof c === "string" && c.trim()) {
+          map.set(c.trim().toLowerCase(), sub);
+        }
+      }
+    }
+    return map;
+  }, [status]);
 
   const handleAddFriend = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -145,13 +204,22 @@ export function FriendsTrustPage({
 
   const handleImportFriends = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!importPathOrUrl.trim()) {
+    const target = importPathOrUrl.trim();
+    if (!target) {
       notify("warning", "Enter a JSON path or URL");
+      return;
+    }
+    if (webMode && !/^https?:\/\//i.test(target)) {
+      notify(
+        "warning",
+        "HTTPS URL or JSON file required in Web Mode",
+        "Local filesystem paths are unavailable in browser storage. Paste an https:// URL or upload a .json file."
+      );
       return;
     }
     setImportingFriends(true);
     try {
-      const res = await studioApi.importFriends(importPathOrUrl.trim());
+      const res = await studioApi.importFriends(target);
       setImportPathOrUrl("");
       await onRefresh();
       notify(
@@ -163,6 +231,87 @@ export function FriendsTrustPage({
         "error",
         "Import failed",
         err instanceof Error ? err.message : "Could not import friends list"
+      );
+    } finally {
+      setImportingFriends(false);
+    }
+  };
+
+  const handleImportFriendsFile = async (file: File | null) => {
+    if (!file) return;
+    setImportingFriends(true);
+    try {
+      const rawText = await file.text();
+      const parsed = JSON.parse(rawText) as unknown;
+      const entries: Array<{
+        friend_id: string;
+        source: string;
+        pic_url?: string;
+        note?: string;
+      }> = [];
+
+      if (Array.isArray(parsed)) {
+        for (const item of parsed) {
+          if (
+            item &&
+            typeof item === "object" &&
+            typeof (item as Record<string, unknown>).friend_id === "string" &&
+            typeof (item as Record<string, unknown>).source === "string"
+          ) {
+            const rec = item as Record<string, unknown>;
+            entries.push({
+              friend_id: String(rec.friend_id).trim(),
+              source: String(rec.source).trim(),
+              pic_url:
+                typeof rec.pic_url === "string" ? rec.pic_url.trim() : undefined,
+              note: typeof rec.note === "string" ? rec.note.trim() : "",
+            });
+          }
+        }
+      } else if (parsed && typeof parsed === "object") {
+        const obj = parsed as Record<string, unknown>;
+        const mapping =
+          obj.friends && typeof obj.friends === "object" && !Array.isArray(obj.friends)
+            ? (obj.friends as Record<string, unknown>)
+            : obj;
+        for (const [fid, val] of Object.entries(mapping)) {
+          if (typeof val === "string") {
+            entries.push({ friend_id: fid.trim(), source: val.trim() });
+          } else if (
+            val &&
+            typeof val === "object" &&
+            typeof (val as Record<string, unknown>).source === "string"
+          ) {
+            const rec = val as Record<string, unknown>;
+            entries.push({
+              friend_id: fid.trim(),
+              source: String(rec.source).trim(),
+              pic_url:
+                typeof rec.pic_url === "string" ? rec.pic_url.trim() : undefined,
+              note: typeof rec.note === "string" ? rec.note.trim() : "",
+            });
+          }
+        }
+      }
+
+      const validEntries = entries.filter((item) => item.friend_id && item.source);
+      if (validEntries.length === 0) {
+        throw new Error("No valid friend entries found in JSON file");
+      }
+
+      for (const item of validEntries) {
+        await studioApi.addFriend(item);
+      }
+      await onRefresh();
+      notify(
+        "success",
+        `Imported ${validEntries.length} friend${validEntries.length === 1 ? "" : "s"}`
+      );
+    } catch (err) {
+      notify(
+        "error",
+        "Import failed",
+        err instanceof Error ? err.message : "Could not parse friends JSON file"
       );
     } finally {
       setImportingFriends(false);
@@ -265,6 +414,19 @@ export function FriendsTrustPage({
             custom cards in matches.
           </p>
         </div>
+        {webMode ? (
+          <div className="header-actions">
+            <span className="badge badge-cyan">
+              <Database size={13} />
+              <span>
+                Web Mode ·{" "}
+                {capabilities.storageMode === "indexeddb"
+                  ? "IndexedDB Storage"
+                  : "Browser Storage"}
+              </span>
+            </span>
+          </div>
+        ) : null}
       </header>
 
       <div className="grid-2" style={{ alignItems: "start" }}>
@@ -355,58 +517,71 @@ export function FriendsTrustPage({
               </div>
             ) : (
               <div className="list-stack">
-                {friendsList.map(([fid, entry]) => (
-                  <div key={fid} className="list-row">
-                    <div style={{ minWidth: 0, flex: 1 }}>
-                      <div style={{ fontWeight: 600, fontSize: 13.5 }}>
-                        {fid}
-                      </div>
-                      <div
-                        className="mono"
-                        style={{
-                          fontSize: 11.5,
-                          color: "var(--accent-cyan)",
-                          wordBreak: "break-all",
-                        }}
-                      >
-                        {entry.source}
-                      </div>
-                      {entry.note ? (
-                        <div style={{ fontSize: 11.5, color: "var(--text-muted)", marginTop: 2 }}>
-                          {entry.note}
-                        </div>
+                {friendsList.map(([fid, entry]) => {
+                  const matchedPack = subscriptionsBySource.get(
+                    entry.source.trim().toLowerCase()
+                  );
+                  const previewCode = matchedPack?.passcodes?.[0];
+                  return (
+                    <div key={fid} className="list-row">
+                      {matchedPack && typeof previewCode === "number" ? (
+                        <FriendPackArtThumb
+                          packKey={matchedPack.pack_key}
+                          passcode={previewCode}
+                          label={matchedPack.display_name || fid}
+                        />
                       ) : null}
+                      <div style={{ minWidth: 0, flex: 1 }}>
+                        <div style={{ fontWeight: 600, fontSize: 13.5 }}>
+                          {fid}
+                        </div>
+                        <div
+                          className="mono"
+                          style={{
+                            fontSize: 11.5,
+                            color: "var(--accent-cyan)",
+                            wordBreak: "break-all",
+                          }}
+                        >
+                          {entry.source}
+                        </div>
+                        {entry.note ? (
+                          <div style={{ fontSize: 11.5, color: "var(--text-muted)", marginTop: 2 }}>
+                            {entry.note}
+                          </div>
+                        ) : null}
+                      </div>
+                      <div style={{ display: "flex", gap: 6 }}>
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-cyan"
+                          disabled={busyKey === `sub:${fid}`}
+                          onClick={() =>
+                            handleSubscribeFromFriend(
+                              fid,
+                              entry.source,
+                              entry.pic_url
+                            )
+                          }
+                        >
+                          <Download size={13} />
+                          <span>
+                            {busyKey === `sub:${fid}` ? "Syncing..." : "Subscribe"}
+                          </span>
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-ghost"
+                          disabled={busyKey === `friend:${fid}`}
+                          onClick={() => handleRemoveFriend(fid)}
+                          aria-label={`Remove ${fid}`}
+                        >
+                          <Trash2 size={13} />
+                        </button>
+                      </div>
                     </div>
-                    <div style={{ display: "flex", gap: 6 }}>
-                      <button
-                        type="button"
-                        className="btn btn-sm btn-cyan"
-                        disabled={busyKey === `sub:${fid}`}
-                        onClick={() =>
-                          handleSubscribeFromFriend(
-                            fid,
-                            entry.source,
-                            entry.pic_url
-                          )
-                        }
-                      >
-                        <Download size={13} />
-                        <span>
-                          {busyKey === `sub:${fid}` ? "Syncing..." : "Subscribe"}
-                        </span>
-                      </button>
-                      <button
-                        type="button"
-                        className="btn btn-sm btn-ghost"
-                        disabled={busyKey === `friend:${fid}`}
-                        onClick={() => handleRemoveFriend(fid)}
-                        aria-label={`Remove ${fid}`}
-                      >
-                        <Trash2 size={13} />
-                      </button>
-                    </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             )}
 
@@ -419,7 +594,9 @@ export function FriendsTrustPage({
               }}
             >
               <label className="field-label" htmlFor="import-friends-input">
-                Import Friends List (JSON file path or URL)
+                {webMode
+                  ? "Import Friends List (HTTPS URL or JSON file)"
+                  : "Import Friends List (JSON file path or URL)"}
               </label>
               <div className="inline-form" style={{ marginTop: 6 }}>
                 <div className="input-grow">
@@ -429,7 +606,11 @@ export function FriendsTrustPage({
                     className="input"
                     value={importPathOrUrl}
                     onChange={(e) => setImportPathOrUrl(e.target.value)}
-                    placeholder="https://.../friends.json or /path/to/friends.json"
+                    placeholder={
+                      webMode
+                        ? "https://.../friends.json"
+                        : "https://.../friends.json or /path/to/friends.json"
+                    }
                   />
                 </div>
                 <button
@@ -441,6 +622,29 @@ export function FriendsTrustPage({
                   <span>{importingFriends ? "Importing..." : "Import"}</span>
                 </button>
               </div>
+              {webMode ? (
+                <div style={{ marginTop: 8 }}>
+                  <label
+                    className="field-label"
+                    htmlFor="import-friends-file-input"
+                    style={{ display: "block", marginBottom: 4 }}
+                  >
+                    Or upload local friends.json
+                  </label>
+                  <input
+                    id="import-friends-file-input"
+                    type="file"
+                    accept=".json,application/json"
+                    className="input"
+                    disabled={importingFriends}
+                    onChange={(e) => {
+                      const file = e.target.files?.[0] ?? null;
+                      void handleImportFriendsFile(file);
+                      e.target.value = "";
+                    }}
+                  />
+                </div>
+              ) : null}
             </form>
           </section>
         </div>

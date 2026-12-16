@@ -17,6 +17,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
+from studio.core.http_client import http_request
 from studio.core.paths import DEFAULT_PROFILE, ensure_safe_profile
 
 AUTH_MODE_OAUTH_APP = "oauth_app"
@@ -104,15 +105,32 @@ def github_http_request(
     http_fn: HttpFn | None = None,
     timeout: float = 20.0,
 ) -> tuple[int, dict[str, str], bytes]:
-    """Execute an HTTP request via an injectable http_fn (defaults to urllib.request.urlopen)."""
+    """Execute an HTTP request via an injectable http_fn (defaults to studio.core.http_client.http_request)."""
     req_headers = {"User-Agent": _USER_AGENT}
     if headers:
         req_headers.update(headers)
+
+    if http_fn is None:
+        try:
+            resp = http_request(
+                url,
+                method=method.upper(),
+                headers=req_headers,
+                body=body,
+                timeout=timeout,
+            )
+        except urllib.error.HTTPError as exc:
+            raw_err = exc.read() if hasattr(exc, "read") else b""
+            err_headers = dict(getattr(exc, "headers", {}) or {})
+            return int(getattr(exc, "code", 500)), err_headers, raw_err
+        except urllib.error.URLError as exc:
+            raise GitHubAuthError(f"Network error contacting {url}: {exc.reason}") from exc
+        return int(resp.status), dict(resp.headers), bytes(resp.body)
+
     req = urllib.request.Request(url, data=body, headers=req_headers, method=method.upper())
 
-    fn = http_fn or urllib.request.urlopen
     try:
-        resp = fn(req, timeout=timeout) if _accepts_timeout(fn) else fn(req)
+        resp = http_fn(req, timeout=timeout) if _accepts_timeout(http_fn) else http_fn(req)
     except urllib.error.HTTPError as exc:
         raw_err = exc.read() if hasattr(exc, "read") else b""
         err_headers = dict(getattr(exc, "headers", {}) or {})

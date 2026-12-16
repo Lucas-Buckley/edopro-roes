@@ -20,6 +20,7 @@ import sqlite3
 import sys
 import tempfile
 import threading
+import time
 import urllib.parse
 import weakref
 from datetime import datetime, timezone
@@ -37,6 +38,7 @@ from studio.core.crypto_tofu import (
     load_or_create_creator_keypair,
     migrate_creator_keypair,
 )
+from studio.core.decks import DeckManager
 from studio.core.match_cache import (
     TrustRequiredError,
     prepare_match_temp_pack,
@@ -55,7 +57,13 @@ from studio.core.paths import (
     REPO_ROOT,
     ROES_ROOT,
     STUDIO_ROOT,
+    STUDIO_STATE_REL,
     ensure_safe_profile,
+)
+from studio.core.profile_bundle import (
+    export_profile_bundle as _export_profile_bundle,
+    import_profile_bundle as _import_profile_bundle,
+    inspect_profile_bundle as _inspect_profile_bundle,
 )
 from studio.core.registry import (
     derive_creator_counter_block,
@@ -115,8 +123,10 @@ from studio.core.sync_engine import (
     update_settings,
     upgrade_dependency_pin,
 )
+from studio.net import room_host
 from studio.net.p2p_tunnel import P2PTunnelJoinManager
 from studio.net.room_host import RoomHostManager, decode_room_code, discover_best_endpoints
+from studio.net.ws_room_bridge import normalize_relay_base_url
 from studio.publish.art_vault import (
     ArtVaultError,
     create_or_sync_private_vault,
@@ -166,6 +176,45 @@ _MIME_OVERRIDES = {
 
 def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+_COMPANION_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+_COMPANION_BLOCKED_CROSS_ORIGIN_PATHS = frozenset(
+    {
+        "/api/bootstrap",
+        "/api/companion/enable",
+        "/api/companion/revoke",
+    }
+)
+_COMPANION_BLOCKED_CROSS_ORIGIN_PREFIXES = (
+    "/api/publish/auth",
+    "/api/creator/key",
+)
+
+
+def _is_valid_companion_origin(origin: str) -> bool:
+    """Return True only for exact non-empty HTTPS or loopback HTTP Origin headers."""
+    if not isinstance(origin, str):
+        return False
+    cleaned = origin.strip()
+    if not cleaned or cleaned.lower() == "null" or cleaned != origin:
+        return False
+    if any(ch.isspace() or ord(ch) < 32 for ch in cleaned):
+        return False
+    parsed = urllib.parse.urlsplit(cleaned)
+    scheme = parsed.scheme.lower()
+    if scheme not in ("https", "http"):
+        return False
+    if parsed.path or parsed.query or parsed.fragment:
+        return False
+    if parsed.username is not None or parsed.password is not None:
+        return False
+    hostname = (parsed.hostname or "").strip().lower()
+    if not hostname:
+        return False
+    if scheme == "http" and hostname not in _COMPANION_LOOPBACK_HOSTS:
+        return False
+    return True
 
 
 def _parse_int_or_hex(value: Any, default: int | None = None) -> int | None:
@@ -434,6 +483,15 @@ class StudioService:
         self.workspace_root: Path = (self.profile / LOCAL_WORKSPACE_REL / "packs").resolve()
         self.room_manager = RoomHostManager()
         self.p2p_join_manager = P2PTunnelJoinManager()
+        self._crossplay_join_lock = threading.Lock()
+        self._crossplay_join_bridge: Any = None
+        self._crossplay_join_info: dict[str, Any] | None = None
+        self._companion_lock = threading.Lock()
+        self.allow_companion: bool = False
+        self.companion_approved_origins: dict[str, dict[str, Any]] = {}
+        self._companion_pairing_code: str | None = None
+        self._companion_pairing_expires_at: float | None = None
+        self._companion_pairing_attempts: int = 0
         weak_self = weakref.ref(self)
 
         def _cleanup_on_exit() -> None:
@@ -444,13 +502,21 @@ class StudioService:
         atexit.register(_cleanup_on_exit)
 
     def close(self) -> None:
-        """Stop any hosted room and client P2P join tunnel child processes."""
+        """Stop any hosted room and client P2P/cross-play join child handles."""
         try:
             self.room_manager.stop()
         except Exception:
             pass
         try:
             self.p2p_join_manager.stop()
+        except Exception:
+            pass
+        try:
+            self.room_join_crossplay_stop()
+        except Exception:
+            pass
+        try:
+            self.companion_revoke()
         except Exception:
             pass
 
@@ -768,11 +834,84 @@ class StudioService:
             pack_key_str=pack_key_str,
         )
 
+    def _crossplay_settings_path(self) -> Path:
+        return self.profile / "config" / "studio_crossplay.json"
+
+    def _resolve_persisted_web_relay_url(self) -> str:
+        state_path = self.profile / STUDIO_STATE_REL
+        if state_path.is_file():
+            try:
+                raw_state = json.loads(state_path.read_text(encoding="utf-8"))
+                if isinstance(raw_state, dict) and isinstance(raw_state.get("settings"), dict):
+                    if "web_relay_url" in raw_state["settings"]:
+                        raw_val = str(raw_state["settings"].get("web_relay_url") or "").strip()
+                        return normalize_relay_base_url(raw_val) if raw_val else ""
+            except (OSError, json.JSONDecodeError, ValueError):
+                pass
+        cp_path = self._crossplay_settings_path()
+        if cp_path.is_file():
+            try:
+                raw_cp = json.loads(cp_path.read_text(encoding="utf-8"))
+                if isinstance(raw_cp, dict) and "web_relay_url" in raw_cp:
+                    raw_val = str(raw_cp.get("web_relay_url") or "").strip()
+                    return normalize_relay_base_url(raw_val) if raw_val else ""
+            except (OSError, json.JSONDecodeError, ValueError):
+                pass
+        env_val = str(os.environ.get("EDOPRO_WEB_RELAY_URL") or "").strip()
+        if env_val:
+            try:
+                return normalize_relay_base_url(env_val)
+            except ValueError:
+                return env_val
+        return ""
+
     def settings_get(self) -> dict[str, Any]:
-        return get_settings(self.profile)
+        res = get_settings(self.profile)
+        settings = dict(res.get("settings") or {})
+        settings["web_relay_url"] = self._resolve_persisted_web_relay_url()
+        res["settings"] = settings
+        return res
 
     def settings_update(self, patch: dict[str, Any]) -> dict[str, Any]:
-        return update_settings(self.profile, patch)
+        if not isinstance(patch, dict):
+            raise ValueError("Settings patch must be a JSON object")
+        clean_patch = dict(patch)
+        has_web_relay = "web_relay_url" in clean_patch
+        normalized_web_relay: str | None = None
+        if has_web_relay:
+            raw_url = clean_patch.pop("web_relay_url")
+            if raw_url is None:
+                normalized_web_relay = ""
+            elif isinstance(raw_url, str):
+                stripped = raw_url.strip()
+                normalized_web_relay = normalize_relay_base_url(stripped) if stripped else ""
+            else:
+                raise ValueError("web_relay_url must be a string")
+
+        res = update_settings(self.profile, clean_patch)
+        if has_web_relay and normalized_web_relay is not None:
+            _atomic_write_json(
+                self._crossplay_settings_path(),
+                {"web_relay_url": normalized_web_relay},
+            )
+            state_path = self.profile / STUDIO_STATE_REL
+            if state_path.is_file():
+                try:
+                    raw_state = json.loads(state_path.read_text(encoding="utf-8"))
+                    if isinstance(raw_state, dict):
+                        raw_settings = raw_state.get("settings")
+                        if not isinstance(raw_settings, dict):
+                            raw_settings = {}
+                            raw_state["settings"] = raw_settings
+                        raw_settings["web_relay_url"] = normalized_web_relay
+                        _atomic_write_json(state_path, raw_state)
+                except (OSError, json.JSONDecodeError):
+                    pass
+
+        settings = dict(res.get("settings") or {})
+        settings["web_relay_url"] = self._resolve_persisted_web_relay_url()
+        res["settings"] = settings
+        return res
 
     def catalog_fetch(self, source: str) -> dict[str, Any]:
         cat = fetch_creator_catalog(source)
@@ -920,6 +1059,118 @@ class StudioService:
 
     def replay_cleanup(self, replay_path: str | Path | None = None) -> dict[str, Any]:
         return cleanup_replay_cards(self.profile, replay_path=replay_path)
+
+    # ------------------------------------------------------------------
+    # Portable Profile Bundle Export / Preview / Import
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _decode_bundle_input(
+        *,
+        bundle_bytes: bytes | None = None,
+        bundle_b64: str | None = None,
+        bundle_path: str | Path | None = None,
+    ) -> bytes:
+        if bundle_bytes is not None:
+            return bytes(bundle_bytes)
+        if bundle_b64 is not None:
+            if not isinstance(bundle_b64, str) or not bundle_b64.strip():
+                raise ValueError("bundle_b64 must be a non-empty base64 string")
+            try:
+                return base64.b64decode(bundle_b64.strip(), validate=True)
+            except Exception as exc:
+                raise ValueError(f"Invalid base64 bundle_b64 payload: {exc}") from exc
+        if bundle_path is not None:
+            path = Path(bundle_path).expanduser().resolve()
+            if not path.is_file():
+                raise FileNotFoundError(f"Profile bundle file not found: {path}")
+            return path.read_bytes()
+        raise ValueError("Provide bundle_b64, bundle_bytes, or bundle_path")
+
+    def export_profile_bundle(
+        self,
+        *,
+        output_path: str | Path | None = None,
+        include_keys: bool = True,
+        include_workspaces: bool = True,
+        include_decks: bool = True,
+        include_replays: bool = True,
+        include_auth_token: bool = False,
+        passphrase: str | None = None,
+        include_base64: bool | None = None,
+    ) -> dict[str, Any]:
+        """Export the profile as a portable .edopro-profile.zip bundle."""
+        bundle_bytes, manifest = _export_profile_bundle(
+            self.profile,
+            include_keys=include_keys,
+            include_workspaces=include_workspaces,
+            include_decks=include_decks,
+            include_replays=include_replays,
+            passphrase=passphrase,
+            include_auth_token=include_auth_token,
+        )
+        cid = str((manifest.get("creator_identity") or {}).get("creator_id") or "").strip()
+        safe_cid = normalize_id(cid) or "edopro-profile"
+        filename = f"{safe_cid}.edopro-profile.zip"
+
+        out: dict[str, Any] = {
+            "ok": True,
+            "filename": filename,
+            "manifest": manifest,
+            "size_bytes": len(bundle_bytes),
+        }
+        if output_path is not None:
+            dest = Path(output_path).expanduser().resolve()
+            _atomic_write_bytes(dest, bundle_bytes)
+            if manifest.get("includes_keys") and not manifest.get("keys_encrypted"):
+                try:
+                    os.chmod(dest, 0o600)
+                except OSError:
+                    pass
+            out["output_path"] = str(dest)
+
+        want_b64 = include_base64 if include_base64 is not None else (output_path is None)
+        if want_b64:
+            out["bundle_b64"] = base64.b64encode(bundle_bytes).decode("ascii")
+        return out
+
+    def preview_profile_bundle(
+        self,
+        bundle_bytes: bytes | None = None,
+        *,
+        bundle_b64: str | None = None,
+        bundle_path: str | Path | None = None,
+        passphrase: str | None = None,
+    ) -> dict[str, Any]:
+        """Inspect and verify a .edopro-profile.zip bundle without mutating the profile."""
+        raw_bytes = self._decode_bundle_input(
+            bundle_bytes=bundle_bytes, bundle_b64=bundle_b64, bundle_path=bundle_path
+        )
+        info = _inspect_profile_bundle(raw_bytes, passphrase=passphrase)
+        return {"ok": True, **info}
+
+    def import_profile_bundle(
+        self,
+        bundle_bytes: bytes | None = None,
+        *,
+        bundle_b64: str | None = None,
+        bundle_path: str | Path | None = None,
+        mode: str = "merge",
+        passphrase: str | None = None,
+        overwrite_existing_keys: bool = False,
+    ) -> dict[str, Any]:
+        """Verify and import a .edopro-profile.zip bundle into the profile."""
+        raw_bytes = self._decode_bundle_input(
+            bundle_bytes=bundle_bytes, bundle_b64=bundle_b64, bundle_path=bundle_path
+        )
+        res = _import_profile_bundle(
+            self.profile,
+            raw_bytes,
+            mode=mode,
+            passphrase=passphrase,
+            overwrite_existing_keys=overwrite_existing_keys,
+        )
+        return {"ok": True, **res}
 
     # ------------------------------------------------------------------
     # Creator Workspace & Cards CRUD
@@ -2512,17 +2763,32 @@ class StudioService:
         use_quick_tunnel: bool = False,
         use_p2p_tunnel: bool | None = None,
         p2p_no_default_relay: bool = False,
+        web_relay_url: str | None = None,
+        web_room_id: str | None = None,
+        use_web_relay: bool | None = None,
     ) -> dict[str, Any]:
         req_packs = required_packs
         if req_packs is None and include_subscribed_packs:
             req_packs = self._subscribed_required_packs()
 
-        settings = get_settings(self.profile)["settings"]
+        settings = self.settings_get()["settings"]
         p2p_mode = str(settings.get("p2p_tunnel_mode") or "auto")
         p2p_relays = list(settings.get("p2p_relay_urls") or [])
+        persisted_web_relay = str(settings.get("web_relay_url") or "").strip()
 
-        status = self.room_manager.start(
+        if use_web_relay is False:
+            resolved_web_relay_url: str | None = None
+            resolved_use_web_relay = False
+        else:
+            req_relay = str(web_relay_url or "").strip() if web_relay_url is not None else ""
+            resolved_web_relay_url = req_relay or persisted_web_relay or None
+            resolved_use_web_relay = bool(use_web_relay) or bool(resolved_web_relay_url)
+
+        resolved_web_room_id = str(web_room_id or "").strip() or None
+
+        hosted = room_host.host_room(
             port=int(port),
+            manager=self.room_manager,
             room_name=room_name,
             room_password=room_password,
             host_creator_id=host_creator_id,
@@ -2538,7 +2804,15 @@ class StudioService:
             p2p_tunnel_mode=p2p_mode,
             p2p_relay_urls=p2p_relays,
             p2p_no_default_relay=p2p_no_default_relay,
+            web_relay_url=resolved_web_relay_url,
+            web_room_id=resolved_web_room_id,
+            use_web_relay=resolved_use_web_relay,
         )
+        status = {
+            k: v
+            for k, v in hosted.items()
+            if k not in ("manager", "ws_host_bridge")
+        }
         room_state_path = self.profile / "config" / "studio_room.json"
         _atomic_write_json(room_state_path, status)
         allow_lan = bool(settings.get("allow_vanilla_lan_override", False))
@@ -2581,11 +2855,75 @@ class StudioService:
                 p2p_relay_urls=list(settings.get("p2p_relay_urls") or []),
             )
         st["join_tunnel"] = self.p2p_join_manager.status()
+        st["crossplay_join"] = self.room_join_crossplay_status()
         allow_lan = bool(settings.get("allow_vanilla_lan_override", False))
         return {"ok": True, "allow_vanilla_lan_override": allow_lan, **st}
 
     def room_decode(self, code: str) -> dict[str, Any]:
         return {"ok": True, "room": decode_room_code(code)}
+
+    def room_join_crossplay(
+        self,
+        room_code: str | dict[str, Any],
+        *,
+        listen_host: str = "127.0.0.1",
+        listen_port: int = 0,
+        connect_timeout: float = 10.0,
+    ) -> dict[str, Any]:
+        if isinstance(room_code, str) and not room_code.strip():
+            raise ValueError("room_code is required")
+        with self._crossplay_join_lock:
+            self._stop_crossplay_join_locked()
+            joined = room_host.join_crossplay_room(
+                room_code,
+                listen_host=str(listen_host or "127.0.0.1"),
+                listen_port=int(listen_port),
+                connect_timeout=float(connect_timeout),
+            )
+            bridge = joined.pop("bridge", None)
+            self._crossplay_join_bridge = bridge
+            info = {
+                "active": True,
+                "transport": "web_relay",
+                "host": joined.get("host", "127.0.0.1"),
+                "port": int(joined.get("port") or 0),
+                "listen": joined.get("listen", ""),
+                "relay_url": joined.get("relay_url", ""),
+                "room_id": joined.get("room_id", ""),
+                "room_info": joined.get("room_info"),
+            }
+            self._crossplay_join_info = info
+            return {"ok": True, **info}
+
+    def _stop_crossplay_join_locked(self) -> bool:
+        bridge = self._crossplay_join_bridge
+        was_active = bridge is not None
+        self._crossplay_join_bridge = None
+        self._crossplay_join_info = None
+        if bridge is not None:
+            try:
+                bridge.stop()
+            except Exception:
+                pass
+        return was_active
+
+    def room_join_crossplay_stop(self) -> dict[str, Any]:
+        with self._crossplay_join_lock:
+            was_active = self._stop_crossplay_join_locked()
+        return {"ok": True, "was_active": was_active, "stopped": was_active, "active": False}
+
+    def room_join_crossplay_status(self) -> dict[str, Any]:
+        with self._crossplay_join_lock:
+            bridge = self._crossplay_join_bridge
+            info = dict(self._crossplay_join_info or {})
+            if bridge is None:
+                return {"ok": True, "active": False}
+            is_running = getattr(bridge, "is_running", None)
+            active = bool(is_running() if callable(is_running) else getattr(bridge, "running", True))
+            info["active"] = active
+            if hasattr(bridge, "last_error") and bridge.last_error:
+                info["error"] = bridge.last_error
+            return {"ok": True, **info}
 
     def room_join_tunnel_start(
         self,
@@ -2602,6 +2940,25 @@ class StudioService:
             decoded_room = decode_room_code(code)
             resolved_ticket = str(decoded_room.get("p2p_ticket") or "").strip()
             if not resolved_ticket:
+                if isinstance(decoded_room.get("web_relay"), dict):
+                    listen_host = "127.0.0.1"
+                    listen_port = 0
+                    if ":" in listen:
+                        raw_host, _, raw_port = listen.rpartition(":")
+                        if raw_host.strip():
+                            listen_host = raw_host.strip()
+                        if raw_port.strip().isdigit():
+                            listen_port = int(raw_port.strip())
+                    crossplay_res = self.room_join_crossplay(
+                        code,
+                        listen_host=listen_host,
+                        listen_port=listen_port,
+                        connect_timeout=max(1.0, float(connect_timeout_ms) / 1000.0),
+                    )
+                    return {
+                        **crossplay_res,
+                        "room": decoded_room,
+                    }
                 raise ValueError("Invite code does not contain a built-in P2P tunnel ticket")
         if not resolved_ticket:
             raise ValueError("Provide a P2P ticket or invite code with a P2P ticket")
@@ -2621,10 +2978,175 @@ class StudioService:
         return out
 
     def room_join_tunnel_stop(self) -> dict[str, Any]:
-        return self.p2p_join_manager.stop()
+        p2p_res = self.p2p_join_manager.stop()
+        cp_res = self.room_join_crossplay_stop()
+        was_active = bool(p2p_res.get("was_active")) or bool(cp_res.get("was_active"))
+        stopped = bool(p2p_res.get("stopped")) or bool(cp_res.get("stopped"))
+        return {
+            **p2p_res,
+            "was_active": was_active,
+            "stopped": stopped,
+            "crossplay_stopped": bool(cp_res.get("stopped")),
+        }
 
     def room_join_tunnel_status(self) -> dict[str, Any]:
-        return {"ok": True, **self.p2p_join_manager.status()}
+        p2p_stat = self.p2p_join_manager.status()
+        if not p2p_stat.get("active"):
+            cp_stat = self.room_join_crossplay_status()
+            if cp_stat.get("active"):
+                return cp_stat
+        return {"ok": True, **p2p_stat}
+
+    # ------------------------------------------------------------------
+    # Opt-In Live Local Companion Pairing (In-Memory Only)
+    # ------------------------------------------------------------------
+
+    _COMPANION_PAIRING_TTL_SECONDS = 600.0
+    _COMPANION_TOKEN_TTL_SECONDS = 14400.0
+    _COMPANION_MAX_PAIR_ATTEMPTS = 5
+
+    def _prune_companion_state_locked(self, now: float | None = None) -> None:
+        current = time.time() if now is None else now
+        if (
+            self._companion_pairing_expires_at is not None
+            and current >= self._companion_pairing_expires_at
+        ):
+            self._companion_pairing_code = None
+            self._companion_pairing_expires_at = None
+            self._companion_pairing_attempts = 0
+        expired_origins = [
+            orig
+            for orig, rec in self.companion_approved_origins.items()
+            if float(rec.get("expires_at") or 0.0) <= current
+        ]
+        for orig in expired_origins:
+            self.companion_approved_origins.pop(orig, None)
+
+    def is_companion_pairing_active(self) -> bool:
+        with self._companion_lock:
+            self._prune_companion_state_locked()
+            return (
+                bool(self.allow_companion)
+                and self._companion_pairing_code is not None
+                and self._companion_pairing_expires_at is not None
+            )
+
+    def is_companion_origin_approved(self, origin: str) -> bool:
+        if not origin:
+            return False
+        with self._companion_lock:
+            self._prune_companion_state_locked()
+            return bool(self.allow_companion) and origin in self.companion_approved_origins
+
+    def verify_companion_token(self, origin: str, token: str) -> bool:
+        if not origin or not token:
+            return False
+        with self._companion_lock:
+            self._prune_companion_state_locked()
+            if not self.allow_companion:
+                return False
+            rec = self.companion_approved_origins.get(origin)
+            if not isinstance(rec, dict):
+                return False
+            expected = str(rec.get("token") or "")
+            if not expected:
+                return False
+            return hmac.compare_digest(token, expected)
+
+    def companion_status(self) -> dict[str, Any]:
+        with self._companion_lock:
+            now = time.time()
+            self._prune_companion_state_locked(now)
+            pairing_active = (
+                bool(self.allow_companion)
+                and self._companion_pairing_code is not None
+                and self._companion_pairing_expires_at is not None
+            )
+            paired_origins = (
+                sorted(self.companion_approved_origins.keys()) if self.allow_companion else []
+            )
+            return {
+                "ok": True,
+                "allow_companion": bool(self.allow_companion),
+                "enabled": bool(self.allow_companion),
+                "pairing_active": pairing_active,
+                "expires_at": self._companion_pairing_expires_at if pairing_active else None,
+                "paired_origins": paired_origins,
+                "paired_count": len(paired_origins),
+            }
+
+    def companion_enable(self) -> dict[str, Any]:
+        with self._companion_lock:
+            now = time.time()
+            self._prune_companion_state_locked(now)
+            code = f"{secrets.randbelow(1_000_000):06d}"
+            expires_at = now + self._COMPANION_PAIRING_TTL_SECONDS
+            self.allow_companion = True
+            self._companion_pairing_code = code
+            self._companion_pairing_expires_at = expires_at
+            self._companion_pairing_attempts = 0
+            return {
+                "ok": True,
+                "allow_companion": True,
+                "pairing_code": code,
+                "expires_at": expires_at,
+                "expires_in_seconds": int(self._COMPANION_PAIRING_TTL_SECONDS),
+                "paired_origins": sorted(self.companion_approved_origins.keys()),
+            }
+
+    def companion_pair(self, origin: str, pairing_code: str) -> dict[str, Any]:
+        if not _is_valid_companion_origin(origin):
+            raise PermissionError("Valid HTTPS or loopback Origin header is required")
+        code_str = str(pairing_code).strip() if isinstance(pairing_code, str) else ""
+        if not re.fullmatch(r"\d{6}", code_str):
+            raise PermissionError("A 6-digit pairing_code is required")
+
+        with self._companion_lock:
+            now = time.time()
+            self._prune_companion_state_locked(now)
+            if not self.allow_companion or not self._companion_pairing_code:
+                raise PermissionError("Companion pairing is not enabled or code has expired")
+            if not hmac.compare_digest(code_str, self._companion_pairing_code):
+                self._companion_pairing_attempts += 1
+                if self._companion_pairing_attempts >= self._COMPANION_MAX_PAIR_ATTEMPTS:
+                    self._companion_pairing_code = None
+                    self._companion_pairing_expires_at = None
+                    self._companion_pairing_attempts = 0
+                raise PermissionError("Invalid companion pairing code")
+
+            self._companion_pairing_code = None
+            self._companion_pairing_expires_at = None
+            self._companion_pairing_attempts = 0
+
+            token = secrets.token_urlsafe(32)
+            token_expires_at = now + self._COMPANION_TOKEN_TTL_SECONDS
+            self.companion_approved_origins[origin] = {
+                "token": token,
+                "paired_at": now,
+                "expires_at": token_expires_at,
+            }
+            return {
+                "ok": True,
+                "paired": True,
+                "origin": origin,
+                "companion_token": token,
+                "expires_at": token_expires_at,
+                "expires_in_seconds": int(self._COMPANION_TOKEN_TTL_SECONDS),
+            }
+
+    def companion_revoke(self) -> dict[str, Any]:
+        with self._companion_lock:
+            revoked = len(self.companion_approved_origins)
+            self.companion_approved_origins.clear()
+            self._companion_pairing_code = None
+            self._companion_pairing_expires_at = None
+            self._companion_pairing_attempts = 0
+            self.allow_companion = False
+            return {
+                "ok": True,
+                "allow_companion": False,
+                "revoked_origins": revoked,
+            }
 
     # ------------------------------------------------------------------
     # Official Card Explorer & Corpus Benchmark
@@ -2741,10 +3263,1151 @@ class StudioService:
 
         return None
 
+    # ------------------------------------------------------------------
+    # Unified Deck Manager (.ydk)
+    # ------------------------------------------------------------------
+
+    def _deck_manager(self) -> DeckManager:
+        return DeckManager(self.profile)
+
+    def decks_list(self) -> dict[str, Any]:
+        decks = self._deck_manager().list_decks()
+        return {"ok": True, "count": len(decks), "decks": decks}
+
+    def decks_get(self, deck_id: str) -> dict[str, Any]:
+        deck = self._deck_manager().get_deck(deck_id)
+        return {"ok": True, "deck": deck}
+
+    def decks_export_ydk(self, deck_id: str) -> dict[str, Any]:
+        ydk_text = self._deck_manager().export_ydk(deck_id)
+        return {"ok": True, "id": deck_id, "ydk": ydk_text}
+
+    def decks_save(
+        self,
+        deck_id: str,
+        main: list[int],
+        extra: list[int] | None = None,
+        side: list[int] | None = None,
+        *,
+        name: str | None = None,
+    ) -> dict[str, Any]:
+        deck = self._deck_manager().save_deck(
+            deck_id,
+            main,
+            extra if extra is not None else [],
+            side if side is not None else [],
+            name=name,
+        )
+        return {"ok": True, "deck": deck}
+
+    def decks_import_ydk(self, deck_id: str, ydk_text: str) -> dict[str, Any]:
+        deck = self._deck_manager().import_ydk(deck_id, ydk_text)
+        return {"ok": True, "deck": deck}
+
+    def decks_delete(self, deck_id: str) -> dict[str, Any]:
+        res = self._deck_manager().delete_deck(deck_id)
+        return {"ok": True, **res}
+
+    def decks_custom_packs(self, deck_id: str) -> dict[str, Any]:
+        packs = self._deck_manager().resolve_deck_custom_packs(deck_id)
+        return {"ok": True, "id": deck_id, "custom_packs": packs}
+
 
 # ======================================================================
 # Local ThreadingHTTPServer (127.0.0.1 only, X-Studio-Token CSRF guard)
 # ======================================================================
+
+
+_MAX_JSON_BODY_BYTES = 32 * 1024 * 1024
+
+
+def _json_response_tuple(status: int, data: Any) -> tuple[int, str, bytes]:
+    encoded = (json.dumps(data, ensure_ascii=False) + "\n").encode("utf-8")
+    return status, "application/json; charset=utf-8", encoded
+
+
+def _q1(query: dict[str, list[str]], key: str, default: str | None = None) -> str | None:
+    vals = query.get(key)
+    return vals[0] if vals else default
+
+
+def _q_int(
+    query: dict[str, list[str]],
+    key: str,
+    default: int,
+    *,
+    allow_hex: bool = False,
+) -> int:
+    raw = _q1(query, key)
+    if raw is None or not raw.strip():
+        return default
+    text = raw.strip()
+    try:
+        if allow_hex and text.lower().startswith(("0x", "-0x")):
+            return int(text, 16)
+        return int(text, 10)
+    except ValueError as exc:
+        raise ValueError(f"Invalid integer for {key}: {raw!r}") from exc
+
+
+def _parse_json_body_bytes(body_bytes: bytes) -> dict[str, Any]:
+    if not body_bytes:
+        return {}
+    if len(body_bytes) > _MAX_JSON_BODY_BYTES:
+        raise ValueError("Request body exceeds 32 MiB limit")
+    if not body_bytes.strip():
+        return {}
+    loaded = json.loads(body_bytes.decode("utf-8"))
+    if not isinstance(loaded, dict):
+        raise ValueError("JSON request body must be an object")
+    return loaded
+
+
+def _exception_to_response(exc: Exception) -> tuple[int, str, bytes]:
+    if isinstance(exc, TrustRequiredError):
+        return _json_response_tuple(403, {"ok": False, **exc.to_dict()})
+    if isinstance(exc, SecurityError):
+        return _json_response_tuple(
+            403,
+            {
+                "ok": False,
+                "error": "security_error",
+                "reason": exc.reason,
+                "pack_key": exc.pack_key,
+                "message": str(exc),
+            },
+        )
+    if isinstance(exc, (ConflictError, ConflictPromptRequired)):
+        return _json_response_tuple(
+            409,
+            {
+                "ok": False,
+                "error": "conflict_prompt_required"
+                if isinstance(exc, ConflictPromptRequired)
+                else "conflict",
+                "message": str(exc),
+                "report": exc.report,
+            },
+        )
+    if isinstance(exc, NotImplementedError):
+        return _json_response_tuple(501, {"ok": False, "error": "not_implemented", "message": str(exc)})
+    if isinstance(exc, (KeyError, FileNotFoundError)):
+        msg = exc.args[0] if isinstance(exc, KeyError) and exc.args else str(exc)
+        return _json_response_tuple(404, {"ok": False, "error": "not_found", "message": str(msg)})
+    if isinstance(exc, PermissionError):
+        return _json_response_tuple(403, {"ok": False, "error": "permission_denied", "message": str(exc)})
+    if isinstance(exc, (ValueError, TypeError, json.JSONDecodeError)):
+        return _json_response_tuple(400, {"ok": False, "error": "bad_request", "message": str(exc)})
+    if isinstance(exc, (GitHubAuthError, GitHubReleaseError, ArtVaultError)):
+        status = getattr(exc, "status", 0)
+        http_status = status if isinstance(status, int) and 400 <= status <= 599 else 502
+        return _json_response_tuple(
+            http_status,
+            {"ok": False, "error": type(exc).__name__, "message": str(exc)},
+        )
+    return _json_response_tuple(
+        500,
+        {"ok": False, "error": type(exc).__name__, "message": str(exc)},
+    )
+
+
+def _dispatch_get_request(
+    svc: StudioService,
+    path: str,
+    query: dict[str, list[str]],
+    *,
+    session_token: str = "",
+    server_url: str = "",
+    extra_headers_out: dict[str, str] | None = None,
+) -> tuple[int, str, bytes]:
+    if path == "/api/health":
+        return _json_response_tuple(200, {"ok": True, "version": STUDIO_VERSION})
+
+    if path == "/api/bootstrap":
+        return _json_response_tuple(
+            200,
+            {
+                "ok": True,
+                "token": session_token,
+                "profile": str(svc.profile),
+                "version": STUDIO_VERSION,
+                "url": server_url,
+            },
+        )
+
+    if path == "/api/status":
+        return _json_response_tuple(200, svc.status())
+
+    if path == "/api/settings":
+        return _json_response_tuple(200, svc.settings_get())
+
+    if path == "/api/catalog":
+        source = _q1(query, "source") or ""
+        if not source.strip():
+            raise ValueError("source query parameter is required")
+        return _json_response_tuple(200, svc.catalog_fetch(source))
+
+    if path == "/api/packs":
+        return _json_response_tuple(200, svc.packs_list())
+
+    if path == "/api/packs/conflicts":
+        return _json_response_tuple(
+            200,
+            svc.packs_conflicts(
+                source=_q1(query, "source"),
+                pack_ref=_q1(query, "pack"),
+                no_vendor_check=_q1(query, "no_vendor_check") in ("1", "true"),
+            ),
+        )
+
+    if path == "/api/packs/info":
+        pack_ref = _q1(query, "pack") or ""
+        return _json_response_tuple(200, svc.packs_info(pack_ref))
+
+    if path.startswith("/api/packs/") and path.endswith("/info"):
+        pack_ref = urllib.parse.unquote(path[len("/api/packs/") : -len("/info")])
+        return _json_response_tuple(200, svc.packs_info(pack_ref))
+
+    if path == "/api/friends":
+        return _json_response_tuple(200, svc.friends_list())
+
+    if path == "/api/trust":
+        return _json_response_tuple(200, svc.trust_list())
+
+    if path == "/api/replay":
+        return _json_response_tuple(200, svc.replay_list())
+
+    if path == "/api/decks":
+        return _json_response_tuple(200, svc.decks_list())
+
+    if path.startswith("/api/decks/"):
+        tail = urllib.parse.unquote(path[len("/api/decks/") :])
+        if tail.endswith("/ydk"):
+            deck_id = tail[: -len("/ydk")]
+            ydk_res = svc.decks_export_ydk(deck_id)
+            fmt = (_q1(query, "format") or "").strip().lower()
+            if fmt == "json":
+                return _json_response_tuple(
+                    200,
+                    {"ok": True, "id": ydk_res["id"], "ydk": ydk_res["ydk"]},
+                )
+            if extra_headers_out is not None:
+                extra_headers_out["Content-Disposition"] = (
+                    f'attachment; filename="{ydk_res["id"]}.ydk"'
+                )
+            return 200, "text/plain; charset=utf-8", ydk_res["ydk"].encode("utf-8")
+        return _json_response_tuple(200, svc.decks_get(tail))
+
+    if path == "/api/workspace":
+        return _json_response_tuple(200, svc.workspace_list())
+
+    # /api/workspace/<pack_ref>/cards or /api/workspace/<pack_ref>/mechanics or /api/workspace/<pack_ref>
+    if path.startswith("/api/workspace/"):
+        rest = urllib.parse.unquote(path[len("/api/workspace/") :])
+        if rest.endswith("/cards"):
+            pack_ref = rest[: -len("/cards")]
+            return _json_response_tuple(200, svc.list_cards(pack_ref))
+        m_card = re.fullmatch(r"(.+)/cards/(\d+)", rest)
+        if m_card:
+            return _json_response_tuple(200, svc.get_card(m_card.group(1), int(m_card.group(2))))
+        if rest.endswith("/mechanics"):
+            pack_ref = rest[: -len("/mechanics")]
+            return _json_response_tuple(200, svc.mechanics_list(pack_ref))
+        if rest.endswith("/dep-updates"):
+            pack_ref = rest[: -len("/dep-updates")]
+            return _json_response_tuple(200, svc.workspace_dep_updates(pack_ref))
+        if rest and "/" not in rest or rest.count("/") == 1:
+            return _json_response_tuple(200, svc.workspace_info(rest))
+
+    if path == "/api/cards":
+        pack_ref = _q1(query, "pack") or _q1(query, "pack_key") or ""
+        return _json_response_tuple(200, svc.list_cards(pack_ref))
+
+    if path.startswith("/api/cards/"):
+        code_str = path[len("/api/cards/") :]
+        pack_ref = _q1(query, "pack") or _q1(query, "pack_key") or ""
+        return _json_response_tuple(200, svc.get_card(pack_ref, code_str))
+
+    if path == "/api/blocks":
+        return _json_response_tuple(
+            200,
+            svc.blocks_list(
+                category=_q1(query, "category"),
+                source_pack=_q1(query, "source_pack"),
+                pack_ref=_q1(query, "pack"),
+            ),
+        )
+
+    if path.startswith("/api/blocks/"):
+        bid = urllib.parse.unquote(path[len("/api/blocks/") :])
+        return _json_response_tuple(200, svc.blocks_export(bid, pack_ref=_q1(query, "pack")))
+
+    if path == "/api/mechanics":
+        return _json_response_tuple(200, svc.mechanics_list(_q1(query, "pack")))
+
+    if path == "/api/official/search":
+        q = _q1(query, "q")
+        if q is None:
+            q = _q1(query, "query") or ""
+        card_type = _q1(query, "type")
+        if card_type is None:
+            card_type = _q1(query, "card_type") or ""
+        attribute = _q_int(query, "attribute", 0, allow_hex=True)
+        race = _q_int(query, "race", 0, allow_hex=True)
+        limit = max(1, min(_q_int(query, "limit", 30), 100))
+        offset = max(0, _q_int(query, "offset", 0))
+        staples_only = (_q1(query, "staples_only") or "").strip().lower() in (
+            "1",
+            "true",
+            "yes",
+        )
+        return _json_response_tuple(
+            200,
+            svc.search_official_cards(
+                query=q,
+                card_type=card_type,
+                attribute=attribute,
+                race=race,
+                limit=limit,
+                offset=offset,
+                staples_only=staples_only,
+            ),
+        )
+
+    if path.startswith("/api/official/card/"):
+        code_str = urllib.parse.unquote(path[len("/api/official/card/") :]).strip()
+        if not code_str or "/" in code_str:
+            raise ValueError(f"Invalid official card passcode: {code_str!r}")
+        try:
+            passcode = int(code_str, 10)
+        except ValueError as exc:
+            raise ValueError(f"Invalid official card passcode: {code_str!r}") from exc
+        if passcode <= 0:
+            raise ValueError(f"Invalid official card passcode: {code_str!r}")
+        res = svc.inspect_official_card(passcode)
+        if not res.get("ok"):
+            return _json_response_tuple(
+                404,
+                {
+                    "ok": False,
+                    "error": "not_found",
+                    "message": str(res.get("message") or f"Official card {passcode} not found"),
+                },
+            )
+        return _json_response_tuple(200, res)
+
+    if path == "/api/official/benchmark":
+        limit = max(0, _q_int(query, "limit", 0))
+        raw_staples = _q1(query, "staples_only")
+        if raw_staples is None or not raw_staples.strip():
+            staples_only = limit == 0
+        else:
+            staples_only = raw_staples.strip().lower() in ("1", "true", "yes")
+        verify_ocgcore = (_q1(query, "verify_ocgcore") or "").strip().lower() in (
+            "1",
+            "true",
+            "yes",
+        )
+        return _json_response_tuple(
+            200,
+            svc.official_benchmark(
+                limit=limit,
+                staples_only=staples_only,
+                verify_ocgcore=verify_ocgcore,
+            ),
+        )
+
+    if path == "/api/publish/auth":
+        check_remote = _q1(query, "check_remote") in ("1", "true")
+        return _json_response_tuple(200, svc.publish_auth_status(check_remote=check_remote))
+
+    if path == "/api/creator/identity":
+        return _json_response_tuple(200, svc.get_creator_identity())
+
+    if path == "/api/creator/key/export":
+        creator_id = _q1(query, "creator_id")
+        return _json_response_tuple(200, svc.creator_key_export(creator_id))
+
+    if path == "/api/room/status":
+        probe_port_raw = _q1(query, "port")
+        probe_port = int(probe_port_raw) if probe_port_raw and probe_port_raw.isdigit() else None
+        return _json_response_tuple(200, svc.room_status(probe_port=probe_port))
+
+    if path == "/api/room/endpoints":
+        port = int(_q1(query, "port") or "7911")
+        try_upnp = _q1(query, "try_upnp") not in ("0", "false")
+        return _json_response_tuple(200, svc.room_endpoints(port=port, try_upnp=try_upnp))
+
+    if path == "/api/room/join-tunnel/status":
+        return _json_response_tuple(200, svc.room_join_tunnel_status())
+
+    if path == "/api/room/join-crossplay/status":
+        return _json_response_tuple(200, svc.room_join_crossplay_status())
+
+    if path == "/api/companion/status":
+        return _json_response_tuple(200, svc.companion_status())
+
+    if path.startswith("/api/art/preview/"):
+        tail = urllib.parse.unquote(path[len("/api/art/preview/") :]).lstrip("/")
+        if tail.startswith("workspace/"):
+            tail = tail[len("workspace/") :]
+        parts = [p for p in tail.split("/") if p]
+        if len(parts) == 2:
+            pack_ref, fname = parts[0], parts[1]
+        elif len(parts) == 3:
+            pack_ref, fname = f"{parts[0]}/{parts[1]}", parts[2]
+        else:
+            raise ValueError("Expected /api/art/preview/<pack>/<passcode>.png")
+        fb = _q1(query, "fallback") in ("1", "true")
+        art = svc.resolve_art_preview_bytes(pack_ref, fname, fallback=fb)
+        if art is None:
+            return _json_response_tuple(404, {"ok": False, "error": "not_found", "message": "Artwork not found"})
+        payload, ctype = art
+        return 200, ctype, payload
+
+    return _json_response_tuple(404, {"ok": False, "error": "not_found", "message": f"Unknown GET endpoint: {path}"})
+
+
+def _dispatch_mutation_request(
+    svc: StudioService,
+    method: str,
+    path: str,
+    query: dict[str, list[str]],
+    body: dict[str, Any],
+    *,
+    extra_headers_out: dict[str, str] | None = None,
+    request_origin: str = "",
+) -> tuple[int, str, bytes]:
+    if path == "/api/sync" and method == "POST":
+        return _json_response_tuple(
+            200,
+            svc.sync(
+                source=body.get("source"),
+                creator_id=body.get("creator_id"),
+                pack_id=body.get("pack_id"),
+                source_url=body.get("source_url"),
+                pic_url=body.get("pic_url"),
+                vault_invite=body.get("vault_invite"),
+                policy=body.get("policy"),
+                manual_overrides=body.get("manual_overrides"),
+                allow_unsigned=bool(body.get("allow_unsigned", True)),
+                allow_key_rotation=bool(body.get("allow_key_rotation", False)),
+                native_git=bool(body.get("native_git", False)),
+                no_vendor_check=bool(body.get("no_vendor_check", False)),
+            ),
+        )
+
+    if path == "/api/rollback" and method == "POST":
+        return _json_response_tuple(200, svc.rollback())
+
+    if path == "/api/packs/subscribe" and method == "POST":
+        source = body.get("source")
+        if not isinstance(source, str) or not source.strip():
+            raise ValueError("source is required")
+        return _json_response_tuple(
+            200,
+            svc.packs_subscribe(
+                source,
+                creator_id=body.get("creator_id"),
+                pack_id=body.get("pack_id"),
+                source_url=body.get("source_url"),
+                pic_url=body.get("pic_url"),
+                vault_invite=body.get("vault_invite"),
+                policy=body.get("policy"),
+                manual_overrides=body.get("manual_overrides"),
+                allow_unsigned=bool(body.get("allow_unsigned", True)),
+                allow_key_rotation=bool(body.get("allow_key_rotation", False)),
+                native_git=bool(body.get("native_git", False)),
+                no_vendor_check=bool(body.get("no_vendor_check", False)),
+            ),
+        )
+
+    if path == "/api/packs/unsubscribe" and method == "POST":
+        pack_ref = str(body.get("pack_key") or body.get("pack") or "")
+        return _json_response_tuple(
+            200,
+            svc.packs_unsubscribe(pack_ref, remove_files=bool(body.get("remove_files", True))),
+        )
+
+    if path.startswith("/api/packs/") and method == "DELETE":
+        pack_ref = urllib.parse.unquote(path[len("/api/packs/") :])
+        return _json_response_tuple(
+            200,
+            svc.packs_unsubscribe(pack_ref, remove_files=_q1(query, "keep_files") not in ("1", "true")),
+        )
+
+    if path == "/api/packs/conflicts" and method == "POST":
+        return _json_response_tuple(
+            200,
+            svc.packs_conflicts(
+                source=body.get("source"),
+                pack_ref=body.get("pack_key") or body.get("pack"),
+                no_vendor_check=bool(body.get("no_vendor_check", False)),
+            ),
+        )
+
+    if path == "/api/packs/policy" and method in ("POST", "PUT"):
+        return _json_response_tuple(
+            200,
+            svc.packs_set_policy(
+                str(body.get("policy") or ""),
+                manual_overrides=body.get("manual_overrides"),
+                pack_key_str=body.get("pack_key"),
+            ),
+        )
+
+    if path == "/api/settings" and method in ("POST", "PUT", "PATCH"):
+        patch = body.get("settings") if isinstance(body.get("settings"), dict) else body
+        return _json_response_tuple(200, svc.settings_update(patch))
+
+    if path == "/api/catalog/subscribe" and method == "POST":
+        source = str(body.get("source") or "").strip()
+        if not source:
+            raise ValueError("source is required")
+        raw_packs = body.get("pack_ids") if "pack_ids" in body else body.get("packs")
+        pack_ids: list[str] | None = None
+        if not body.get("all") and raw_packs is not None:
+            if isinstance(raw_packs, str):
+                pack_ids = [p.strip() for p in raw_packs.split(",") if p.strip()]
+            elif isinstance(raw_packs, list):
+                pack_ids = [str(p).strip() for p in raw_packs if str(p).strip()]
+            else:
+                raise ValueError("pack_ids must be a list of pack IDs or comma-separated string")
+        return _json_response_tuple(
+            200,
+            svc.catalog_subscribe(
+                source,
+                pack_ids=pack_ids,
+                follow_new_packs=bool(
+                    body.get("follow_new_packs", body.get("follow_new", False))
+                ),
+                policy=body.get("policy"),
+                allow_unsigned=bool(body.get("allow_unsigned", True)),
+                allow_key_rotation=bool(body.get("allow_key_rotation", False)),
+                no_vendor_check=bool(body.get("no_vendor_check", False)),
+            ),
+        )
+
+    if path == "/api/friends" and method == "POST":
+        return _json_response_tuple(
+            200,
+            svc.friends_add(
+                str(body.get("friend_id") or ""),
+                str(body.get("source") or ""),
+                pic_url=body.get("pic_url"),
+                note=str(body.get("note") or ""),
+            ),
+        )
+
+    if path.startswith("/api/friends/") and method == "DELETE":
+        fid = urllib.parse.unquote(path[len("/api/friends/") :])
+        return _json_response_tuple(200, svc.friends_remove(fid))
+
+    if path == "/api/friends/import" and method == "POST":
+        return _json_response_tuple(200, svc.friends_import(str(body.get("path_or_url") or "")))
+
+    if path == "/api/friends/vault" and method == "POST":
+        return _json_response_tuple(
+            200,
+            svc.friends_import_vault(
+                str(body.get("invite_code") or ""),
+                pack_key_override=body.get("pack_key"),
+            ),
+        )
+
+    if path == "/api/trust" and method == "POST":
+        return _json_response_tuple(
+            200,
+            svc.trust_add(
+                str(body.get("creator_id") or ""),
+                display_name=str(body.get("display_name") or ""),
+                note=str(body.get("note") or ""),
+            ),
+        )
+
+    if path.startswith("/api/trust/") and method == "DELETE":
+        cid = urllib.parse.unquote(path[len("/api/trust/") :])
+        return _json_response_tuple(200, svc.trust_remove(cid))
+
+    if path == "/api/match-temp/stage" and method == "POST":
+        source = str(body.get("source") or "")
+        match_id = str(body.get("match_id") or "")
+        return _json_response_tuple(
+            200,
+            svc.match_temp_stage(
+                source,
+                match_id,
+                allow_untrusted=bool(body.get("allow_untrusted", False)),
+                allow_unsigned=bool(body.get("allow_unsigned", True)),
+                creator_id=body.get("creator_id"),
+                pack_id=body.get("pack_id"),
+                vault_invite=body.get("vault_invite"),
+                no_vendor_check=bool(body.get("no_vendor_check", False)),
+            ),
+        )
+
+    if path == "/api/match-temp/promote" and method == "POST":
+        return _json_response_tuple(
+            200,
+            svc.match_temp_promote(
+                str(body.get("match_id") or ""),
+                str(body.get("pack_key") or ""),
+                no_vendor_check=bool(body.get("no_vendor_check", False)),
+            ),
+        )
+
+    if path == "/api/match-temp/purge" and method == "POST":
+        return _json_response_tuple(
+            200,
+            svc.match_temp_purge(
+                match_id=body.get("match_id"),
+                max_age_seconds=body.get("max_age_seconds"),
+            ),
+        )
+
+    if path == "/api/replay/archive" and method == "POST":
+        return _json_response_tuple(
+            200,
+            svc.replay_archive(
+                str(body.get("match_id") or ""),
+                str(body.get("replay_path") or ""),
+            ),
+        )
+
+    if path == "/api/replay/extract" and method == "POST":
+        return _json_response_tuple(200, svc.replay_extract(str(body.get("replay_path") or "")))
+
+    if path == "/api/replay/cleanup" and method == "POST":
+        return _json_response_tuple(200, svc.replay_cleanup(body.get("replay_path")))
+
+    if path == "/api/decks" and method == "POST":
+        raw_id = body.get("id")
+        if not isinstance(raw_id, str) or not raw_id.strip():
+            raise ValueError("id is required")
+        main_cards = body.get("main", [])
+        extra_cards = body.get("extra", [])
+        side_cards = body.get("side", [])
+        raw_name = body.get("name")
+        if raw_name is not None and not isinstance(raw_name, str):
+            raise ValueError("name must be a string")
+        return _json_response_tuple(
+            200,
+            svc.decks_save(
+                raw_id,
+                main_cards,
+                extra_cards,
+                side_cards,
+                name=raw_name,
+            ),
+        )
+
+    if path == "/api/decks/import-ydk" and method == "POST":
+        raw_id = body.get("id")
+        if not isinstance(raw_id, str) or not raw_id.strip():
+            raise ValueError("id is required")
+        if "ydk_text" in body:
+            ydk_text = body.get("ydk_text")
+        elif "ydk" in body:
+            ydk_text = body.get("ydk")
+        else:
+            raise ValueError("ydk_text is required")
+        if not isinstance(ydk_text, str):
+            raise ValueError("ydk_text must be a string")
+        return _json_response_tuple(200, svc.decks_import_ydk(raw_id, ydk_text))
+
+    if path.startswith("/api/decks/") and method == "DELETE":
+        deck_id = urllib.parse.unquote(path[len("/api/decks/") :])
+        return _json_response_tuple(200, svc.decks_delete(deck_id))
+
+    if path == "/api/profile/export" and method == "POST":
+        fmt = (_q1(query, "format") or "").strip().lower()
+        res = svc.export_profile_bundle(
+            include_keys=bool(body.get("include_keys", True)),
+            include_workspaces=bool(body.get("include_workspaces", True)),
+            include_decks=bool(body.get("include_decks", True)),
+            include_replays=bool(body.get("include_replays", True)),
+            include_auth_token=bool(body.get("include_auth_token", False)),
+            passphrase=body.get("passphrase"),
+            include_base64=True,
+        )
+        if fmt == "raw":
+            raw_zip = base64.b64decode(res["bundle_b64"])
+            if extra_headers_out is not None:
+                extra_headers_out["Content-Disposition"] = f'attachment; filename="{res["filename"]}"'
+            return 200, "application/zip", raw_zip
+        return _json_response_tuple(200, res)
+
+    if path == "/api/profile/preview" and method == "POST":
+        return _json_response_tuple(
+            200,
+            svc.preview_profile_bundle(
+                bundle_b64=body.get("bundle_b64"),
+                bundle_path=body.get("bundle_path"),
+                passphrase=body.get("passphrase"),
+            ),
+        )
+
+    if path == "/api/profile/import" and method == "POST":
+        return _json_response_tuple(
+            200,
+            svc.import_profile_bundle(
+                bundle_b64=body.get("bundle_b64"),
+                bundle_path=body.get("bundle_path"),
+                mode=str(body.get("mode") or "merge"),
+                passphrase=body.get("passphrase"),
+                overwrite_existing_keys=bool(body.get("overwrite_existing_keys", False)),
+            ),
+        )
+
+    if path == "/api/workspace/init" and method == "POST":
+        return _json_response_tuple(
+            200,
+            svc.workspace_init(
+                str(body.get("creator_id") or ""),
+                str(body.get("pack_id") or ""),
+                display_name=body.get("display_name"),
+                pack_version=str(body.get("pack_version") or "1.0.0"),
+                source_url=str(body.get("source_url") or ""),
+                art_privacy=str(body.get("art_privacy") or "public"),
+                art_fallback_mode=str(body.get("art_fallback_mode") or "procedural"),
+            ),
+        )
+
+    if path.startswith("/api/workspace/"):
+        rest = urllib.parse.unquote(path[len("/api/workspace/") :])
+        if rest.endswith("/build") and method == "POST":
+            pack_ref = rest[: -len("/build")]
+            return _json_response_tuple(200, svc.build_workspace_pack(pack_ref))
+        if rest.endswith("/refresh") and method == "POST":
+            pack_ref = rest[: -len("/refresh")]
+            return _json_response_tuple(
+                200,
+                svc.refresh_local(
+                    pack_ref,
+                    no_vendor_check=bool(body.get("no_vendor_check", False)),
+                ),
+            )
+        if rest.endswith("/cards") and method == "POST":
+            pack_ref = rest[: -len("/cards")]
+            card_payload = body.get("card") if isinstance(body.get("card"), dict) else body
+            return _json_response_tuple(
+                200,
+                svc.create_card(pack_ref, card_payload, lua_source=body.get("lua_source")),
+            )
+        m_card = re.fullmatch(r"(.+)/cards/(\d+)", rest)
+        if m_card:
+            pack_ref, code_str = m_card.group(1), m_card.group(2)
+            if method in ("PUT", "PATCH"):
+                updates = body.get("card") if isinstance(body.get("card"), dict) else body
+                return _json_response_tuple(
+                    200,
+                    svc.update_card(pack_ref, int(code_str), updates, lua_source=body.get("lua_source")),
+                )
+            if method == "DELETE":
+                return _json_response_tuple(200, svc.delete_card(pack_ref, int(code_str)))
+        if rest.endswith("/mechanics") and method in ("POST", "PUT"):
+            pack_ref = rest[: -len("/mechanics")]
+            mech = body.get("mechanics") if isinstance(body.get("mechanics"), dict) else body
+            return _json_response_tuple(200, svc.mechanics_save(pack_ref, mech))
+        if rest.endswith("/upgrade-dep") and method == "POST":
+            pack_ref = rest[: -len("/upgrade-dep")]
+            dep_pack_key = str(body.get("pack_key") or body.get("dep_pack_key") or "").strip()
+            block_id = str(body.get("block_id") or "").strip()
+            if not dep_pack_key or not block_id:
+                raise ValueError("pack_key and block_id are required")
+            return _json_response_tuple(
+                200,
+                svc.workspace_upgrade_dep(pack_ref, dep_pack_key, block_id),
+            )
+        if rest.endswith("/moved-to") and method in ("POST", "PUT", "PATCH"):
+            pack_ref = rest[: -len("/moved-to")]
+            raw_moved = (
+                body.get("moved_to")
+                if body.get("moved_to") is not None
+                else (body.get("url") or "")
+            )
+            return _json_response_tuple(
+                200,
+                svc.workspace_set_moved_to(pack_ref, str(raw_moved)),
+            )
+
+    if path == "/api/cards" and method == "POST":
+        pack_ref = str(body.get("pack") or body.get("pack_key") or _q1(query, "pack") or "")
+        card_payload = body.get("card") if isinstance(body.get("card"), dict) else {
+            k: v for k, v in body.items() if k not in ("pack", "pack_key", "lua_source")
+        }
+        return _json_response_tuple(
+            200,
+            svc.create_card(pack_ref, card_payload, lua_source=body.get("lua_source")),
+        )
+
+    if path == "/api/cards/import-art" and method == "POST":
+        pack_ref = str(body.get("pack") or body.get("pack_key") or "")
+        passcode = body.get("passcode")
+        return _json_response_tuple(
+            200,
+            svc.import_art(
+                pack_ref,
+                passcode,
+                src_path=body.get("src_path"),
+                image_base64=body.get("image_base64"),
+                filename=body.get("filename"),
+            ),
+        )
+
+    if path == "/api/cards/render-fallback" and method == "POST":
+        pack_ref = str(body.get("pack") or body.get("pack_key") or "")
+        passcode = body.get("passcode")
+        return _json_response_tuple(200, svc.render_fallback(pack_ref, passcode))
+
+    if path == "/api/cards/verify" and method == "POST":
+        return _json_response_tuple(
+            200,
+            svc.verify_card(
+                pack_ref=body.get("pack") or body.get("pack_key"),
+                passcode=body.get("passcode"),
+                card_data=body.get("card"),
+                lua_source=body.get("lua_source"),
+                visual_program=body.get("visual_program"),
+            ),
+        )
+
+    if path.startswith("/api/cards/"):
+        code_str = path[len("/api/cards/") :]
+        pack_ref = str(body.get("pack") or body.get("pack_key") or _q1(query, "pack") or "")
+        if method in ("PUT", "PATCH"):
+            updates = body.get("card") if isinstance(body.get("card"), dict) else {
+                k: v for k, v in body.items() if k not in ("pack", "pack_key", "lua_source")
+            }
+            return _json_response_tuple(
+                200,
+                svc.update_card(pack_ref, code_str, updates, lua_source=body.get("lua_source")),
+            )
+        if method == "DELETE":
+            return _json_response_tuple(200, svc.delete_card(pack_ref, code_str))
+
+    if path == "/api/blocks" and method == "POST":
+        pack_ref = str(body.get("pack") or body.get("pack_key") or _q1(query, "pack") or "")
+        blk = body.get("block") if isinstance(body.get("block"), dict) else {
+            k: v for k, v in body.items() if k not in ("pack", "pack_key")
+        }
+        return _json_response_tuple(200, svc.blocks_create(pack_ref, blk))
+
+    if path == "/api/visual/compile" and method == "POST":
+        prog = body.get("program") if isinstance(body.get("program"), dict) else body
+        return _json_response_tuple(
+            200,
+            svc.visual_to_lua(
+                prog,
+                pack_ref=body.get("pack") or body.get("pack_key") or _q1(query, "pack"),
+            ),
+        )
+
+    if path == "/api/visual/parse" and method == "POST":
+        lua_src = str(body.get("lua") or body.get("lua_source") or "")
+        return _json_response_tuple(
+            200,
+            svc.visual_from_lua(
+                lua_src,
+                passcode=int(body.get("passcode") or 0),
+                name=str(body.get("name") or ""),
+                pack_ref=body.get("pack") or body.get("pack_key") or _q1(query, "pack"),
+            ),
+        )
+
+    if path == "/api/visual/roundtrip" and method == "POST":
+        return _json_response_tuple(
+            200,
+            svc.visual_roundtrip(
+                program=body.get("program"),
+                lua_source=body.get("lua") or body.get("lua_source"),
+                passcode=int(body.get("passcode") or 0),
+                name=str(body.get("name") or ""),
+                pack_ref=body.get("pack") or body.get("pack_key") or _q1(query, "pack"),
+            ),
+        )
+
+    if path == "/api/visual/to-psct" and method == "POST":
+        prog = body.get("program") if isinstance(body.get("program"), dict) else body
+        return _json_response_tuple(
+            200,
+            svc.visual_to_psct(
+                prog,
+                pack_ref=body.get("pack") or body.get("pack_key") or _q1(query, "pack"),
+                card=body.get("card") if isinstance(body.get("card"), dict) else None,
+            ),
+        )
+
+    if path == "/api/visual/from-psct" and method == "POST":
+        psct_text = str(
+            body.get("psct")
+            or body.get("psct_text")
+            or body.get("effect_text")
+            or body.get("text")
+            or ""
+        )
+        return _json_response_tuple(
+            200,
+            svc.visual_from_psct(
+                psct_text,
+                passcode=int(body.get("passcode") or 0),
+                name=str(body.get("name") or ""),
+                card_type_hint=str(body.get("card_type_hint") or "Monster"),
+                pack_ref=body.get("pack") or body.get("pack_key") or _q1(query, "pack"),
+                card=body.get("card") if isinstance(body.get("card"), dict) else None,
+            ),
+        )
+
+    if path == "/api/mechanics" and method in ("POST", "PUT"):
+        pack_ref = str(body.get("pack") or body.get("pack_key") or _q1(query, "pack") or "")
+        mech = body.get("mechanics") if isinstance(body.get("mechanics"), dict) else {
+            k: v for k, v in body.items() if k not in ("pack", "pack_key")
+        }
+        return _json_response_tuple(200, svc.mechanics_save(pack_ref, mech))
+
+    if path == "/api/official/clone" and method == "POST":
+        raw_code = body.get("passcode")
+        passcode = _parse_int_or_hex(raw_code)
+        if passcode is None or passcode <= 0:
+            raise ValueError(f"Invalid official card passcode: {raw_code!r}")
+        workspace_key = str(
+            body.get("workspace_key") or body.get("pack_key") or body.get("pack") or ""
+        ).strip()
+        if not workspace_key:
+            raise ValueError("workspace_key is required")
+        raw_new_name = body.get("new_name")
+        new_name = None if raw_new_name is None else str(raw_new_name)
+        return _json_response_tuple(
+            200,
+            svc.clone_official_card(passcode, workspace_key, new_name=new_name),
+        )
+
+    if path == "/api/publish/auth/start" and method == "POST":
+        return _json_response_tuple(
+            200,
+            svc.publish_auth_start(
+                client_id=body.get("client_id"),
+                scopes=str(body.get("scopes") or "repo"),
+                auth_mode=str(body.get("auth_mode") or AUTH_MODE_OAUTH_APP),
+            ),
+        )
+
+    if path == "/api/publish/auth/poll" and method == "POST":
+        return _json_response_tuple(
+            200,
+            svc.publish_auth_poll(
+                str(body.get("device_code") or ""),
+                client_id=body.get("client_id"),
+                auth_mode=str(body.get("auth_mode") or AUTH_MODE_OAUTH_APP),
+            ),
+        )
+
+    if path == "/api/publish/auth/pat" and method == "POST":
+        raw_repos = body.get("granted_repos")
+        granted_repos = (
+            [str(r) for r in raw_repos]
+            if isinstance(raw_repos, list)
+            else None
+        )
+        return _json_response_tuple(
+            200,
+            svc.publish_auth_pat(
+                str(body.get("token") or ""),
+                validate=bool(body.get("validate", True)),
+                granted_repos=granted_repos,
+            ),
+        )
+
+    if path == "/api/publish/auth/logout" and method == "POST":
+        return _json_response_tuple(200, svc.publish_logout())
+
+    if path == "/api/creator/key/import" and method == "POST":
+        raw_cid = body.get("creator_id")
+        creator_id = str(raw_cid) if raw_cid is not None else None
+        if isinstance(body.get("key_data"), dict):
+            key_data = body["key_data"]
+        elif isinstance(body.get("keypair"), dict):
+            key_data = body["keypair"]
+        else:
+            key_data = body
+        return _json_response_tuple(200, svc.creator_key_import(creator_id, key_data))
+
+    if path == "/api/publish/release" and method == "POST":
+        pack_ref = str(body.get("pack") or body.get("pack_key") or "")
+        return _json_response_tuple(
+            200,
+            svc.publish_pack(
+                pack_ref,
+                owner=body.get("owner"),
+                repo_name=body.get("repo_name"),
+                tag=body.get("tag"),
+                pack_version=body.get("pack_version"),
+                art_privacy=body.get("art_privacy"),
+                vault_repo=body.get("vault_repo"),
+                token=body.get("token"),
+                dry_run=bool(body.get("dry_run", False)),
+            ),
+        )
+
+    if path == "/api/publish/vault-invite" and method == "POST":
+        return _json_response_tuple(
+            200,
+            svc.publish_vault_invite(
+                str(body.get("owner") or ""),
+                str(body.get("vault_repo") or ""),
+                pack_key_str=str(body.get("pack_key") or ""),
+                read_token=body.get("read_token"),
+            ),
+        )
+
+    if path == "/api/room/host" and method == "POST":
+        raw_use_p2p = body.get("use_p2p_tunnel")
+        use_p2p = None if raw_use_p2p is None else bool(raw_use_p2p)
+        raw_use_web = body.get("use_web_relay")
+        use_web = None if raw_use_web is None else bool(raw_use_web)
+        return _json_response_tuple(
+            200,
+            svc.room_host_start(
+                port=int(body.get("port") or 7911),
+                room_name=str(body.get("room_name") or "EDOPro Custom Room"),
+                room_password=str(body.get("room_password") or ""),
+                host_creator_id=str(body.get("host_creator_id") or ""),
+                host_display_name=str(body.get("host_display_name") or ""),
+                required_packs=body.get("required_packs"),
+                include_subscribed_packs=bool(body.get("include_subscribed_packs", False)),
+                try_upnp=bool(body.get("try_upnp", True)),
+                host_override=body.get("host_override"),
+                transport_hint_override=body.get("transport_hint_override"),
+                use_quick_tunnel=bool(body.get("use_quick_tunnel", False)),
+                use_p2p_tunnel=use_p2p,
+                p2p_no_default_relay=bool(body.get("p2p_no_default_relay", False)),
+                web_relay_url=body.get("web_relay_url"),
+                web_room_id=body.get("web_room_id"),
+                use_web_relay=use_web,
+            ),
+        )
+
+    if path == "/api/room/stop" and method == "POST":
+        return _json_response_tuple(200, svc.room_host_stop())
+
+    if path == "/api/room/decode" and method == "POST":
+        return _json_response_tuple(200, svc.room_decode(str(body.get("code") or "")))
+
+    if path == "/api/room/join-tunnel" and method == "POST":
+        return _json_response_tuple(
+            200,
+            svc.room_join_tunnel_start(
+                ticket=body.get("ticket"),
+                code=body.get("code"),
+                listen=str(body.get("listen") or "127.0.0.1:0"),
+                no_default_relay=bool(body.get("no_default_relay", False)),
+                connect_timeout_ms=int(body.get("connect_timeout_ms") or 12000),
+            ),
+        )
+
+    if path == "/api/room/join-tunnel/stop" and method == "POST":
+        return _json_response_tuple(200, svc.room_join_tunnel_stop())
+
+    if path == "/api/room/join-crossplay" and method == "POST":
+        raw_code = body.get("room_code")
+        if raw_code is None:
+            raw_code = body.get("code")
+        if raw_code is None:
+            raw_code = ""
+        return _json_response_tuple(
+            200,
+            svc.room_join_crossplay(
+                raw_code,
+                listen_host=str(body.get("listen_host") or "127.0.0.1"),
+                listen_port=int(body.get("listen_port") or 0),
+                connect_timeout=float(body.get("connect_timeout") or 10.0),
+            ),
+        )
+
+    if path == "/api/room/join-crossplay/stop" and method == "POST":
+        return _json_response_tuple(200, svc.room_join_crossplay_stop())
+
+    if path == "/api/companion/enable" and method == "POST":
+        return _json_response_tuple(200, svc.companion_enable())
+
+    if path == "/api/companion/pair" and method == "POST":
+        raw_pair_code = body.get("pairing_code")
+        if raw_pair_code is None:
+            raw_pair_code = body.get("code")
+        return _json_response_tuple(
+            200,
+            svc.companion_pair(request_origin, raw_pair_code if isinstance(raw_pair_code, str) else ""),
+        )
+
+    if path == "/api/companion/revoke" and method == "POST":
+        return _json_response_tuple(200, svc.companion_revoke())
+
+    return _json_response_tuple(404, {"ok": False, "error": "not_found", "message": f"Unknown {method} endpoint: {path}"})
+
+
+def dispatch_service_request(
+    service: StudioService,
+    method: str,
+    path: str,
+    query_string: str = "",
+    body_bytes: bytes = b"",
+    *,
+    session_token: str = "",
+    server_url: str = "",
+    extra_headers_out: dict[str, str] | None = None,
+    request_origin: str = "",
+) -> tuple[int, str, bytes]:
+    """Socket-free API router shared by StudioHTTPServer and browser WebStudioRuntime."""
+    norm_method = str(method or "GET").strip().upper()
+    norm_path = str(path or "/")
+    norm_qs = str(query_string or "")
+    if "?" in norm_path:
+        parsed_path, _, embedded_qs = norm_path.partition("?")
+        norm_path = parsed_path
+        if embedded_qs and not norm_qs:
+            norm_qs = embedded_qs
+        elif embedded_qs and norm_qs:
+            norm_qs = f"{embedded_qs}&{norm_qs.lstrip('?')}"
+    query = urllib.parse.parse_qs(norm_qs.lstrip("?"))
+
+    if not norm_path.startswith("/api/"):
+        if norm_method in ("GET", "HEAD"):
+            return _json_response_tuple(
+                404,
+                {"ok": False, "error": "not_found", "message": f"Unknown GET endpoint: {norm_path}"},
+            )
+        return _json_response_tuple(405, {"ok": False, "error": "method_not_allowed"})
+
+    try:
+        if norm_method in ("GET", "HEAD"):
+            return _dispatch_get_request(
+                service,
+                norm_path,
+                query,
+                session_token=session_token,
+                server_url=server_url,
+                extra_headers_out=extra_headers_out,
+            )
+        if norm_method in ("POST", "PUT", "PATCH", "DELETE"):
+            body = _parse_json_body_bytes(body_bytes) if norm_method in ("POST", "PUT", "PATCH") else {}
+            if request_origin and norm_path == "/api/profile/export" and body.get("include_auth_token"):
+                body = dict(body)
+                body["include_auth_token"] = False
+            return _dispatch_mutation_request(
+                service,
+                norm_method,
+                norm_path,
+                query,
+                body,
+                extra_headers_out=extra_headers_out,
+                request_origin=request_origin,
+            )
+        return _json_response_tuple(
+            405,
+            {"ok": False, "error": "method_not_allowed", "message": f"Unsupported method: {norm_method}"},
+        )
+    except Exception as exc:
+        return _exception_to_response(exc)
 
 
 class StudioHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
@@ -2814,29 +4477,88 @@ class StudioRequestHandler(http.server.BaseHTTPRequestHandler):
         if self.command != "HEAD":
             self.wfile.write(payload)
 
-    def _send_json(self, status: int, data: Any) -> None:
+    def _send_json(
+        self,
+        status: int,
+        data: Any,
+        *,
+        extra_headers: dict[str, str] | None = None,
+    ) -> None:
         encoded = (json.dumps(data, ensure_ascii=False) + "\n").encode("utf-8")
-        self._send_bytes(status, encoded, "application/json; charset=utf-8")
+        self._send_bytes(
+            status,
+            encoded,
+            "application/json; charset=utf-8",
+            extra_headers=extra_headers,
+        )
 
-    def _read_json_body(self) -> dict[str, Any]:
+    @staticmethod
+    def _companion_cors_headers(origin: str) -> dict[str, str]:
+        return {
+            "Access-Control-Allow-Origin": origin,
+            "Vary": "Origin",
+            "Access-Control-Allow-Methods": "GET, POST, PUT, PATCH, DELETE, OPTIONS",
+            "Access-Control-Allow-Headers": "Content-Type, X-Companion-Token",
+            "Access-Control-Expose-Headers": "Content-Disposition",
+            "Access-Control-Max-Age": "600",
+        }
+
+    def _is_cross_origin(self) -> tuple[bool, str]:
+        origin_hdr = (self.headers.get("Origin") or "").strip()
+        if not origin_hdr:
+            return False, ""
+        if origin_hdr == self.server.url:
+            return False, origin_hdr
+        return True, origin_hdr
+
+    def _authorize_cross_origin(
+        self,
+        path: str,
+        origin: str,
+    ) -> tuple[bool, dict[str, str], str, str]:
+        if not _is_valid_companion_origin(origin) or not self.server.service.is_companion_origin_approved(origin):
+            return (
+                False,
+                {},
+                "companion_origin_forbidden",
+                "Origin is not paired with local Studio companion",
+            )
+        cors_headers = self._companion_cors_headers(origin)
+        if path in _COMPANION_BLOCKED_CROSS_ORIGIN_PATHS or any(
+            path.startswith(prefix) for prefix in _COMPANION_BLOCKED_CROSS_ORIGIN_PREFIXES
+        ):
+            return (
+                False,
+                cors_headers,
+                "companion_endpoint_forbidden",
+                f"Endpoint {path} is restricted to local Studio sessions",
+            )
+        supplied_token = (self.headers.get("X-Companion-Token") or "").strip()
+        if not self.server.service.verify_companion_token(origin, supplied_token):
+            return (
+                False,
+                cors_headers,
+                "invalid_companion_token",
+                "Valid X-Companion-Token header bound to this Origin is required",
+            )
+        return True, cors_headers, "", ""
+
+    def _read_body_bytes(self) -> bytes:
         raw_len = self.headers.get("Content-Length")
         if not raw_len:
-            return {}
+            return b""
         try:
             length = int(raw_len)
         except ValueError as exc:
             raise ValueError("Invalid Content-Length header") from exc
         if length <= 0:
-            return {}
-        if length > 32 * 1024 * 1024:
+            return b""
+        if length > _MAX_JSON_BODY_BYTES:
             raise ValueError("Request body exceeds 32 MiB limit")
-        raw = self.rfile.read(length)
-        if not raw.strip():
-            return {}
-        loaded = json.loads(raw.decode("utf-8"))
-        if not isinstance(loaded, dict):
-            raise ValueError("JSON request body must be an object")
-        return loaded
+        return self.rfile.read(length)
+
+    def _read_json_body(self) -> dict[str, Any]:
+        return _parse_json_body_bytes(self._read_body_bytes())
 
     def _check_mutation_token(self, query: dict[str, list[str]]) -> bool:
         if self.server.disable_auth:
@@ -2849,59 +4571,8 @@ class StudioRequestHandler(http.server.BaseHTTPRequestHandler):
         return hmac.compare_digest(supplied, self.server.session_token)
 
     def _handle_exception(self, exc: Exception) -> None:
-        if isinstance(exc, TrustRequiredError):
-            self._send_json(403, {"ok": False, **exc.to_dict()})
-            return
-        if isinstance(exc, SecurityError):
-            self._send_json(
-                403,
-                {
-                    "ok": False,
-                    "error": "security_error",
-                    "reason": exc.reason,
-                    "pack_key": exc.pack_key,
-                    "message": str(exc),
-                },
-            )
-            return
-        if isinstance(exc, (ConflictError, ConflictPromptRequired)):
-            self._send_json(
-                409,
-                {
-                    "ok": False,
-                    "error": "conflict_prompt_required"
-                    if isinstance(exc, ConflictPromptRequired)
-                    else "conflict",
-                    "message": str(exc),
-                    "report": exc.report,
-                },
-            )
-            return
-        if isinstance(exc, NotImplementedError):
-            self._send_json(501, {"ok": False, "error": "not_implemented", "message": str(exc)})
-            return
-        if isinstance(exc, (KeyError, FileNotFoundError)):
-            msg = exc.args[0] if isinstance(exc, KeyError) and exc.args else str(exc)
-            self._send_json(404, {"ok": False, "error": "not_found", "message": str(msg)})
-            return
-        if isinstance(exc, PermissionError):
-            self._send_json(403, {"ok": False, "error": "permission_denied", "message": str(exc)})
-            return
-        if isinstance(exc, (ValueError, TypeError, json.JSONDecodeError)):
-            self._send_json(400, {"ok": False, "error": "bad_request", "message": str(exc)})
-            return
-        if isinstance(exc, (GitHubAuthError, GitHubReleaseError, ArtVaultError)):
-            status = getattr(exc, "status", 0)
-            http_status = status if isinstance(status, int) and 400 <= status <= 599 else 502
-            self._send_json(
-                http_status,
-                {"ok": False, "error": type(exc).__name__, "message": str(exc)},
-            )
-            return
-        self._send_json(
-            500,
-            {"ok": False, "error": type(exc).__name__, "message": str(exc)},
-        )
+        status, ctype, payload = _exception_to_response(exc)
+        self._send_bytes(status, payload, ctype)
 
     def _inject_token_meta(self, html_bytes: bytes) -> bytes:
         text = html_bytes.decode("utf-8", errors="replace")
@@ -2956,22 +4627,80 @@ class StudioRequestHandler(http.server.BaseHTTPRequestHandler):
         ).encode("utf-8")
         self._send_bytes(200, html, "text/html; charset=utf-8")
 
+    def do_OPTIONS(self) -> None:  # noqa: N802
+        parsed = urllib.parse.urlsplit(self.path)
+        path = parsed.path
+        origin_hdr = (self.headers.get("Origin") or "").strip()
+        if not path.startswith("/api/") or not _is_valid_companion_origin(origin_hdr):
+            self._send_json(
+                403,
+                {
+                    "ok": False,
+                    "error": "companion_origin_forbidden",
+                    "message": "CORS preflight denied",
+                },
+            )
+            return
+
+        svc = self.server.service
+        allow_pair_preflight = path == "/api/companion/pair" and svc.is_companion_pairing_active()
+        allow_paired_origin = svc.is_companion_origin_approved(origin_hdr)
+        if not (allow_pair_preflight or allow_paired_origin):
+            self._send_json(
+                403,
+                {
+                    "ok": False,
+                    "error": "companion_origin_forbidden",
+                    "message": "Origin is not paired with local Studio companion",
+                },
+            )
+            return
+
+        cors_headers = self._companion_cors_headers(origin_hdr)
+        self.send_response(204)
+        self.send_header("Content-Length", "0")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        for k, v in cors_headers.items():
+            self.send_header(k, v)
+        self.end_headers()
+
     def do_HEAD(self) -> None:  # noqa: N802
         self.do_GET()
 
     def do_GET(self) -> None:  # noqa: N802
         parsed = urllib.parse.urlsplit(self.path)
         path = parsed.path
-        query = urllib.parse.parse_qs(parsed.query)
 
         if not path.startswith("/api/"):
             self._serve_static(path)
             return
 
-        try:
-            self._dispatch_get(path, query)
-        except Exception as exc:
-            self._handle_exception(exc)
+        is_cross, origin_hdr = self._is_cross_origin()
+        extra_headers: dict[str, str] = {}
+        if is_cross:
+            allowed, cors_headers, err_code, err_msg = self._authorize_cross_origin(path, origin_hdr)
+            if not allowed:
+                self._send_json(
+                    403,
+                    {"ok": False, "error": err_code, "message": err_msg},
+                    extra_headers=cors_headers or None,
+                )
+                return
+            extra_headers.update(cors_headers)
+
+        status, ctype, payload = dispatch_service_request(
+            self.server.service,
+            "GET",
+            path,
+            parsed.query,
+            b"",
+            session_token=self.server.session_token,
+            server_url=self.server.url,
+            extra_headers_out=extra_headers,
+            request_origin=origin_hdr if is_cross else "",
+        )
+        self._send_bytes(status, payload, ctype, extra_headers=extra_headers or None)
 
     def do_POST(self) -> None:  # noqa: N802
         self._handle_mutation("POST")
@@ -2993,26 +4722,98 @@ class StudioRequestHandler(http.server.BaseHTTPRequestHandler):
         if not path.startswith("/api/"):
             self._send_json(405, {"ok": False, "error": "method_not_allowed"})
             return
-        if not self._check_mutation_token(query):
-            self._send_json(
-                403,
-                {
-                    "ok": False,
-                    "error": "missing_or_invalid_studio_token",
-                    "message": "Valid X-Studio-Token header or token query parameter required",
-                },
+
+        is_cross, origin_hdr = self._is_cross_origin()
+        extra_headers: dict[str, str] = {}
+
+        if path == "/api/companion/pair":
+            if method != "POST":
+                self._send_json(405, {"ok": False, "error": "method_not_allowed"})
+                return
+            if not _is_valid_companion_origin(origin_hdr):
+                self._send_json(
+                    403,
+                    {
+                        "ok": False,
+                        "error": "missing_or_invalid_companion_origin",
+                        "message": "Valid non-empty HTTPS or loopback Origin header is required",
+                    },
+                )
+                return
+            if not self.server.service.is_companion_pairing_active():
+                self._send_json(
+                    403,
+                    {
+                        "ok": False,
+                        "error": "companion_pairing_inactive",
+                        "message": "Companion pairing is not enabled or code has expired",
+                    },
+                )
+                return
+            try:
+                body_bytes = self._read_body_bytes()
+            except Exception as exc:
+                self._handle_exception(exc)
+                return
+            status, ctype, payload = dispatch_service_request(
+                self.server.service,
+                method,
+                path,
+                parsed.query,
+                body_bytes,
+                session_token=self.server.session_token,
+                server_url=self.server.url,
+                extra_headers_out=extra_headers,
+                request_origin=origin_hdr,
             )
+            if self.server.service.is_companion_origin_approved(origin_hdr):
+                extra_headers.update(self._companion_cors_headers(origin_hdr))
+            self._send_bytes(status, payload, ctype, extra_headers=extra_headers or None)
             return
+
+        if is_cross:
+            allowed, cors_headers, err_code, err_msg = self._authorize_cross_origin(path, origin_hdr)
+            if not allowed:
+                self._send_json(
+                    403,
+                    {"ok": False, "error": err_code, "message": err_msg},
+                    extra_headers=cors_headers or None,
+                )
+                return
+            extra_headers.update(cors_headers)
+        else:
+            if not self._check_mutation_token(query):
+                self._send_json(
+                    403,
+                    {
+                        "ok": False,
+                        "error": "missing_or_invalid_studio_token",
+                        "message": "Valid X-Studio-Token header or token query parameter required",
+                    },
+                )
+                return
+
         try:
-            body = self._read_json_body() if method in ("POST", "PUT", "PATCH") else {}
-            self._dispatch_mutation(method, path, query, body)
+            body_bytes = self._read_body_bytes() if method in ("POST", "PUT", "PATCH") else b""
         except Exception as exc:
             self._handle_exception(exc)
+            return
+        status, ctype, payload = dispatch_service_request(
+            self.server.service,
+            method,
+            path,
+            parsed.query,
+            body_bytes,
+            session_token=self.server.session_token,
+            server_url=self.server.url,
+            extra_headers_out=extra_headers,
+            request_origin=origin_hdr if is_cross else "",
+        )
+        self._send_bytes(status, payload, ctype, extra_headers=extra_headers or None)
 
     @staticmethod
     def _q1(query: dict[str, list[str]], key: str, default: str | None = None) -> str | None:
-        vals = query.get(key)
-        return vals[0] if vals else default
+        return _q1(query, key, default)
 
     @classmethod
     def _q_int(
@@ -3023,887 +4824,7 @@ class StudioRequestHandler(http.server.BaseHTTPRequestHandler):
         *,
         allow_hex: bool = False,
     ) -> int:
-        raw = cls._q1(query, key)
-        if raw is None or not raw.strip():
-            return default
-        text = raw.strip()
-        try:
-            if allow_hex and text.lower().startswith(("0x", "-0x")):
-                return int(text, 16)
-            return int(text, 10)
-        except ValueError as exc:
-            raise ValueError(f"Invalid integer for {key}: {raw!r}") from exc
-
-    def _dispatch_get(self, path: str, query: dict[str, list[str]]) -> None:
-        svc = self.server.service
-
-        if path == "/api/health":
-            self._send_json(200, {"ok": True, "version": STUDIO_VERSION})
-            return
-
-        if path == "/api/bootstrap":
-            self._send_json(
-                200,
-                {
-                    "ok": True,
-                    "token": self.server.session_token,
-                    "profile": str(svc.profile),
-                    "version": STUDIO_VERSION,
-                    "url": self.server.url,
-                },
-            )
-            return
-
-        if path == "/api/status":
-            self._send_json(200, svc.status())
-            return
-
-        if path == "/api/settings":
-            self._send_json(200, svc.settings_get())
-            return
-
-        if path == "/api/catalog":
-            source = self._q1(query, "source") or ""
-            if not source.strip():
-                raise ValueError("source query parameter is required")
-            self._send_json(200, svc.catalog_fetch(source))
-            return
-
-        if path == "/api/packs":
-            self._send_json(200, svc.packs_list())
-            return
-
-        if path == "/api/packs/conflicts":
-            self._send_json(
-                200,
-                svc.packs_conflicts(
-                    source=self._q1(query, "source"),
-                    pack_ref=self._q1(query, "pack"),
-                    no_vendor_check=self._q1(query, "no_vendor_check") in ("1", "true"),
-                ),
-            )
-            return
-
-        if path == "/api/packs/info":
-            pack_ref = self._q1(query, "pack") or ""
-            self._send_json(200, svc.packs_info(pack_ref))
-            return
-
-        if path.startswith("/api/packs/") and path.endswith("/info"):
-            pack_ref = urllib.parse.unquote(path[len("/api/packs/") : -len("/info")])
-            self._send_json(200, svc.packs_info(pack_ref))
-            return
-
-        if path == "/api/friends":
-            self._send_json(200, svc.friends_list())
-            return
-
-        if path == "/api/trust":
-            self._send_json(200, svc.trust_list())
-            return
-
-        if path == "/api/replay":
-            self._send_json(200, svc.replay_list())
-            return
-
-        if path == "/api/workspace":
-            self._send_json(200, svc.workspace_list())
-            return
-
-        # /api/workspace/<pack_ref>/cards or /api/workspace/<pack_ref>/mechanics or /api/workspace/<pack_ref>
-        if path.startswith("/api/workspace/"):
-            rest = urllib.parse.unquote(path[len("/api/workspace/") :])
-            if rest.endswith("/cards"):
-                pack_ref = rest[: -len("/cards")]
-                self._send_json(200, svc.list_cards(pack_ref))
-                return
-            m_card = re.fullmatch(r"(.+)/cards/(\d+)", rest)
-            if m_card:
-                self._send_json(200, svc.get_card(m_card.group(1), int(m_card.group(2))))
-                return
-            if rest.endswith("/mechanics"):
-                pack_ref = rest[: -len("/mechanics")]
-                self._send_json(200, svc.mechanics_list(pack_ref))
-                return
-            if rest.endswith("/dep-updates"):
-                pack_ref = rest[: -len("/dep-updates")]
-                self._send_json(200, svc.workspace_dep_updates(pack_ref))
-                return
-            if rest and "/" not in rest or rest.count("/") == 1:
-                self._send_json(200, svc.workspace_info(rest))
-                return
-
-        if path == "/api/cards":
-            pack_ref = self._q1(query, "pack") or self._q1(query, "pack_key") or ""
-            self._send_json(200, svc.list_cards(pack_ref))
-            return
-
-        if path.startswith("/api/cards/"):
-            code_str = path[len("/api/cards/") :]
-            pack_ref = self._q1(query, "pack") or self._q1(query, "pack_key") or ""
-            self._send_json(200, svc.get_card(pack_ref, code_str))
-            return
-
-        if path == "/api/blocks":
-            self._send_json(
-                200,
-                svc.blocks_list(
-                    category=self._q1(query, "category"),
-                    source_pack=self._q1(query, "source_pack"),
-                    pack_ref=self._q1(query, "pack"),
-                ),
-            )
-            return
-
-        if path.startswith("/api/blocks/"):
-            bid = urllib.parse.unquote(path[len("/api/blocks/") :])
-            self._send_json(200, svc.blocks_export(bid, pack_ref=self._q1(query, "pack")))
-            return
-
-        if path == "/api/mechanics":
-            self._send_json(200, svc.mechanics_list(self._q1(query, "pack")))
-            return
-
-        if path == "/api/official/search":
-            q = self._q1(query, "q")
-            if q is None:
-                q = self._q1(query, "query") or ""
-            card_type = self._q1(query, "type")
-            if card_type is None:
-                card_type = self._q1(query, "card_type") or ""
-            attribute = self._q_int(query, "attribute", 0, allow_hex=True)
-            race = self._q_int(query, "race", 0, allow_hex=True)
-            limit = max(1, min(self._q_int(query, "limit", 30), 100))
-            offset = max(0, self._q_int(query, "offset", 0))
-            staples_only = (self._q1(query, "staples_only") or "").strip().lower() in (
-                "1",
-                "true",
-                "yes",
-            )
-            self._send_json(
-                200,
-                svc.search_official_cards(
-                    query=q,
-                    card_type=card_type,
-                    attribute=attribute,
-                    race=race,
-                    limit=limit,
-                    offset=offset,
-                    staples_only=staples_only,
-                ),
-            )
-            return
-
-        if path.startswith("/api/official/card/"):
-            code_str = urllib.parse.unquote(path[len("/api/official/card/") :]).strip()
-            if not code_str or "/" in code_str:
-                raise ValueError(f"Invalid official card passcode: {code_str!r}")
-            try:
-                passcode = int(code_str, 10)
-            except ValueError as exc:
-                raise ValueError(f"Invalid official card passcode: {code_str!r}") from exc
-            if passcode <= 0:
-                raise ValueError(f"Invalid official card passcode: {code_str!r}")
-            res = svc.inspect_official_card(passcode)
-            if not res.get("ok"):
-                self._send_json(
-                    404,
-                    {
-                        "ok": False,
-                        "error": "not_found",
-                        "message": str(res.get("message") or f"Official card {passcode} not found"),
-                    },
-                )
-                return
-            self._send_json(200, res)
-            return
-
-        if path == "/api/official/benchmark":
-            limit = max(0, self._q_int(query, "limit", 0))
-            raw_staples = self._q1(query, "staples_only")
-            if raw_staples is None or not raw_staples.strip():
-                staples_only = limit == 0
-            else:
-                staples_only = raw_staples.strip().lower() in ("1", "true", "yes")
-            verify_ocgcore = (self._q1(query, "verify_ocgcore") or "").strip().lower() in (
-                "1",
-                "true",
-                "yes",
-            )
-            self._send_json(
-                200,
-                svc.official_benchmark(
-                    limit=limit,
-                    staples_only=staples_only,
-                    verify_ocgcore=verify_ocgcore,
-                ),
-            )
-            return
-
-        if path == "/api/publish/auth":
-            check_remote = self._q1(query, "check_remote") in ("1", "true")
-            self._send_json(200, svc.publish_auth_status(check_remote=check_remote))
-            return
-
-        if path == "/api/creator/identity":
-            self._send_json(200, svc.get_creator_identity())
-            return
-
-        if path == "/api/creator/key/export":
-            creator_id = self._q1(query, "creator_id")
-            self._send_json(200, svc.creator_key_export(creator_id))
-            return
-
-        if path == "/api/room/status":
-            probe_port_raw = self._q1(query, "port")
-            probe_port = int(probe_port_raw) if probe_port_raw and probe_port_raw.isdigit() else None
-            self._send_json(200, svc.room_status(probe_port=probe_port))
-            return
-
-        if path == "/api/room/endpoints":
-            port = int(self._q1(query, "port") or "7911")
-            try_upnp = self._q1(query, "try_upnp") not in ("0", "false")
-            self._send_json(200, svc.room_endpoints(port=port, try_upnp=try_upnp))
-            return
-
-        if path == "/api/room/join-tunnel/status":
-            self._send_json(200, svc.room_join_tunnel_status())
-            return
-
-        if path.startswith("/api/art/preview/"):
-            tail = urllib.parse.unquote(path[len("/api/art/preview/") :]).lstrip("/")
-            if tail.startswith("workspace/"):
-                tail = tail[len("workspace/") :]
-            parts = [p for p in tail.split("/") if p]
-            if len(parts) == 2:
-                pack_ref, fname = parts[0], parts[1]
-            elif len(parts) == 3:
-                pack_ref, fname = f"{parts[0]}/{parts[1]}", parts[2]
-            else:
-                raise ValueError("Expected /api/art/preview/<pack>/<passcode>.png")
-            fb = self._q1(query, "fallback") in ("1", "true")
-            art = svc.resolve_art_preview_bytes(pack_ref, fname, fallback=fb)
-            if art is None:
-                self._send_json(404, {"ok": False, "error": "not_found", "message": "Artwork not found"})
-                return
-            payload, ctype = art
-            self._send_bytes(200, payload, ctype)
-            return
-
-        self._send_json(404, {"ok": False, "error": "not_found", "message": f"Unknown GET endpoint: {path}"})
-
-    def _dispatch_mutation(
-        self,
-        method: str,
-        path: str,
-        query: dict[str, list[str]],
-        body: dict[str, Any],
-    ) -> None:
-        svc = self.server.service
-
-        if path == "/api/sync" and method == "POST":
-            self._send_json(
-                200,
-                svc.sync(
-                    source=body.get("source"),
-                    creator_id=body.get("creator_id"),
-                    pack_id=body.get("pack_id"),
-                    source_url=body.get("source_url"),
-                    pic_url=body.get("pic_url"),
-                    vault_invite=body.get("vault_invite"),
-                    policy=body.get("policy"),
-                    manual_overrides=body.get("manual_overrides"),
-                    allow_unsigned=bool(body.get("allow_unsigned", True)),
-                    allow_key_rotation=bool(body.get("allow_key_rotation", False)),
-                    native_git=bool(body.get("native_git", False)),
-                    no_vendor_check=bool(body.get("no_vendor_check", False)),
-                ),
-            )
-            return
-
-        if path == "/api/rollback" and method == "POST":
-            self._send_json(200, svc.rollback())
-            return
-
-        if path == "/api/packs/subscribe" and method == "POST":
-            source = body.get("source")
-            if not isinstance(source, str) or not source.strip():
-                raise ValueError("source is required")
-            self._send_json(
-                200,
-                svc.packs_subscribe(
-                    source,
-                    creator_id=body.get("creator_id"),
-                    pack_id=body.get("pack_id"),
-                    source_url=body.get("source_url"),
-                    pic_url=body.get("pic_url"),
-                    vault_invite=body.get("vault_invite"),
-                    policy=body.get("policy"),
-                    manual_overrides=body.get("manual_overrides"),
-                    allow_unsigned=bool(body.get("allow_unsigned", True)),
-                    allow_key_rotation=bool(body.get("allow_key_rotation", False)),
-                    native_git=bool(body.get("native_git", False)),
-                    no_vendor_check=bool(body.get("no_vendor_check", False)),
-                ),
-            )
-            return
-
-        if path == "/api/packs/unsubscribe" and method == "POST":
-            pack_ref = str(body.get("pack_key") or body.get("pack") or "")
-            self._send_json(
-                200,
-                svc.packs_unsubscribe(pack_ref, remove_files=bool(body.get("remove_files", True))),
-            )
-            return
-
-        if path.startswith("/api/packs/") and method == "DELETE":
-            pack_ref = urllib.parse.unquote(path[len("/api/packs/") :])
-            self._send_json(
-                200,
-                svc.packs_unsubscribe(pack_ref, remove_files=self._q1(query, "keep_files") not in ("1", "true")),
-            )
-            return
-
-        if path == "/api/packs/conflicts" and method == "POST":
-            self._send_json(
-                200,
-                svc.packs_conflicts(
-                    source=body.get("source"),
-                    pack_ref=body.get("pack_key") or body.get("pack"),
-                    no_vendor_check=bool(body.get("no_vendor_check", False)),
-                ),
-            )
-            return
-
-        if path == "/api/packs/policy" and method in ("POST", "PUT"):
-            self._send_json(
-                200,
-                svc.packs_set_policy(
-                    str(body.get("policy") or ""),
-                    manual_overrides=body.get("manual_overrides"),
-                    pack_key_str=body.get("pack_key"),
-                ),
-            )
-            return
-
-        if path == "/api/settings" and method in ("POST", "PUT", "PATCH"):
-            patch = body.get("settings") if isinstance(body.get("settings"), dict) else body
-            self._send_json(200, svc.settings_update(patch))
-            return
-
-        if path == "/api/catalog/subscribe" and method == "POST":
-            source = str(body.get("source") or "").strip()
-            if not source:
-                raise ValueError("source is required")
-            raw_packs = body.get("pack_ids") if "pack_ids" in body else body.get("packs")
-            pack_ids: list[str] | None = None
-            if not body.get("all") and raw_packs is not None:
-                if isinstance(raw_packs, str):
-                    pack_ids = [p.strip() for p in raw_packs.split(",") if p.strip()]
-                elif isinstance(raw_packs, list):
-                    pack_ids = [str(p).strip() for p in raw_packs if str(p).strip()]
-                else:
-                    raise ValueError("pack_ids must be a list of pack IDs or comma-separated string")
-            self._send_json(
-                200,
-                svc.catalog_subscribe(
-                    source,
-                    pack_ids=pack_ids,
-                    follow_new_packs=bool(
-                        body.get("follow_new_packs", body.get("follow_new", False))
-                    ),
-                    policy=body.get("policy"),
-                    allow_unsigned=bool(body.get("allow_unsigned", True)),
-                    allow_key_rotation=bool(body.get("allow_key_rotation", False)),
-                    no_vendor_check=bool(body.get("no_vendor_check", False)),
-                ),
-            )
-            return
-
-        if path == "/api/friends" and method == "POST":
-            self._send_json(
-                200,
-                svc.friends_add(
-                    str(body.get("friend_id") or ""),
-                    str(body.get("source") or ""),
-                    pic_url=body.get("pic_url"),
-                    note=str(body.get("note") or ""),
-                ),
-            )
-            return
-
-        if path.startswith("/api/friends/") and method == "DELETE":
-            fid = urllib.parse.unquote(path[len("/api/friends/") :])
-            self._send_json(200, svc.friends_remove(fid))
-            return
-
-        if path == "/api/friends/import" and method == "POST":
-            self._send_json(200, svc.friends_import(str(body.get("path_or_url") or "")))
-            return
-
-        if path == "/api/friends/vault" and method == "POST":
-            self._send_json(
-                200,
-                svc.friends_import_vault(
-                    str(body.get("invite_code") or ""),
-                    pack_key_override=body.get("pack_key"),
-                ),
-            )
-            return
-
-        if path == "/api/trust" and method == "POST":
-            self._send_json(
-                200,
-                svc.trust_add(
-                    str(body.get("creator_id") or ""),
-                    display_name=str(body.get("display_name") or ""),
-                    note=str(body.get("note") or ""),
-                ),
-            )
-            return
-
-        if path.startswith("/api/trust/") and method == "DELETE":
-            cid = urllib.parse.unquote(path[len("/api/trust/") :])
-            self._send_json(200, svc.trust_remove(cid))
-            return
-
-        if path == "/api/match-temp/stage" and method == "POST":
-            source = str(body.get("source") or "")
-            match_id = str(body.get("match_id") or "")
-            self._send_json(
-                200,
-                svc.match_temp_stage(
-                    source,
-                    match_id,
-                    allow_untrusted=bool(body.get("allow_untrusted", False)),
-                    allow_unsigned=bool(body.get("allow_unsigned", True)),
-                    creator_id=body.get("creator_id"),
-                    pack_id=body.get("pack_id"),
-                    vault_invite=body.get("vault_invite"),
-                    no_vendor_check=bool(body.get("no_vendor_check", False)),
-                ),
-            )
-            return
-
-        if path == "/api/match-temp/promote" and method == "POST":
-            self._send_json(
-                200,
-                svc.match_temp_promote(
-                    str(body.get("match_id") or ""),
-                    str(body.get("pack_key") or ""),
-                    no_vendor_check=bool(body.get("no_vendor_check", False)),
-                ),
-            )
-            return
-
-        if path == "/api/match-temp/purge" and method == "POST":
-            self._send_json(
-                200,
-                svc.match_temp_purge(
-                    match_id=body.get("match_id"),
-                    max_age_seconds=body.get("max_age_seconds"),
-                ),
-            )
-            return
-
-        if path == "/api/replay/archive" and method == "POST":
-            self._send_json(
-                200,
-                svc.replay_archive(
-                    str(body.get("match_id") or ""),
-                    str(body.get("replay_path") or ""),
-                ),
-            )
-            return
-
-        if path == "/api/replay/extract" and method == "POST":
-            self._send_json(200, svc.replay_extract(str(body.get("replay_path") or "")))
-            return
-
-        if path == "/api/replay/cleanup" and method == "POST":
-            self._send_json(200, svc.replay_cleanup(body.get("replay_path")))
-            return
-
-        if path == "/api/workspace/init" and method == "POST":
-            self._send_json(
-                200,
-                svc.workspace_init(
-                    str(body.get("creator_id") or ""),
-                    str(body.get("pack_id") or ""),
-                    display_name=body.get("display_name"),
-                    pack_version=str(body.get("pack_version") or "1.0.0"),
-                    source_url=str(body.get("source_url") or ""),
-                    art_privacy=str(body.get("art_privacy") or "public"),
-                    art_fallback_mode=str(body.get("art_fallback_mode") or "procedural"),
-                ),
-            )
-            return
-
-        if path.startswith("/api/workspace/"):
-            rest = urllib.parse.unquote(path[len("/api/workspace/") :])
-            if rest.endswith("/build") and method == "POST":
-                pack_ref = rest[: -len("/build")]
-                self._send_json(200, svc.build_workspace_pack(pack_ref))
-                return
-            if rest.endswith("/refresh") and method == "POST":
-                pack_ref = rest[: -len("/refresh")]
-                self._send_json(
-                    200,
-                    svc.refresh_local(
-                        pack_ref,
-                        no_vendor_check=bool(body.get("no_vendor_check", False)),
-                    ),
-                )
-                return
-            if rest.endswith("/cards") and method == "POST":
-                pack_ref = rest[: -len("/cards")]
-                card_payload = body.get("card") if isinstance(body.get("card"), dict) else body
-                self._send_json(
-                    200,
-                    svc.create_card(pack_ref, card_payload, lua_source=body.get("lua_source")),
-                )
-                return
-            m_card = re.fullmatch(r"(.+)/cards/(\d+)", rest)
-            if m_card:
-                pack_ref, code_str = m_card.group(1), m_card.group(2)
-                if method in ("PUT", "PATCH"):
-                    updates = body.get("card") if isinstance(body.get("card"), dict) else body
-                    self._send_json(
-                        200,
-                        svc.update_card(pack_ref, int(code_str), updates, lua_source=body.get("lua_source")),
-                    )
-                    return
-                if method == "DELETE":
-                    self._send_json(200, svc.delete_card(pack_ref, int(code_str)))
-                    return
-            if rest.endswith("/mechanics") and method in ("POST", "PUT"):
-                pack_ref = rest[: -len("/mechanics")]
-                mech = body.get("mechanics") if isinstance(body.get("mechanics"), dict) else body
-                self._send_json(200, svc.mechanics_save(pack_ref, mech))
-                return
-            if rest.endswith("/upgrade-dep") and method == "POST":
-                pack_ref = rest[: -len("/upgrade-dep")]
-                dep_pack_key = str(body.get("pack_key") or body.get("dep_pack_key") or "").strip()
-                block_id = str(body.get("block_id") or "").strip()
-                if not dep_pack_key or not block_id:
-                    raise ValueError("pack_key and block_id are required")
-                self._send_json(
-                    200,
-                    svc.workspace_upgrade_dep(pack_ref, dep_pack_key, block_id),
-                )
-                return
-            if rest.endswith("/moved-to") and method in ("POST", "PUT", "PATCH"):
-                pack_ref = rest[: -len("/moved-to")]
-                raw_moved = (
-                    body.get("moved_to")
-                    if body.get("moved_to") is not None
-                    else (body.get("url") or "")
-                )
-                self._send_json(
-                    200,
-                    svc.workspace_set_moved_to(pack_ref, str(raw_moved)),
-                )
-                return
-
-        if path == "/api/cards" and method == "POST":
-            pack_ref = str(body.get("pack") or body.get("pack_key") or self._q1(query, "pack") or "")
-            card_payload = body.get("card") if isinstance(body.get("card"), dict) else {
-                k: v for k, v in body.items() if k not in ("pack", "pack_key", "lua_source")
-            }
-            self._send_json(
-                200,
-                svc.create_card(pack_ref, card_payload, lua_source=body.get("lua_source")),
-            )
-            return
-
-        if path == "/api/cards/import-art" and method == "POST":
-            pack_ref = str(body.get("pack") or body.get("pack_key") or "")
-            passcode = body.get("passcode")
-            self._send_json(
-                200,
-                svc.import_art(
-                    pack_ref,
-                    passcode,
-                    src_path=body.get("src_path"),
-                    image_base64=body.get("image_base64"),
-                    filename=body.get("filename"),
-                ),
-            )
-            return
-
-        if path == "/api/cards/render-fallback" and method == "POST":
-            pack_ref = str(body.get("pack") or body.get("pack_key") or "")
-            passcode = body.get("passcode")
-            self._send_json(200, svc.render_fallback(pack_ref, passcode))
-            return
-
-        if path == "/api/cards/verify" and method == "POST":
-            self._send_json(
-                200,
-                svc.verify_card(
-                    pack_ref=body.get("pack") or body.get("pack_key"),
-                    passcode=body.get("passcode"),
-                    card_data=body.get("card"),
-                    lua_source=body.get("lua_source"),
-                    visual_program=body.get("visual_program"),
-                ),
-            )
-            return
-
-        if path.startswith("/api/cards/"):
-            code_str = path[len("/api/cards/") :]
-            pack_ref = str(body.get("pack") or body.get("pack_key") or self._q1(query, "pack") or "")
-            if method in ("PUT", "PATCH"):
-                updates = body.get("card") if isinstance(body.get("card"), dict) else {
-                    k: v for k, v in body.items() if k not in ("pack", "pack_key", "lua_source")
-                }
-                self._send_json(
-                    200,
-                    svc.update_card(pack_ref, code_str, updates, lua_source=body.get("lua_source")),
-                )
-                return
-            if method == "DELETE":
-                self._send_json(200, svc.delete_card(pack_ref, code_str))
-                return
-
-        if path == "/api/blocks" and method == "POST":
-            pack_ref = str(body.get("pack") or body.get("pack_key") or self._q1(query, "pack") or "")
-            blk = body.get("block") if isinstance(body.get("block"), dict) else {
-                k: v for k, v in body.items() if k not in ("pack", "pack_key")
-            }
-            self._send_json(200, svc.blocks_create(pack_ref, blk))
-            return
-
-        if path == "/api/visual/compile" and method == "POST":
-            prog = body.get("program") if isinstance(body.get("program"), dict) else body
-            self._send_json(
-                200,
-                svc.visual_to_lua(
-                    prog,
-                    pack_ref=body.get("pack") or body.get("pack_key") or self._q1(query, "pack"),
-                ),
-            )
-            return
-
-        if path == "/api/visual/parse" and method == "POST":
-            lua_src = str(body.get("lua") or body.get("lua_source") or "")
-            self._send_json(
-                200,
-                svc.visual_from_lua(
-                    lua_src,
-                    passcode=int(body.get("passcode") or 0),
-                    name=str(body.get("name") or ""),
-                    pack_ref=body.get("pack") or body.get("pack_key") or self._q1(query, "pack"),
-                ),
-            )
-            return
-
-        if path == "/api/visual/roundtrip" and method == "POST":
-            self._send_json(
-                200,
-                svc.visual_roundtrip(
-                    program=body.get("program"),
-                    lua_source=body.get("lua") or body.get("lua_source"),
-                    passcode=int(body.get("passcode") or 0),
-                    name=str(body.get("name") or ""),
-                    pack_ref=body.get("pack") or body.get("pack_key") or self._q1(query, "pack"),
-                ),
-            )
-            return
-
-        if path == "/api/visual/to-psct" and method == "POST":
-            prog = body.get("program") if isinstance(body.get("program"), dict) else body
-            self._send_json(
-                200,
-                svc.visual_to_psct(
-                    prog,
-                    pack_ref=body.get("pack") or body.get("pack_key") or self._q1(query, "pack"),
-                    card=body.get("card") if isinstance(body.get("card"), dict) else None,
-                ),
-            )
-            return
-
-        if path == "/api/visual/from-psct" and method == "POST":
-            psct_text = str(
-                body.get("psct")
-                or body.get("psct_text")
-                or body.get("effect_text")
-                or body.get("text")
-                or ""
-            )
-            self._send_json(
-                200,
-                svc.visual_from_psct(
-                    psct_text,
-                    passcode=int(body.get("passcode") or 0),
-                    name=str(body.get("name") or ""),
-                    card_type_hint=str(body.get("card_type_hint") or "Monster"),
-                    pack_ref=body.get("pack") or body.get("pack_key") or self._q1(query, "pack"),
-                    card=body.get("card") if isinstance(body.get("card"), dict) else None,
-                ),
-            )
-            return
-
-        if path == "/api/mechanics" and method in ("POST", "PUT"):
-            pack_ref = str(body.get("pack") or body.get("pack_key") or self._q1(query, "pack") or "")
-            mech = body.get("mechanics") if isinstance(body.get("mechanics"), dict) else {
-                k: v for k, v in body.items() if k not in ("pack", "pack_key")
-            }
-            self._send_json(200, svc.mechanics_save(pack_ref, mech))
-            return
-
-        if path == "/api/official/clone" and method == "POST":
-            raw_code = body.get("passcode")
-            passcode = _parse_int_or_hex(raw_code)
-            if passcode is None or passcode <= 0:
-                raise ValueError(f"Invalid official card passcode: {raw_code!r}")
-            workspace_key = str(
-                body.get("workspace_key") or body.get("pack_key") or body.get("pack") or ""
-            ).strip()
-            if not workspace_key:
-                raise ValueError("workspace_key is required")
-            raw_new_name = body.get("new_name")
-            new_name = None if raw_new_name is None else str(raw_new_name)
-            self._send_json(
-                200,
-                svc.clone_official_card(passcode, workspace_key, new_name=new_name),
-            )
-            return
-
-        if path == "/api/publish/auth/start" and method == "POST":
-            self._send_json(
-                200,
-                svc.publish_auth_start(
-                    client_id=body.get("client_id"),
-                    scopes=str(body.get("scopes") or "repo"),
-                    auth_mode=str(body.get("auth_mode") or AUTH_MODE_OAUTH_APP),
-                ),
-            )
-            return
-
-        if path == "/api/publish/auth/poll" and method == "POST":
-            self._send_json(
-                200,
-                svc.publish_auth_poll(
-                    str(body.get("device_code") or ""),
-                    client_id=body.get("client_id"),
-                    auth_mode=str(body.get("auth_mode") or AUTH_MODE_OAUTH_APP),
-                ),
-            )
-            return
-
-        if path == "/api/publish/auth/pat" and method == "POST":
-            raw_repos = body.get("granted_repos")
-            granted_repos = (
-                [str(r) for r in raw_repos]
-                if isinstance(raw_repos, list)
-                else None
-            )
-            self._send_json(
-                200,
-                svc.publish_auth_pat(
-                    str(body.get("token") or ""),
-                    validate=bool(body.get("validate", True)),
-                    granted_repos=granted_repos,
-                ),
-            )
-            return
-
-        if path == "/api/publish/auth/logout" and method == "POST":
-            self._send_json(200, svc.publish_logout())
-            return
-
-        if path == "/api/creator/key/import" and method == "POST":
-            raw_cid = body.get("creator_id")
-            creator_id = str(raw_cid) if raw_cid is not None else None
-            if isinstance(body.get("key_data"), dict):
-                key_data = body["key_data"]
-            elif isinstance(body.get("keypair"), dict):
-                key_data = body["keypair"]
-            else:
-                key_data = body
-            self._send_json(200, svc.creator_key_import(creator_id, key_data))
-            return
-
-        if path == "/api/publish/release" and method == "POST":
-            pack_ref = str(body.get("pack") or body.get("pack_key") or "")
-            self._send_json(
-                200,
-                svc.publish_pack(
-                    pack_ref,
-                    owner=body.get("owner"),
-                    repo_name=body.get("repo_name"),
-                    tag=body.get("tag"),
-                    pack_version=body.get("pack_version"),
-                    art_privacy=body.get("art_privacy"),
-                    vault_repo=body.get("vault_repo"),
-                    token=body.get("token"),
-                    dry_run=bool(body.get("dry_run", False)),
-                ),
-            )
-            return
-
-        if path == "/api/publish/vault-invite" and method == "POST":
-            self._send_json(
-                200,
-                svc.publish_vault_invite(
-                    str(body.get("owner") or ""),
-                    str(body.get("vault_repo") or ""),
-                    pack_key_str=str(body.get("pack_key") or ""),
-                    read_token=body.get("read_token"),
-                ),
-            )
-            return
-
-        if path == "/api/room/host" and method == "POST":
-            raw_use_p2p = body.get("use_p2p_tunnel")
-            use_p2p = None if raw_use_p2p is None else bool(raw_use_p2p)
-            self._send_json(
-                200,
-                svc.room_host_start(
-                    port=int(body.get("port") or 7911),
-                    room_name=str(body.get("room_name") or "EDOPro Custom Room"),
-                    room_password=str(body.get("room_password") or ""),
-                    host_creator_id=str(body.get("host_creator_id") or ""),
-                    host_display_name=str(body.get("host_display_name") or ""),
-                    required_packs=body.get("required_packs"),
-                    include_subscribed_packs=bool(body.get("include_subscribed_packs", False)),
-                    try_upnp=bool(body.get("try_upnp", True)),
-                    host_override=body.get("host_override"),
-                    transport_hint_override=body.get("transport_hint_override"),
-                    use_quick_tunnel=bool(body.get("use_quick_tunnel", False)),
-                    use_p2p_tunnel=use_p2p,
-                    p2p_no_default_relay=bool(body.get("p2p_no_default_relay", False)),
-                ),
-            )
-            return
-
-        if path == "/api/room/stop" and method == "POST":
-            self._send_json(200, svc.room_host_stop())
-            return
-
-        if path == "/api/room/decode" and method == "POST":
-            self._send_json(200, svc.room_decode(str(body.get("code") or "")))
-            return
-
-        if path == "/api/room/join-tunnel" and method == "POST":
-            self._send_json(
-                200,
-                svc.room_join_tunnel_start(
-                    ticket=body.get("ticket"),
-                    code=body.get("code"),
-                    listen=str(body.get("listen") or "127.0.0.1:0"),
-                    no_default_relay=bool(body.get("no_default_relay", False)),
-                    connect_timeout_ms=int(body.get("connect_timeout_ms") or 12000),
-                ),
-            )
-            return
-
-        if path == "/api/room/join-tunnel/stop" and method == "POST":
-            self._send_json(200, svc.room_join_tunnel_stop())
-            return
-
-        self._send_json(404, {"ok": False, "error": "not_found", "message": f"Unknown {method} endpoint: {path}"})
+        return _q_int(query, key, default, allow_hex=allow_hex)
 
 
 def create_studio_server(
@@ -3977,6 +4898,7 @@ __all__ = [
     "StudioRequestHandler",
     "StudioService",
     "create_studio_server",
+    "dispatch_service_request",
     "main",
 ]
 

@@ -29,18 +29,27 @@
    - `bundle_macos.py`, `bundle_windows.py`, and `bundle_linux.py` assemble zero-dependency downloadable bundles bundling native libraries, embedded Python 3.12, `studio/`, built `studio/web/dist/`, and `ocg_bridge`.
    - Every capability is exposed over the local HTTP+JSON API (`studio/server.py`, including `GET /api/official/{search,card/<passcode>,benchmark}` and `POST /api/official/clone`) and `python3 -m studio.cli --json` (`official {search,inspect,clone,benchmark}`) for automated workflows and LLM agents. See [Agent CLI Reference](docs/agent-cli.md).
 
-## Running Tests, Corpus Benchmarks & Packaging Locally
+## Running Tests, Web Builds & Packaging Locally
 
 ```bash
-# Build Studio web frontend
-cd studio/web && npm install && npm run build
+# 1. Build WebAssembly ocgcore, official web assets, and self-contained Pyodide runtime zip
+bash studio/wasm_ocgcore/build_ocgcore_wasm.sh
+python3 studio/packaging/build_official_web_assets.py
+python3 studio/packaging/build_web_bundle.py
 
-# Run full platform test suite (from repository root)
-python3.12 -m unittest discover -s studio/tests -p "test_*.py" -v
+# 2. Build Desktop UI (dist/) and Static Website PWA (dist-web/)
+cd studio/web && npm install && npm run build && VITE_STUDIO_MODE=web npm run build -- --outDir dist-web && cd ../..
 
-# Benchmark official CardScripts visual lifting & verify staples + stratified corpus sample in ocgcore
-python3.12 -m studio.compiler.corpus_benchmark --verify-ocgcore --verify-sample 100
-
-# Package self-contained macOS .app bundle
-python3.12 -m studio.packaging.bundle_macos --binary build-macos/gframe/ygopro --out-app build-macos/EDOProCustomStudio.app
+# 3. Run full platform, Edge Worker, WASM Duel, and headless UI/Cross-Play suites
+PATH="$HOME/.cargo/bin:$PATH" cargo test --manifest-path studio/tunnel/Cargo.toml
+node --test studio/web_edge/test/worker.test.mjs
+node studio/wasm_ocgcore/test_ocgcore_wasm.mjs
+node --test studio/web/src/runtime/__tests__/*.test.mjs studio/web/src/duel/__tests__/*.test.mjs
+EDOPRO_REQUIRE_UI_E2E=1 python3 -m unittest discover -s studio/tests -p "test_*.py" -v
 ```
+
+## Website Deployment (Zero-Upkeep GitHub Pages + Cloudflare Edge Worker)
+
+1. In GitHub repository **Settings → Pages**, set **Source** to **GitHub Actions** (`.github/workflows/deploy-web.yml` builds and publishes `studio/web/dist-web/` automatically on `master`).
+2. Deploy `studio/web_edge/` once on Cloudflare Workers free tier (`npx wrangler deploy`) and optionally store `CLOUDFLARE_API_TOKEN` in repository secrets for automatic deploys.
+3. Configure your GitHub OAuth App Client ID in **Studio Settings** (required for Device Flow publishing). No central database or persistent game server is needed.

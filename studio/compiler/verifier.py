@@ -6,10 +6,13 @@ import platform
 import sqlite3
 import sys
 import tempfile
+import threading
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 from studio.compiler.lua_parser import validate_lua_syntax
+from studio.core.http_client import is_web_runtime
 from studio.core.paths import REPO_ROOT, ROES_ROOT
 
 TYPE_MONSTER = 0x1
@@ -84,6 +87,93 @@ def _encode_level(card_data: dict[str, Any]) -> int:
     return lvl
 
 
+_WASM_HOOK_LOCK = threading.RLock()
+_WASM_VERIFIER_HOOK: Callable[[dict[str, Any]], dict[str, Any]] | None = None
+
+
+def set_wasm_verifier_hook(
+    hook: Callable[[dict[str, Any]], dict[str, Any]] | None,
+) -> None:
+    """Register or clear the pluggable WASM ocgcore verifier callback."""
+    global _WASM_VERIFIER_HOOK
+    with _WASM_HOOK_LOCK:
+        _WASM_VERIFIER_HOOK = hook
+
+
+def get_wasm_verifier_hook() -> Callable[[dict[str, Any]], dict[str, Any]] | None:
+    """Return the currently registered WASM ocgcore verifier callback, if any."""
+    with _WASM_HOOK_LOCK:
+        return _WASM_VERIFIER_HOOK
+
+
+def _normalize_wasm_hook_result(
+    raw: Any,
+    *,
+    errors: list[str],
+    warnings: list[str],
+) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        errors.append(
+            f"WASM verifier hook returned invalid response type: {type(raw).__name__}"
+        )
+        return {
+            "ok": False,
+            "syntax_ok": True,
+            "engine_tested": True,
+            "ocgcore_checked": True,
+            "backend": "ocgcore-wasm",
+            "errors": errors,
+            "warnings": warnings,
+            "logs": [],
+            "trace_events": 0,
+        }
+
+    hook_errors = [str(item) for item in (raw.get("errors") or []) if str(item).strip()]
+    single_err = raw.get("error")
+    if isinstance(single_err, str) and single_err.strip():
+        if single_err.strip() not in hook_errors:
+            hook_errors.append(single_err.strip())
+
+    hook_warnings = [str(item) for item in (raw.get("warnings") or []) if str(item).strip()]
+    raw_logs = raw.get("logs")
+    hook_logs = list(raw_logs) if isinstance(raw_logs, list) else []
+
+    raw_ok = raw.get("ok")
+    syntax_ok = bool(raw.get("syntax_ok", True))
+
+    if raw_ok is False and not hook_errors:
+        log_errs: list[str] = []
+        for entry in hook_logs:
+            if isinstance(entry, dict):
+                txt = str(entry.get("text") or entry.get("message") or "").strip()
+                if txt:
+                    log_errs.append(txt)
+            elif isinstance(entry, str) and entry.strip():
+                log_errs.append(entry.strip())
+        if log_errs:
+            hook_errors.extend(log_errs)
+        else:
+            hook_errors.append("WASM ocgcore verification failed")
+
+    errors.extend(hook_errors)
+    warnings.extend(hook_warnings)
+
+    ok = (True if raw_ok is None else bool(raw_ok)) and syntax_ok and len(errors) == 0
+    trace_events = int(raw.get("trace_events") or len(hook_logs) or 0)
+
+    return {
+        "ok": ok,
+        "syntax_ok": syntax_ok,
+        "engine_tested": True,
+        "ocgcore_checked": True,
+        "backend": "ocgcore-wasm",
+        "errors": errors,
+        "warnings": warnings,
+        "logs": hook_logs,
+        "trace_events": trace_events,
+    }
+
+
 def _has_ocg_bridge() -> bool:
     ext = ".dylib" if platform.system() == "Darwin" else ".so"
     for cand in (
@@ -128,8 +218,9 @@ def verify_card_in_engine(
     vendor_dir: Path | None = None,
     extra_scripts: dict[str, str] | None = None,
     extra_strings: str = "",
+    dependency_cards: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Verify a card's CDB metadata and Lua script in a real headless DuelRunner."""
+    """Verify a card's CDB metadata and Lua script in a real headless DuelRunner or WASM hook."""
     errors: list[str] = []
     warnings: list[str] = []
     trace_events = 0
@@ -139,9 +230,13 @@ def verify_card_in_engine(
         errors.append(f"Invalid passcode: {passcode}")
         return {
             "ok": False,
+            "syntax_ok": False,
             "engine_tested": False,
+            "ocgcore_checked": False,
+            "backend": "syntax",
             "errors": errors,
             "warnings": warnings,
+            "logs": [],
             "trace_events": 0,
         }
 
@@ -156,19 +251,54 @@ def verify_card_in_engine(
     if errors:
         return {
             "ok": False,
+            "syntax_ok": False,
             "engine_tested": False,
+            "ocgcore_checked": False,
+            "backend": "syntax",
             "errors": errors,
             "warnings": warnings,
+            "logs": [],
             "trace_events": 0,
         }
 
-    if not _has_ocg_bridge():
+    wasm_hook = get_wasm_verifier_hook()
+    native_available = _has_ocg_bridge()
+    if wasm_hook is not None and (is_web_runtime() or not native_available):
+        payload: dict[str, Any] = {
+            "card": dict(card_data),
+            "lua_code": lua_source,
+            "extra_scripts": dict(extra_scripts or {}),
+            "code": passcode,
+            "dependency_cards": list(dependency_cards or []),
+        }
+        try:
+            raw_res = wasm_hook(payload)
+        except Exception as exc:
+            errors.append(f"{type(exc).__name__}: {exc}")
+            return {
+                "ok": False,
+                "syntax_ok": True,
+                "engine_tested": True,
+                "ocgcore_checked": True,
+                "backend": "ocgcore-wasm",
+                "errors": errors,
+                "warnings": warnings,
+                "logs": [],
+                "trace_events": 0,
+            }
+        return _normalize_wasm_hook_result(raw_res, errors=errors, warnings=warnings)
+
+    if not native_available:
         warnings.append("libocg_bridge not built; skipping live ocgcore verification")
         return {
             "ok": True,
+            "syntax_ok": True,
             "engine_tested": False,
+            "ocgcore_checked": False,
+            "backend": "syntax",
             "errors": errors,
             "warnings": warnings,
+            "logs": [],
             "trace_events": 0,
         }
 
@@ -400,8 +530,31 @@ def verify_card_in_engine(
 
     return {
         "ok": len(errors) == 0,
+        "syntax_ok": True,
         "engine_tested": True,
+        "ocgcore_checked": True,
+        "backend": "ocgcore-native",
         "errors": errors,
         "warnings": warnings,
+        "logs": [],
         "trace_events": trace_events,
     }
+
+
+def verify_card_in_ocgcore(
+    card_data: dict[str, Any],
+    lua_source: str,
+    vendor_dir: Path | None = None,
+    extra_scripts: dict[str, str] | None = None,
+    extra_strings: str = "",
+    dependency_cards: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Verify a card's CDB metadata and Lua script in ocgcore (native DuelRunner or WASM hook)."""
+    return verify_card_in_engine(
+        card_data,
+        lua_source,
+        vendor_dir=vendor_dir,
+        extra_scripts=extra_scripts,
+        extra_strings=extra_strings,
+        dependency_cards=dependency_cards,
+    )

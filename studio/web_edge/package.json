@@ -1,0 +1,13 @@
+{
+  "name": "edopro-studio-edge",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Zero-secret stateless CORS edge proxy and ephemeral Durable Object room relay for EDOPro ROES Studio Web.",
+  "scripts": {
+    "test": "node --test test/worker.test.mjs"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

@@ -3,15 +3,24 @@ import {
   Check,
   Copy,
   Layers,
+  LayoutGrid,
   Package,
   Radio,
   Sparkles,
+  Swords,
   Users,
 } from "lucide-react";
 import { useState } from "react";
 import type { StudioStatus } from "../api/client";
 
-export type StudioTab = "packs" | "friends" | "play" | "visual" | "creator";
+export type StudioTab =
+  | "packs"
+  | "friends"
+  | "play"
+  | "decks"
+  | "duel"
+  | "visual"
+  | "creator";
 
 interface NavSidebarProps {
   activeTab: StudioTab;
@@ -104,6 +113,28 @@ export function NavSidebar({
             {roomActive ? (
               <span className="nav-pill nav-pill-live">LIVE</span>
             ) : null}
+          </button>
+
+          <button
+            type="button"
+            className={`nav-item ${activeTab === "decks" ? "active" : ""}`}
+            onClick={() => onSelectTab("decks")}
+          >
+            <span className="nav-item-left">
+              <LayoutGrid size={16} />
+              <span className="nav-item-label">Deck Builder</span>
+            </span>
+          </button>
+
+          <button
+            type="button"
+            className={`nav-item ${activeTab === "duel" ? "active" : ""}`}
+            onClick={() => onSelectTab("duel")}
+          >
+            <span className="nav-item-left">
+              <Swords size={16} />
+              <span className="nav-item-label">Duel Arena</span>
+            </span>
           </button>
         </nav>
 
