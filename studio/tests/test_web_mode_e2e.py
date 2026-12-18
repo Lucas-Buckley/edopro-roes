@@ -134,6 +134,17 @@ export async function loadPyodide({ indexURL }) {
     },
   };
 
+  const mockSettings = {
+    conflict_policy: "auto_remap",
+    allow_vanilla_lan_override: false,
+    debug_mode: false,
+    auto_subscribe_followed_creators: [],
+    github_oauth_client_id: "",
+    github_app_client_id: "",
+    p2p_tunnel_mode: "auto",
+    p2p_relay_urls: [],
+  };
+
   const mockDispatch = (method, path, query, body) => {
     let payload = { ok: true };
     if (path === "/api/bootstrap") {
@@ -154,12 +165,22 @@ export async function loadPyodide({ indexURL }) {
         subscriptions: {},
         workspace_packs: [],
         followed_creators: {},
-        settings: {},
+        settings: { ...mockSettings },
       };
     } else if (path === "/api/room/status") {
       payload = { ok: true, active: false };
     } else if (path === "/api/settings") {
-      payload = { ok: true, settings: {}, followed_creators: {} };
+      if (method === "POST" || method === "PATCH" || method === "PUT") {
+        let parsed = {};
+        try {
+          parsed = typeof body === "string" ? JSON.parse(body) : (body || {});
+        } catch {}
+        const patch = parsed && typeof parsed.settings === "object" ? parsed.settings : parsed;
+        if (patch && typeof patch === "object") {
+          Object.assign(mockSettings, patch);
+        }
+      }
+      payload = { ok: true, settings: { ...mockSettings }, followed_creators: {} };
     } else if (path === "/api/packs" || path === "/api/workspace" || path === "/api/decks") {
       payload = { ok: true, packs: [], decks: [] };
     } else if (path === "/api/friends") {
@@ -411,21 +432,51 @@ class WebModeAndArenaBrowserE2ETests(unittest.TestCase):
         )
         cdp.navigate(url)
 
-        # Wait for BrowserWorkerTransport + studioWorker + WebBootBanner to finish booting
+        # Wait for BrowserWorkerTransport + studioWorker + Web Mode boot readiness (clean UI hides .web-mode-bar until Debug Mode is ON)
+        cdp.wait_js(
+            "(() => {"
+            " const main = document.querySelector('main.main-content');"
+            " return Boolean(main && main.dataset.studioRuntime === 'web' && "
+            "   main.dataset.studioBootReady === '1' && "
+            "   main.dataset.studioOfficialDb === '1' && "
+            "   main.dataset.studioOcgcoreWasm === '1');"
+            "})()",
+            timeout=20.0,
+            desc="Web Mode boot ready with Official DB and ocgcore WASM",
+        )
+        self.assertIsNone(
+            cdp.eval_js("document.querySelector('.web-mode-bar')"),
+            "Normal Mode must hide the persistent Web Mode diagnostics bar after boot",
+        )
+        cdp.wait_js(
+            "Boolean(document.querySelector('nav.nav-list button.nav-item')) && "
+            "Boolean(document.querySelector('button[aria-label=\"Settings\"]')) && "
+            "Boolean(document.querySelector('input[aria-label=\"Pack source\"]'))",
+            timeout=15.0,
+            desc="PacksPage and bottom Settings button mounted cleanly inside static Web Mode",
+        )
+
+        # Toggle Debug Mode ON in Settings -> verify .nav-debug-pill & .web-mode-bar appear -> toggle OFF
+        cdp.click_element("document.querySelector('button[aria-label=\"Settings\"]')", desc="Sidebar Settings button")
+        cdp.wait_js("Boolean(document.querySelector('#settings-debug-mode-toggle'))", desc="Debug Mode toggle")
+        self.assertFalse(bool(cdp.eval_js("document.body.innerText.includes('Desktop Room Networking')")), "Web Mode Settings must omit Desktop Room Networking")
+        cdp.click_element("document.querySelector('#settings-debug-mode-toggle')", desc="Enable Debug Mode")
         cdp.wait_js(
             "(() => {"
             " const bar = document.querySelector('.web-mode-bar');"
             " const txt = bar ? (bar.innerText || '') : '';"
-            " return txt.includes('Web Mode') && txt.includes('Official DB') && txt.includes('ocgcore WASM');"
+            " return Boolean(document.querySelector('.nav-debug-pill')) && "
+            "   txt.includes('Web Mode') && txt.includes('Official DB') && txt.includes('ocgcore WASM') && "
+            "   Boolean(document.querySelector('#settings-edge-proxy-url'));"
             "})()",
-            timeout=20.0,
-            desc="WebBootBanner ready state with Official DB and ocgcore WASM badges",
+            timeout=10.0,
+            desc="Debug Mode shows WebBootBanner diagnostics, sidebar pill, and web developer overrides",
         )
+        cdp.click_element("document.querySelector('#settings-debug-mode-toggle')", desc="Disable Debug Mode")
         cdp.wait_js(
-            "Boolean(document.querySelector('nav.nav-list button.nav-item')) && "
-            "Boolean(document.querySelector('input[aria-label=\"Pack source\"]'))",
-            timeout=15.0,
-            desc="PacksPage mounted cleanly inside static Web Mode",
+            "!document.querySelector('.web-mode-bar') && !document.querySelector('.nav-debug-pill')",
+            timeout=10.0,
+            desc="Disabling Debug Mode hides WebBootBanner diagnostics and sidebar pill",
         )
 
         # Assert zero HTTP requests were ever made to /api/* (especially /api/bootstrap)
@@ -571,15 +622,17 @@ class WebModeAndArenaBrowserE2ETests(unittest.TestCase):
                 desc="Profile bundle export finished cleanly",
             )
 
-            # 2c. Deck Builder tab: create smoke_deck, add custom + official cards, save, Playtest Deck
+            # 2c. Deck Builder tab: create Smoke Deck (auto-derived smoke-deck ID in Normal Mode), add custom + official cards, save, Playtest Deck
             cdp.click_element(
                 _find_button_by_text("Deck Builder", root_js="document.querySelector('nav.nav-list')"),
                 desc="Deck Builder nav tab",
             )
             cdp.wait_js(
                 "Boolean(document.querySelector('input[aria-label=\"Search official and custom cards\"]')) && "
+                "document.body.innerText.includes('Deck Builder') && "
+                "!document.body.innerText.includes('Deck Builder & .ydk Editor') && "
                 "Boolean(" + _find_button_by_text("+ New Deck") + ")",
-                desc="Deck Builder page loaded",
+                desc="Deck Builder page loaded without .ydk Editor suffix",
             )
 
             cdp.click_element(
@@ -588,15 +641,14 @@ class WebModeAndArenaBrowserE2ETests(unittest.TestCase):
             )
             modal_js = "document.querySelector('[aria-labelledby=\"new-deck-modal-title\"]')"
             cdp.wait_js(f"Boolean({modal_js})", desc="Create New Deck modal open")
+            self.assertIsNone(
+                cdp.eval_js(f"{modal_js}.querySelector('#new-deck-id-input')"),
+                "Normal Mode Create New Deck modal should auto-derive Deck ID without exposing Safe Deck ID input",
+            )
             cdp.type_into(
                 f"{modal_js}.querySelector('#new-deck-name-input')",
                 "Smoke Deck",
                 desc="New deck display name",
-            )
-            cdp.type_into(
-                f"{modal_js}.querySelector('#new-deck-id-input')",
-                "smoke_deck",
-                desc="New deck safe ID",
             )
             cdp.assert_all_visible_inputs_editable("Create New Deck modal")
             cdp.click_element(
@@ -604,8 +656,8 @@ class WebModeAndArenaBrowserE2ETests(unittest.TestCase):
                 desc="Create Deck submit button",
             )
             cdp.wait_js(
-                f"!{modal_js} && document.body.innerText.includes('smoke_deck.ydk')",
-                desc="smoke_deck created and active",
+                f"!{modal_js} && document.body.innerText.includes('Smoke Deck')",
+                desc="Smoke Deck created and active",
             )
 
             # Add 3x custom workspace card (E2E Solar Knight)
@@ -666,26 +718,26 @@ class WebModeAndArenaBrowserE2ETests(unittest.TestCase):
                 desc="Transitioned straight into Duel Arena",
             )
 
-            # Ensure smoke_deck is selected in Player 1 and Player 2 deck dropdowns (pure Normal Monsters, zero hand-trap prompts)
+            # Ensure smoke-deck is selected in Player 1 and Player 2 deck dropdowns (pure Normal Monsters, zero hand-trap prompts)
             cdp.wait_js(
-                "Array.from(document.querySelector('select[aria-label=\"Select Player 1 deck\"]')?.options || []).some(o => o.value === 'deck:smoke_deck')",
-                desc="smoke_deck option loaded in Duel Arena deck selector",
+                "Array.from(document.querySelector('select[aria-label=\"Select Player 1 deck\"]')?.options || []).some(o => o.value === 'deck:smoke-deck')",
+                desc="smoke-deck option loaded in Duel Arena deck selector",
             )
             cdp.eval_js(
                 "(() => {"
                 " for (const sel of [document.querySelector('select[aria-label=\"Select Player 1 deck\"]'), document.querySelector('select[aria-label=\"Select Player 2 deck\"]')]) {"
-                "   if (sel && sel.value !== 'deck:smoke_deck') {"
+                "   if (sel && sel.value !== 'deck:smoke-deck') {"
                 "     const setter = Object.getOwnPropertyDescriptor(window.HTMLSelectElement.prototype, 'value').set;"
-                "     setter.call(sel, 'deck:smoke_deck');"
+                "     setter.call(sel, 'deck:smoke-deck');"
                 "     sel.dispatchEvent(new Event('change', { bubbles: true }));"
                 "   }"
                 " }"
                 "})()"
             )
             cdp.wait_js(
-                "document.querySelector('select[aria-label=\"Select Player 1 deck\"]')?.value === 'deck:smoke_deck' && "
-                "document.querySelector('select[aria-label=\"Select Player 2 deck\"]')?.value === 'deck:smoke_deck'",
-                desc="Player 1 and Player 2 decks set to deck:smoke_deck",
+                "document.querySelector('select[aria-label=\"Select Player 1 deck\"]')?.value === 'deck:smoke-deck' && "
+                "document.querySelector('select[aria-label=\"Select Player 2 deck\"]')?.value === 'deck:smoke-deck'",
+                desc="Player 1 and Player 2 decks set to deck:smoke-deck",
             )
 
             # 2d. Start Dual-Seat Playtest (real ocgcore.wasm + lua-core.zip in Chrome)
@@ -783,22 +835,22 @@ class WebModeAndArenaBrowserE2ETests(unittest.TestCase):
                 desc="Turn 2 chain modal cleared",
             )
 
-            # Surrender -> Winner banner + Export Replay JSON + Watch Replay
+            # Surrender -> Winner banner + Export Replay + Watch Replay
             cdp.click_element(
                 _find_button_by_text("Surrender", root_js="document.querySelector('.duel-phase-actions')"),
                 desc="Surrender button",
             )
             cdp.wait_js(
                 "Boolean(document.querySelector('.duel-winner-banner')) && "
-                "Boolean(" + _find_button_by_text("Export Replay JSON") + ") && "
+                "Boolean(" + _find_button_by_text("Export Replay") + ") && "
                 "Boolean(" + _find_button_by_text("Watch Replay") + ")",
                 timeout=15.0,
-                desc="Duel ended via Surrender with Export Replay JSON and Watch Replay actions",
+                desc="Duel ended via Surrender with Export Replay and Watch Replay actions",
             )
 
             cdp.click_element(
-                _find_button_by_text("Export Replay JSON"),
-                desc="Export Replay JSON button",
+                _find_button_by_text("Export Replay"),
+                desc="Export Replay button",
             )
             cdp.click_element(
                 _find_button_by_text("Watch Replay"),

@@ -6,6 +6,7 @@ import {
   type WebBootStage,
   type WebBootStatus,
 } from "../api/workerTransport";
+import { useDebugMode } from "../context/DebugModeContext";
 
 const STAGE_LABELS: Record<WebBootStage, string> = {
   idle: "Idle",
@@ -25,6 +26,7 @@ interface WebBootBannerProps {
 }
 
 export function WebBootBanner({ onRetry }: WebBootBannerProps) {
+  const { debugMode } = useDebugMode();
   const transport = getStudioTransport();
   const workerTransport =
     transport instanceof BrowserWorkerTransport ? transport : null;
@@ -91,12 +93,18 @@ export function WebBootBanner({ onRetry }: WebBootBannerProps) {
         <div className="web-boot-header">
           <div className="web-boot-title-row">
             <RefreshCw size={17} className="spin" color="var(--accent-cyan)" />
-            <span>Booting Browser Studio Runtime</span>
+            <span>
+              {debugMode
+                ? "Booting Browser Studio Runtime"
+                : "Starting EDOPro Studio..."}
+            </span>
           </div>
           <div className="web-boot-meta">
-            <span className="web-boot-stage-badge">
-              {STAGE_LABELS[bootStatus.stage] || bootStatus.stage}
-            </span>
+            {debugMode ? (
+              <span className="web-boot-stage-badge">
+                {STAGE_LABELS[bootStatus.stage] || bootStatus.stage}
+              </span>
+            ) : null}
             <span className="mono web-boot-pct">{pct}%</span>
           </div>
         </div>
@@ -106,9 +114,15 @@ export function WebBootBanner({ onRetry }: WebBootBannerProps) {
             style={{ width: `${pct}%` }}
           />
         </div>
-        <p className="web-boot-message">{bootStatus.message}</p>
+        {debugMode ? (
+          <p className="web-boot-message">{bootStatus.message}</p>
+        ) : null}
       </section>
     );
+  }
+
+  if (!debugMode) {
+    return null;
   }
 
   return (

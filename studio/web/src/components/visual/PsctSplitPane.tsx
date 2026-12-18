@@ -12,6 +12,7 @@ import {
   Sparkles,
 } from "lucide-react";
 import type { BlockDescriptor } from "../../api/client";
+import { useDebugMode } from "../../context/DebugModeContext";
 import { blockCanonicalId, blockDisplayName } from "./HybridCanvas";
 
 export interface PsctFallbackHighlight {
@@ -140,6 +141,7 @@ export function PsctSplitPane({
   canSaveToCard = false,
   onReplaceSuggestedBlock,
 }: PsctSplitPaneProps): JSX.Element {
+  const { debugMode } = useDebugMode();
   const [autoSync, setAutoSync] = useState(false);
   const [copiedClipboard, setCopiedClipboard] = useState(false);
   const [copiedCard, setCopiedCard] = useState(false);
@@ -293,7 +295,9 @@ export function PsctSplitPane({
       <div className="ve-lua-header">
         <div className="ve-lua-title-row">
           <BookOpenText size={15} color="var(--accent-amber)" />
-          <span className="ve-lua-title">Bidirectional PSCT Card Text</span>
+          <span className="ve-lua-title">
+            {debugMode ? "Bidirectional PSCT Card Text" : "Card Effect Text"}
+          </span>
 
           {translating ? (
             <span className="badge badge-cyan">
@@ -310,15 +314,21 @@ export function PsctSplitPane({
           ) : fallbackHighlights.length > 0 ? (
             <span className="badge ve-badge-fallback">
               <AlertTriangle size={11} />
-              <span>{fallbackHighlights.length} Fallback(s)</span>
+              <span>
+                {debugMode
+                  ? `${fallbackHighlights.length} Fallback(s)`
+                  : "Unrecognized Card Text"}
+              </span>
             </span>
           ) : (
             <span className="badge badge-emerald">
               <CheckCircle2 size={11} />
               <span>
-                {coveragePct !== null
-                  ? `${coveragePct}% Deterministic`
-                  : "PSCT Synced"}
+                {debugMode
+                  ? coveragePct !== null
+                    ? `${coveragePct}% Deterministic`
+                    : "PSCT Synced"
+                  : "Synced"}
               </span>
             </span>
           )}
@@ -361,8 +371,10 @@ export function PsctSplitPane({
             onClick={() => void handleCopyToCard()}
             title={
               canSaveToCard
-                ? "Copy generated PSCT directly into the workspace card's effect_text"
-                : "Copy PSCT to clipboard (select a Workspace card to update its Card Form directly)"
+                ? debugMode
+                  ? "Copy generated PSCT directly into the workspace card's effect_text"
+                  : "Copy generated card text directly into the card form"
+                : "Copy card text to clipboard (select a Workspace card to update its Card Form directly)"
             }
           >
             {copiedCard ? <Check size={12} /> : <ClipboardCheck size={12} />}
@@ -416,7 +428,11 @@ export function PsctSplitPane({
               <mark
                 key={seg.index}
                 className="ve-psct-fallback-mark"
-                title={seg.highlight.reason || "Unparsed PSCT fragment"}
+                title={
+                  debugMode
+                    ? seg.highlight.reason || "Unparsed PSCT fragment"
+                    : "Unrecognized card text"
+                }
               >
                 {seg.text}
               </mark>
@@ -448,12 +464,15 @@ export function PsctSplitPane({
             <span className="ve-psct-fallbacks-title">
               <AlertTriangle size={12} color="var(--accent-amber)" />
               <span>
-                In-Place PSCT Fallbacks ({fallbackHighlights.length})
+                {debugMode
+                  ? `In-Place PSCT Fallbacks (${fallbackHighlights.length})`
+                  : `Unrecognized Card Text (${fallbackHighlights.length})`}
               </span>
             </span>
             <span className="ve-psct-fallbacks-sub">
-              Amber dashed spans preserved in their exact lane — swap on canvas
-              or click a suggestion
+              {debugMode
+                ? "Amber dashed spans preserved in their exact lane — swap on canvas or click a suggestion"
+                : "Highlighted phrases could not be matched automatically — click a suggestion below or edit on the canvas"}
             </span>
           </div>
 
@@ -473,10 +492,12 @@ export function PsctSplitPane({
                   }`}
                 >
                   <div className="ve-psct-fallback-top">
-                    <span className="ve-fallback-lane-badge">
-                      {(hl.lane || "operations").toUpperCase()}
-                    </span>
-                    {hasSpan && (
+                    {debugMode && (
+                      <span className="ve-fallback-lane-badge">
+                        {(hl.lane || "operations").toUpperCase()}
+                      </span>
+                    )}
+                    {debugMode && hasSpan && (
                       <button
                         type="button"
                         className="ve-span-jump-btn mono"
@@ -486,11 +507,20 @@ export function PsctSplitPane({
                         chars {hl.start}–{hl.end}
                       </button>
                     )}
-                    <span className="ve-psct-clause-preview" title={hl.reason}>
+                    <span
+                      className="ve-psct-clause-preview"
+                      title={debugMode ? hl.reason : undefined}
+                      style={hasSpan && !debugMode ? { cursor: "pointer" } : undefined}
+                      onClick={
+                        hasSpan && !debugMode
+                          ? () => focusSpanInTextarea(hl, idx)
+                          : undefined
+                      }
+                    >
                       "{clause}"
                     </span>
                   </div>
-                  {hl.reason && (
+                  {debugMode && hl.reason && (
                     <div className="ve-psct-fallback-reason">{hl.reason}</div>
                   )}
                   {suggestions.length > 0 && (
@@ -504,7 +534,11 @@ export function PsctSplitPane({
                             type="button"
                             className="ve-chip-btn"
                             onClick={() => onReplaceSuggestedBlock(hl, sugId)}
-                            title={`Replace fallback with ${sugId}`}
+                            title={
+                              debugMode
+                                ? `Replace fallback with ${sugId}`
+                                : `Replace with ${label}`
+                            }
                           >
                             Replace → {label}
                           </button>

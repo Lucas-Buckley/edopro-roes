@@ -18,6 +18,8 @@ import {
   type MechanicsDescriptor,
 } from "../../api/client";
 import { createArtErrorHandler, useArtUrl } from "../../api/useArtUrl";
+import { useDebugMode } from "../../context/DebugModeContext";
+import { FieldLabel } from "../../components/FieldLabel";
 import { ArtDropzone } from "./ArtDropzone";
 import type { BlockRange } from "./MechanicsEditor";
 import type { CardVerifyResult } from "./PublishPanel";
@@ -397,6 +399,7 @@ export function CardFormEditor({
   onOpenVisualEditor,
   onToast,
 }: CardFormEditorProps) {
+  const { debugMode } = useDebugMode();
   const [searchQuery, setSearchQuery] = useState("");
   const [isNewDraft, setIsNewDraft] = useState(false);
   const [draft, setDraft] = useState<CardDraft>(() =>
@@ -820,14 +823,18 @@ export function CardFormEditor({
       if (ok) {
         onToast(
           "success",
-          `Verified "${payload.name}" (${
-            result.engine_tested ? "ocgcore engine pass" : "Lua syntax pass"
-          }).`
+          debugMode
+            ? `Verified "${payload.name}" (${
+                result.engine_tested ? "ocgcore engine pass" : "Lua syntax pass"
+              }).`
+            : `Verified "${payload.name}" cleanly.`
         );
       } else {
         onToast(
           "error",
-          `Verification failed: ${result.errors[0] || "Check script/metadata"}`
+          `${debugMode ? "Verification failed" : "Check failed"}: ${
+            result.errors[0] || "Check script/metadata"
+          }`
         );
       }
     } catch (err) {
@@ -941,9 +948,11 @@ export function CardFormEditor({
               <div style={{ fontWeight: 600, color: "var(--accent-amber)" }}>
                 + New Card Draft
               </div>
-              <div className="mono" style={{ fontSize: 11, color: "var(--text-secondary)" }}>
-                Passcode {draft.passcode}
-              </div>
+              {debugMode ? (
+                <div className="mono" style={{ fontSize: 11, color: "var(--text-secondary)" }}>
+                  Passcode {draft.passcode}
+                </div>
+              ) : null}
             </div>
           ) : null}
 
@@ -1020,37 +1029,47 @@ export function CardFormEditor({
                     >
                       {summarizeCardLine(card)}
                     </div>
-                    <div
-                      style={{
-                        display: "flex",
-                        alignItems: "center",
-                        gap: 5,
-                        marginTop: 4,
-                        flexWrap: "wrap",
-                      }}
-                    >
-                      <span
-                        className="badge mono"
-                        style={{ padding: "1px 6px", fontSize: 10 }}
+                    {(debugMode || vres) ? (
+                      <div
+                        style={{
+                          display: "flex",
+                          alignItems: "center",
+                          gap: 5,
+                          marginTop: 4,
+                          flexWrap: "wrap",
+                        }}
                       >
-                        {card.passcode}
-                      </span>
-                      {vres ? (
-                        <span
-                          className={`badge ${
-                            vres.ok ? "badge-emerald" : "badge-rose"
-                          }`}
-                          style={{ padding: "1px 6px", fontSize: 10 }}
-                        >
-                          {vres.ok ? (
-                            <CheckCircle2 size={10} />
-                          ) : (
-                            <XCircle size={10} />
-                          )}
-                          <span>{vres.ok ? "Verified" : "Error"}</span>
-                        </span>
-                      ) : null}
-                    </div>
+                        {debugMode ? (
+                          <span
+                            className="badge mono"
+                            style={{ padding: "1px 6px", fontSize: 10 }}
+                          >
+                            {card.passcode}
+                          </span>
+                        ) : null}
+                        {vres ? (
+                          <span
+                            className={`badge ${
+                              vres.ok ? "badge-emerald" : "badge-rose"
+                            }`}
+                            style={{ padding: "1px 6px", fontSize: 10 }}
+                          >
+                            {vres.ok ? (
+                              <CheckCircle2 size={10} />
+                            ) : (
+                              <XCircle size={10} />
+                            )}
+                            <span>
+                              {vres.ok
+                                ? "Verified"
+                                : debugMode
+                                ? "Error"
+                                : "Check Failed"}
+                            </span>
+                          </span>
+                        ) : null}
+                      </div>
+                    ) : null}
                   </div>
                 </button>
               );
@@ -1078,9 +1097,11 @@ export function CardFormEditor({
                     ? "New Custom Card"
                     : selectedCard.name}
                 </span>
-                <span className="badge badge-cyan mono">
-                  #{draft.passcode || "auto"}
-                </span>
+                {debugMode ? (
+                  <span className="badge badge-cyan mono">
+                    #{draft.passcode || "auto"}
+                  </span>
+                ) : null}
                 {activeVerify ? (
                   <span
                     className={`badge ${
@@ -1093,11 +1114,15 @@ export function CardFormEditor({
                       <XCircle size={11} />
                     )}
                     <span>
-                      {activeVerify.ok
-                        ? activeVerify.engine_tested
-                          ? "ocgcore Verified"
-                          : "Syntax Verified"
-                        : "Verify Failed"}
+                      {debugMode
+                        ? activeVerify.ok
+                          ? activeVerify.engine_tested
+                            ? "ocgcore Verified"
+                            : "Syntax Verified"
+                          : "Verify Failed"
+                        : activeVerify.ok
+                        ? "Verified"
+                        : "Check Failed"}
                     </span>
                   </span>
                 ) : null}
@@ -1179,54 +1204,82 @@ export function CardFormEditor({
           <div
             style={{
               display: "grid",
-              gridTemplateColumns: "minmax(180px, 2fr) 130px 135px 110px",
+              gridTemplateColumns: debugMode
+                ? "minmax(180px, 2fr) 130px 135px 110px"
+                : "minmax(180px, 2fr) 140px 130px",
               gap: 10,
               marginBottom: 12,
             }}
           >
             <div className="field-group">
-              <label className="field-label">Card Name</label>
+              <FieldLabel
+                htmlFor="card-name-input"
+                label="Card Name"
+                optional={false}
+                tooltip="Display name printed at the top of the card."
+              />
               <input
+                id="card-name-input"
                 type="text"
                 className="input"
                 value={draft.name}
                 onChange={(e) =>
                   setDraft((p) => ({ ...p, name: e.target.value }))
                 }
-                placeholder="e.g. En Sabah Nur"
+                placeholder="e.g. Astral Vanguard"
                 required
               />
             </div>
 
             <div className="field-group">
-              <label className="field-label">Set ID</label>
+              <FieldLabel
+                htmlFor="card-set-id-input"
+                label="Set ID"
+                optional={true}
+                tooltip="Optional collector set code shown on the card (e.g. ASTR-EN001)."
+              />
               <input
+                id="card-set-id-input"
                 type="text"
                 className="input mono"
                 value={draft.set_id}
                 onChange={(e) =>
                   setDraft((p) => ({ ...p, set_id: e.target.value }))
                 }
-                placeholder="ROES-EN001"
+                placeholder={`${(setCodePrefix || "CUST").toUpperCase()}-EN001`}
               />
             </div>
 
-            <div className="field-group">
-              <label className="field-label">Passcode</label>
-              <input
-                type="number"
-                className="input mono"
-                value={draft.passcode}
-                readOnly={!isNewDraft && Boolean(selectedCard)}
-                onChange={(e) =>
-                  setDraft((p) => ({ ...p, passcode: e.target.value }))
-                }
-              />
-            </div>
+            {debugMode ? (
+              <div className="field-group">
+                <FieldLabel
+                  htmlFor="card-passcode-input"
+                  label="Passcode"
+                  optional={false}
+                  tooltip="Unique 9-digit card ID in EDOPro, auto-assigned from your pack's reserved block."
+                />
+                <input
+                  id="card-passcode-input"
+                  type="number"
+                  className="input mono"
+                  value={draft.passcode}
+                  readOnly={!isNewDraft && Boolean(selectedCard)}
+                  onChange={(e) =>
+                    setDraft((p) => ({ ...p, passcode: e.target.value }))
+                  }
+                />
+              </div>
+            ) : null}
 
             <div className="field-group">
-              <label className="field-label">Copy Limit</label>
+              <FieldLabel
+                htmlFor="card-limit-select"
+                label="Copy Limit"
+                optional={false}
+                tooltip="Maximum copies allowed per deck (3 Unlimited, 2 Semi-Limited, 1 Limited, 0 Forbidden)."
+              />
               <select
+                id="card-limit-select"
                 className="select"
                 value={draft.limit}
                 onChange={(e) =>
@@ -1253,8 +1306,14 @@ export function CardFormEditor({
             }}
           >
             <div className="field-group">
-              <label className="field-label">Frame Type</label>
+              <FieldLabel
+                htmlFor="card-frame-select"
+                label="Frame Type"
+                optional={false}
+                tooltip="Card border and category (Monster, Fusion, Synchro, Xyz, Link, Spell, or Trap)."
+              />
               <select
+                id="card-frame-select"
                 className="select"
                 value={currentFrame}
                 onChange={(e) =>
@@ -1288,8 +1347,14 @@ export function CardFormEditor({
             {isMonster ? (
               <>
                 <div className="field-group">
-                  <label className="field-label">Attribute</label>
+                  <FieldLabel
+                    htmlFor="card-attribute-select"
+                    label="Attribute"
+                    optional={false}
+                    tooltip="Monster Elemental Attribute (EARTH, WATER, FIRE, WIND, LIGHT, DARK, or DIVINE)."
+                  />
                   <select
+                    id="card-attribute-select"
                     className="select"
                     value={draft.attribute}
                     onChange={(e) =>
@@ -1308,8 +1373,14 @@ export function CardFormEditor({
                 </div>
 
                 <div className="field-group">
-                  <label className="field-label">Monster Type</label>
+                  <FieldLabel
+                    htmlFor="card-race-select"
+                    label="Monster Type"
+                    optional={false}
+                    tooltip="Monster Type / Race (standard types or custom Monster Types defined in Mechanics)."
+                  />
                   <select
+                    id="card-race-select"
                     className="select"
                     value={draft.race}
                     onChange={(e) =>
@@ -1344,14 +1415,26 @@ export function CardFormEditor({
                 }}
               >
                 <div className="field-group">
-                  <label className="field-label">
-                    {currentFrame === "Xyz"
-                      ? "Rank"
-                      : isLink
-                      ? "Link Rating"
-                      : "Level"}
-                  </label>
+                  <FieldLabel
+                    htmlFor="card-level-input"
+                    label={
+                      currentFrame === "Xyz"
+                        ? "Rank"
+                        : isLink
+                        ? "Link Rating"
+                        : "Level"
+                    }
+                    optional={false}
+                    tooltip={
+                      currentFrame === "Xyz"
+                        ? "Xyz Monster Rank (1–13)."
+                        : isLink
+                        ? "Link Monster Rating (1–8)."
+                        : "Monster Level (1–13)."
+                    }
+                  />
                   <input
+                    id="card-level-input"
                     type="number"
                     min={0}
                     max={13}
@@ -1363,8 +1446,14 @@ export function CardFormEditor({
                 </div>
 
                 <div className="field-group">
-                  <label className="field-label">ATK</label>
+                  <FieldLabel
+                    htmlFor="card-atk-input"
+                    label="ATK"
+                    optional={false}
+                    tooltip="Monster Attack points (use -2 for ? ATK)."
+                  />
                   <input
+                    id="card-atk-input"
                     type="number"
                     className="input mono"
                     value={numericInputs.atk ?? String(draft.atk)}
@@ -1375,8 +1464,14 @@ export function CardFormEditor({
 
                 {!isLink ? (
                   <div className="field-group">
-                    <label className="field-label">DEF</label>
+                    <FieldLabel
+                      htmlFor="card-def-input"
+                      label="DEF"
+                      optional={false}
+                      tooltip="Monster Defense points (use -2 for ? DEF)."
+                    />
                     <input
+                      id="card-def-input"
                       type="number"
                       className="input mono"
                       value={numericInputs.def ?? String(draft.def)}
@@ -1386,8 +1481,14 @@ export function CardFormEditor({
                   </div>
                 ) : (
                   <div className="field-group">
-                    <label className="field-label">DEF (Link)</label>
+                    <FieldLabel
+                      htmlFor="card-def-link-input"
+                      label="DEF (Link)"
+                      optional={false}
+                      tooltip="Link Monsters do not have a DEF stat."
+                    />
                     <input
+                      id="card-def-link-input"
                       type="text"
                       className="input mono"
                       value="—"
@@ -1399,8 +1500,14 @@ export function CardFormEditor({
                 {isPendulum ? (
                   <>
                     <div className="field-group">
-                      <label className="field-label">Left Scale</label>
+                      <FieldLabel
+                        htmlFor="card-lscale-input"
+                        label="Left Scale"
+                        optional={false}
+                        tooltip="Left Pendulum Scale value (0–13)."
+                      />
                       <input
+                        id="card-lscale-input"
                         type="number"
                         min={0}
                         max={13}
@@ -1413,8 +1520,14 @@ export function CardFormEditor({
                       />
                     </div>
                     <div className="field-group">
-                      <label className="field-label">Right Scale</label>
+                      <FieldLabel
+                        htmlFor="card-rscale-input"
+                        label="Right Scale"
+                        optional={false}
+                        tooltip="Right Pendulum Scale value (0–13)."
+                      />
                       <input
+                        id="card-rscale-input"
                         type="number"
                         min={0}
                         max={13}
@@ -1431,7 +1544,11 @@ export function CardFormEditor({
               </div>
 
               <div className="field-group" style={{ marginBottom: 14 }}>
-                <label className="field-label">Monster Subtype Flags</label>
+                <FieldLabel
+                  label="Monster Subtype Flags"
+                  optional={true}
+                  tooltip="Optional secondary monster traits like Effect, Tuner, Pendulum, Flip, or Spirit."
+                />
                 <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
                   {MONSTER_SUBFLAGS.map((flag) => {
                     const active = (draft.type & flag.bit) !== 0;
@@ -1479,14 +1596,20 @@ export function CardFormEditor({
                 <Sparkles size={14} color="var(--accent-amber)" />
                 <span>Custom Abilities, Subtypes &amp; Archetype Setcodes</span>
               </span>
-              <span className="mono" style={{ fontSize: 11, color: "var(--text-muted)" }}>
-                Setcode: {formatSetcodeHex(draft.setcode)}
-              </span>
+              {debugMode ? (
+                <span className="mono" style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                  Setcode: {formatSetcodeHex(draft.setcode)}
+                </span>
+              ) : null}
             </div>
 
             {customTypeOptions.length > 0 ? (
               <div className="field-group">
-                <span className="field-label">Custom Types</span>
+                <FieldLabel
+                  label="Custom Types"
+                  optional={true}
+                  tooltip="Assign custom abilities or sub-properties defined in your pack's Mechanics tab."
+                />
                 <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
                   {customTypeOptions.map((opt) => {
                     const checked = draft.functional_classes.includes(opt.name);
@@ -1505,7 +1628,7 @@ export function CardFormEditor({
                           style={{ accentColor: "var(--accent-amber)" }}
                         />
                         <span>{opt.name}</span>
-                        {opt.setcodeVal ? (
+                        {debugMode && opt.setcodeVal ? (
                           <span className="mono" style={{ opacity: 0.8 }}>
                             0x{opt.setcodeVal.toString(16).padStart(4, "0")}
                           </span>
@@ -1519,7 +1642,11 @@ export function CardFormEditor({
 
             {customSetcodeOptions.length > 0 ? (
               <div className="field-group">
-                <span className="field-label">Archetype / Custom Setcodes</span>
+                <FieldLabel
+                  label="Archetype / Custom Setcodes"
+                  optional={true}
+                  tooltip="Tag this card as part of one or more custom archetypes defined in your pack."
+                />
                 <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
                   {customSetcodeOptions.map((sc) => {
                     const checked = activeSetcodes.includes(sc.value);
@@ -1536,9 +1663,11 @@ export function CardFormEditor({
                           style={{ accentColor: "var(--accent-cyan)" }}
                         />
                         <span>{sc.name}</span>
-                        <span className="mono" style={{ opacity: 0.8 }}>
-                          {sc.hex}
-                        </span>
+                        {debugMode ? (
+                          <span className="mono" style={{ opacity: 0.8 }}>
+                            {sc.hex}
+                          </span>
+                        ) : null}
                       </label>
                     );
                   })}
@@ -1546,29 +1675,47 @@ export function CardFormEditor({
               </div>
             ) : null}
 
-            <div style={{ display: "grid", gridTemplateColumns: "160px 1fr", gap: 10 }}>
+            <div
+              style={{
+                display: "grid",
+                gridTemplateColumns: debugMode ? "160px 1fr" : "1fr",
+                gap: 10,
+              }}
+            >
+              {debugMode ? (
+                <div className="field-group">
+                  <FieldLabel
+                    htmlFor="card-raw-setcode-input"
+                    label="Raw Setcode (Hex)"
+                    optional={true}
+                    tooltip="Raw packed hexadecimal setcode value stored in the card database."
+                  />
+                  <input
+                    id="card-raw-setcode-input"
+                    type="text"
+                    className="input mono"
+                    value={setcodeHexInput}
+                    onChange={(e) => {
+                      const txt = e.target.value;
+                      setSetcodeHexInput(txt);
+                      const parsed = parseIntOrHex(txt);
+                      if (parsed !== null && parsed >= 0) {
+                        setDraft((p) => ({ ...p, setcode: parsed }));
+                      }
+                    }}
+                    placeholder="0x0000"
+                  />
+                </div>
+              ) : null}
               <div className="field-group">
-                <label className="field-label">Raw Setcode (Hex)</label>
-                <input
-                  type="text"
-                  className="input mono"
-                  value={setcodeHexInput}
-                  onChange={(e) => {
-                    const txt = e.target.value;
-                    setSetcodeHexInput(txt);
-                    const parsed = parseIntOrHex(txt);
-                    if (parsed !== null && parsed >= 0) {
-                      setDraft((p) => ({ ...p, setcode: parsed }));
-                    }
-                  }}
-                  placeholder="0x0000"
+                <FieldLabel
+                  htmlFor="card-custom-type-label-input"
+                  label="Custom Type Box Label"
+                  optional={true}
+                  tooltip="Optional custom bracketed type line shown on generated card frames (e.g. [Celestial / Transcendent / Effect])."
                 />
-              </div>
-              <div className="field-group">
-                <label className="field-label">
-                  Custom Type Box Label (optional)
-                </label>
                 <input
+                  id="card-custom-type-label-input"
                   type="text"
                   className="input"
                   value={draft.custom_type_label}
@@ -1588,8 +1735,14 @@ export function CardFormEditor({
           {isPendulum ? (
             <div className="grid-2" style={{ marginBottom: 14 }}>
               <div className="field-group">
-                <label className="field-label">Pendulum Effect</label>
+                <FieldLabel
+                  htmlFor="card-pend-effect-input"
+                  label="Pendulum Effect"
+                  optional={true}
+                  tooltip="Effect text shown in the Pendulum Scale box."
+                />
                 <textarea
+                  id="card-pend-effect-input"
                   className="textarea"
                   rows={5}
                   value={draft.pendulum_effect}
@@ -1600,8 +1753,14 @@ export function CardFormEditor({
                 />
               </div>
               <div className="field-group">
-                <label className="field-label">Monster Effect</label>
+                <FieldLabel
+                  htmlFor="card-monster-effect-input"
+                  label="Monster Effect"
+                  optional={true}
+                  tooltip="Monster effect or flavor text shown in the main card text box."
+                />
                 <textarea
+                  id="card-monster-effect-input"
                   className="textarea"
                   rows={5}
                   value={draft.monster_effect}
@@ -1618,8 +1777,14 @@ export function CardFormEditor({
             </div>
           ) : (
             <div className="field-group" style={{ marginBottom: 14 }}>
-              <label className="field-label">Card Effect / Flavor Text</label>
+              <FieldLabel
+                htmlFor="card-effect-text-input"
+                label="Card Effect / Flavor Text"
+                optional={true}
+                tooltip="Card rules text or flavor text displayed on the card."
+              />
               <textarea
+                id="card-effect-text-input"
                 className="textarea"
                 rows={5}
                 value={draft.effect_text}
@@ -1631,85 +1796,89 @@ export function CardFormEditor({
             </div>
           )}
 
-          {/* UI Prompt Strings (str1..str16) */}
-          <div className="field-group">
-            <div
-              style={{
-                display: "flex",
-                alignItems: "center",
-                justifyContent: "space-between",
-                marginBottom: 4,
-              }}
-            >
-              <label className="field-label">
-                UI Prompt Strings (str1..str16 — {draft.strings.length}/16)
-              </label>
-              <button
-                type="button"
-                className="btn btn-ghost btn-sm"
-                disabled={draft.strings.length >= 16}
-                onClick={() =>
-                  setDraft((p) => ({
-                    ...p,
-                    strings: [...p.strings, ""],
-                  }))
-                }
+          {/* UI Prompt Strings (str1..str16) — Debug Mode only */}
+          {debugMode ? (
+            <div className="field-group">
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  marginBottom: 4,
+                }}
               >
-                <Plus size={12} />
-                <span>Add String</span>
-              </button>
-            </div>
+                <FieldLabel
+                  label={`UI Prompt Strings (str1..str16 — ${draft.strings.length}/16)`}
+                  optional={true}
+                  tooltip="In-game prompt strings referenced by card Lua scripts via aux.Stringid(id, 0..15)."
+                />
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-sm"
+                  disabled={draft.strings.length >= 16}
+                  onClick={() =>
+                    setDraft((p) => ({
+                      ...p,
+                      strings: [...p.strings, ""],
+                    }))
+                  }
+                >
+                  <Plus size={12} />
+                  <span>Add String</span>
+                </button>
+              </div>
 
-            {draft.strings.length === 0 ? (
-              <div style={{ fontSize: 12, color: "var(--text-muted)" }}>
-                No prompt strings defined (used by <span className="mono">aux.Stringid(id, 0..15)</span>).
-              </div>
-            ) : (
-              <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                {draft.strings.map((s, idx) => (
-                  <div
-                    key={idx}
-                    style={{ display: "flex", alignItems: "center", gap: 8 }}
-                  >
-                    <span
-                      className="badge mono"
-                      style={{ minWidth: 52, justifyContent: "center" }}
+              {draft.strings.length === 0 ? (
+                <div style={{ fontSize: 12, color: "var(--text-muted)" }}>
+                  No prompt strings defined (used by <span className="mono">aux.Stringid(id, 0..15)</span>).
+                </div>
+              ) : (
+                <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                  {draft.strings.map((s, idx) => (
+                    <div
+                      key={idx}
+                      style={{ display: "flex", alignItems: "center", gap: 8 }}
                     >
-                      str{idx + 1}
-                    </span>
-                    <input
-                      type="text"
-                      className="input"
-                      value={s}
-                      onChange={(e) => {
-                        const val = e.target.value;
-                        setDraft((p) => ({
-                          ...p,
-                          strings: p.strings.map((item, i) =>
-                            i === idx ? val : item
-                          ),
-                        }));
-                      }}
-                      placeholder={`Prompt string #${idx} for aux.Stringid`}
-                    />
-                    <button
-                      type="button"
-                      className="btn btn-ghost btn-sm"
-                      onClick={() =>
-                        setDraft((p) => ({
-                          ...p,
-                          strings: p.strings.filter((_, i) => i !== idx),
-                        }))
-                      }
-                      aria-label={`Remove str${idx + 1}`}
-                    >
-                      <X size={13} />
-                    </button>
-                  </div>
-                ))}
-              </div>
-            )}
-          </div>
+                      <span
+                        className="badge mono"
+                        style={{ minWidth: 52, justifyContent: "center" }}
+                      >
+                        str{idx + 1}
+                      </span>
+                      <input
+                        type="text"
+                        className="input"
+                        value={s}
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          setDraft((p) => ({
+                            ...p,
+                            strings: p.strings.map((item, i) =>
+                              i === idx ? val : item
+                            ),
+                          }));
+                        }}
+                        placeholder={`Prompt string #${idx} for aux.Stringid`}
+                      />
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-sm"
+                        onClick={() =>
+                          setDraft((p) => ({
+                            ...p,
+                            strings: p.strings.filter((_, i) => i !== idx),
+                          }))
+                        }
+                        aria-label={`Remove str${idx + 1}`}
+                      >
+                        <X size={13} />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          ) : null}
         </form>
 
         {/* Right Column: Drag-and-Drop Art Importer & Live Preview */}

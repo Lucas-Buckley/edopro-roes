@@ -209,6 +209,7 @@ def _wait_for_real_web_mode_ready(
     cdp: _CDPClient,
     *,
     timeout: float = 90.0,
+    expect_debug_bar: bool = False,
 ) -> None:
     """Wait until real Pyodide + IndexedDB + Official DB + ocgcore WASM + /api/status are all ready."""
     deadline = time.monotonic() + timeout
@@ -217,10 +218,19 @@ def _wait_for_real_web_mode_ready(
         snapshot = cdp.eval_js(
             "(() => {"
             " const txt = document.body ? (document.body.innerText || '') : '';"
+            " const main = document.querySelector('main.main-content');"
             " const bar = document.querySelector('.web-mode-bar');"
             " const barTxt = bar ? (bar.innerText || '') : '';"
-            " const compat = Boolean(document.querySelector('button[title=\"Copy full compatibility hash\"]'));"
-            " return { txt, barTxt, compat };"
+            " return {"
+            "   txt,"
+            "   barTxt,"
+            "   hasBar: Boolean(bar),"
+            "   ready: Boolean(main && main.dataset.studioRuntime === 'web' && "
+            "     main.dataset.studioBootReady === '1' && "
+            "     main.dataset.studioCompatLoaded === '1' && "
+            "     main.dataset.studioOfficialDb === '1' && "
+            "     main.dataset.studioOcgcoreWasm === '1'),"
+            " };"
             "})()"
         ) or {}
         txt = str(snapshot.get("txt") or "")
@@ -230,14 +240,17 @@ def _wait_for_real_web_mode_ready(
         if "Browser Studio Failed to Boot" in txt or "Boot Error" in txt:
             raise AssertionError(f"Real Pyodide Website boot failed:\n{txt[:2500]}")
 
-        if (
-            "Booting Browser Studio Runtime" not in txt
-            and "Web Mode" in bar_txt
-            and "Official DB" in bar_txt
-            and "ocgcore WASM" in bar_txt
-            and bool(snapshot.get("compat"))
-        ):
-            return
+        if bool(snapshot.get("ready")):
+            if expect_debug_bar:
+                if (
+                    bool(snapshot.get("hasBar"))
+                    and "Web Mode" in bar_txt
+                    and "Official DB" in bar_txt
+                    and "ocgcore WASM" in bar_txt
+                ):
+                    return
+            else:
+                return
         time.sleep(0.4)
 
     raise AssertionError(
@@ -354,9 +367,17 @@ class RealPyodideWebsiteE2ETests(unittest.TestCase):
         self.addCleanup(browser.close)
         cdp = browser.start()
 
-        # 1. Boot real Pyodide v0.27.4 + Official DB + ocgcore WASM under /edopro-roes/
+        # 1. Boot real Pyodide v0.27.4 + Official DB + ocgcore WASM under /edopro-roes/ in clean Normal Mode
         cdp.navigate(_web_url())
         _wait_for_real_web_mode_ready(cdp, timeout=90.0)
+        self.assertIsNone(
+            cdp.eval_js("document.querySelector('.web-mode-bar')"),
+            "Normal Mode must hide Web Mode runtime banner once booted",
+        )
+        self.assertIsNone(
+            cdp.eval_js("document.querySelector('button[title=\"Copy full compatibility hash\"]')"),
+            "Normal Mode must hide Profile Compat hash from sidebar",
+        )
 
         # Verify Service Worker registration under /edopro-roes/
         sw_state = cdp.eval_js(
@@ -372,7 +393,27 @@ class RealPyodideWebsiteE2ETests(unittest.TestCase):
         )
         self.assertIsNone((sw_state or {}).get("error"), f"Service worker error: {sw_state}")
 
-        # 2. Card Creator & Publish: input editability, create pack + card, check preview art Blob/Data URL
+        # 1b. Friends & Trust: verify Friend explanation callout, add a friend, and verify Export Friends List
+        cdp.click_element(
+            _find_button_by_text("Friends & Trust", root_js="document.querySelector('nav.nav-list')"),
+            desc="Friends & Trust nav tab",
+        )
+        cdp.wait_js(
+            "document.body.innerText.includes('What adding a Friend does:') && "
+            "Boolean(document.querySelector('#friend-id-input'))",
+            desc="Friends & Trust explanation callout rendered",
+        )
+        cdp.type_into("document.querySelector('#friend-id-input')", "web-friend", desc="Friend Alias")
+        cdp.type_into("document.querySelector('#friend-source-input')", "web-friend/demo", desc="Friend Source")
+        cdp.click_element(_find_button_by_text("Add Friend Alias"), desc="Add Friend Alias")
+        cdp.wait_js(
+            "document.body.innerText.includes('1 saved') && "
+            "Boolean(" + _find_button_by_text("Export Friends List") + ")",
+            desc="Friend saved and Export Friends List enabled",
+        )
+        cdp.click_element(_find_button_by_text("Export Friends List"), desc="Export Friends List")
+
+        # 2. Card Creator & Publish: clean Normal Mode (no reserved blocks / local draft banners), input editability, create pack + card, check preview art Blob/Data URL
         cdp.click_element(
             _find_button_by_text("Card Creator & Publish"),
             desc="Card Creator & Publish nav tab",
@@ -387,6 +428,14 @@ class RealPyodideWebsiteE2ETests(unittest.TestCase):
         )
         modal_js = "document.querySelector('[aria-labelledby=\"new-pack-modal-title\"]')"
         cdp.wait_js(f"Boolean({modal_js})", desc="New Custom Pack modal open")
+        self.assertFalse(
+            bool(cdp.eval_js(f"({modal_js}?.innerText || '').includes('Automatically Reserved Creator Blocks')")),
+            "Normal Mode must hide Automatically Reserved Creator Blocks in New Custom Pack modal",
+        )
+        self.assertFalse(
+            bool(cdp.eval_js(f"({modal_js}?.innerText || '').includes('Binds on First Publish')")),
+            "Normal Mode must hide Local Draft identity binding banner in New Custom Pack modal",
+        )
         cdp.type_into(
             f"{modal_js}.querySelector('input[placeholder=\"e.g. astral-knights\"]')",
             "web_e2e_pack",
@@ -403,12 +452,12 @@ class RealPyodideWebsiteE2ETests(unittest.TestCase):
             desc="Create Custom Pack submit",
         )
         cdp.wait_js(
-            f"!{modal_js} && Boolean(document.querySelector('input[placeholder=\"e.g. En Sabah Nur\"]'))",
+            f"!{modal_js} && Boolean(document.querySelector('input[placeholder=\"e.g. Astral Vanguard\"]'))",
             desc="Card Form loaded for Web E2E Pack",
         )
 
         cdp.type_into(
-            "document.querySelector('input[placeholder=\"e.g. En Sabah Nur\"]')",
+            "document.querySelector('input[placeholder=\"e.g. Astral Vanguard\"]')",
             "Web Pyodide Knight",
             desc="Card Name",
         )
@@ -446,8 +495,8 @@ class RealPyodideWebsiteE2ETests(unittest.TestCase):
         cdp.click_element(_find_button_by_text("Test & Publish"), desc="Test & Publish tab")
         cdp.wait_js(
             "document.body.innerText.includes('GitHub Publishing Account') && "
-            "document.body.innerText.includes('CORS Edge Proxy Active')",
-            desc="Publish panel shows CORS Edge Proxy Active in Web Mode",
+            "!document.body.innerText.includes('CORS Edge Proxy Active')",
+            desc="Publish panel hides internal CORS Edge Proxy banner in Normal Mode",
         )
         cdp.click_element(
             _find_button_by_text("Sign in with OAuth"),
@@ -471,7 +520,7 @@ class RealPyodideWebsiteE2ETests(unittest.TestCase):
             desc="Cancel GitHub Device Flow polling",
         )
 
-        # 4. Visual Effect Studio + 3-way PSCT parse + real ocgcore.wasm Card Verifier
+        # 4. Visual Effect Studio + 3-way PSCT parse + real ocgcore.wasm Card Verifier + 2-Tab Custom Block Studio
         cdp.click_element(
             _find_button_by_text("Visual Effect Studio"),
             desc="Visual Effect Studio nav tab",
@@ -501,15 +550,26 @@ class RealPyodideWebsiteE2ETests(unittest.TestCase):
             desc="Real Pyodide parsed PSCT to Visual Blocks + Lua",
         )
         cdp.click_element(
-            _find_button_by_text("Verify in ocgcore"),
-            desc="Verify in ocgcore button",
+            "document.querySelector('button[aria-label=\"Verify in ocgcore\"]')",
+            desc="Test Card / Verify in ocgcore button",
         )
         cdp.wait_js(
-            "document.querySelector('.ve-verify-pill.is-pass') && "
-            "(document.querySelector('.ve-verify-pill')?.innerText || '').includes('ocgcore PASS')",
+            "Boolean(document.querySelector('.ve-verify-pill.is-pass')) && "
+            "((document.querySelector('.ve-verify-pill')?.innerText || '').trim() === 'Verified')",
             timeout=25.0,
-            desc="Real ocgcore.wasm Worker Verifier returned ocgcore PASS",
+            desc="Real ocgcore.wasm Worker Verifier returned plain-English Verified pill in Normal Mode",
         )
+
+        # Verify 2-Tab Custom Block Studio defaults to Visual Macro Block (No Lua Required)
+        cdp.click_element(_find_button_by_text("New Custom Block"), desc="New Custom Block button")
+        cbm_js = "document.querySelector('[aria-label=\"Create Custom Publishable Block\"]')"
+        cdp.wait_js(
+            f"Boolean({cbm_js}) && "
+            f"Array.from({cbm_js}.querySelectorAll('[role=\"tab\"]')).find(t => t.getAttribute('aria-selected') === 'true')?.innerText.includes('Visual Macro Block')",
+            desc="2-tab Custom Block Studio opened on Visual Macro Block tab",
+        )
+        cdp.click_element(_find_button_by_text("Cancel", root_js=cbm_js), desc="Close Custom Block Studio")
+        cdp.wait_js(f"!{cbm_js}", desc="Custom Block Studio closed")
 
         # 5. IndexedDB VFS Persistence across full browser reload
         _assert_zero_worker_rpc_errors(cdp)
@@ -539,23 +599,22 @@ class RealPyodideWebsiteE2ETests(unittest.TestCase):
         cdp.click_element(_find_button_by_text("+ New Deck"), desc="+ New Deck button")
         deck_modal_js = "document.querySelector('[aria-labelledby=\"new-deck-modal-title\"]')"
         cdp.wait_js(f"Boolean({deck_modal_js})", desc="Create New Deck modal open")
+        self.assertIsNone(
+            cdp.eval_js(f"{deck_modal_js}.querySelector('#new-deck-id-input')"),
+            "Normal Mode should auto-derive Deck ID instead of showing Safe Deck ID input",
+        )
         cdp.type_into(
             f"{deck_modal_js}.querySelector('#new-deck-name-input')",
             "Web Smoke Deck",
             desc="Deck display name",
-        )
-        cdp.type_into(
-            f"{deck_modal_js}.querySelector('#new-deck-id-input')",
-            "web_smoke_deck",
-            desc="Deck ID",
         )
         cdp.click_element(
             _find_button_by_text("Create Deck", root_js=deck_modal_js),
             desc="Create Deck submit",
         )
         cdp.wait_js(
-            f"!{deck_modal_js} && document.body.innerText.includes('web_smoke_deck.ydk')",
-            desc="web_smoke_deck active in Deck Builder",
+            f"!{deck_modal_js} && document.body.innerText.includes('Web Smoke Deck')",
+            desc="Web Smoke Deck active in Deck Builder",
         )
 
         search_input_js = "document.querySelector('input[aria-label=\"Search official and custom cards\"]')"
@@ -596,15 +655,15 @@ class RealPyodideWebsiteE2ETests(unittest.TestCase):
             desc="Navigated to Duel Arena",
         )
         cdp.wait_js(
-            "Array.from(document.querySelector('select[aria-label=\"Select Player 1 deck\"]')?.options || []).some(o => o.value === 'deck:web_smoke_deck')",
-            desc="web_smoke_deck option loaded",
+            "Array.from(document.querySelector('select[aria-label=\"Select Player 1 deck\"]')?.options || []).some(o => o.value === 'deck:web-smoke-deck')",
+            desc="web-smoke-deck option loaded",
         )
         cdp.eval_js(
             "(() => {"
             " for (const sel of [document.querySelector('select[aria-label=\"Select Player 1 deck\"]'), document.querySelector('select[aria-label=\"Select Player 2 deck\"]')]) {"
-            "   if (sel && sel.value !== 'deck:web_smoke_deck') {"
+            "   if (sel && sel.value !== 'deck:web-smoke-deck') {"
             "     const setter = Object.getOwnPropertyDescriptor(window.HTMLSelectElement.prototype, 'value').set;"
-            "     setter.call(sel, 'deck:web_smoke_deck');"
+            "     setter.call(sel, 'deck:web-smoke-deck');"
             "     sel.dispatchEvent(new Event('change', { bubbles: true }));"
             "   }"
             " }"
@@ -681,12 +740,12 @@ class RealPyodideWebsiteE2ETests(unittest.TestCase):
         )
         cdp.wait_js(
             "Boolean(document.querySelector('.duel-winner-banner')) && "
-            "Boolean(" + _find_button_by_text("Export Replay JSON") + ") && "
+            "Boolean(" + _find_button_by_text("Export Replay") + ") && "
             "Boolean(" + _find_button_by_text("Watch Replay") + ")",
             timeout=15.0,
             desc="Duel winner banner & Replay buttons shown",
         )
-        cdp.click_element(_find_button_by_text("Export Replay JSON"), desc="Export Replay JSON")
+        cdp.click_element(_find_button_by_text("Export Replay"), desc="Export Replay")
         cdp.click_element(_find_button_by_text("Watch Replay"), desc="Watch Replay")
         cdp.wait_js(
             "document.querySelector('button[role=\"tab\"][aria-selected=\"true\"]')?.innerText.includes('Replay Playback') && "
@@ -739,6 +798,25 @@ class RealPyodideWebsiteE2ETests(unittest.TestCase):
         )
         _assert_zero_worker_rpc_errors(cdp)
 
+        # 7b. Toggle Debug Mode ON in bottom-of-sidebar Settings -> verify Debug panels & Web-only separation -> toggle back OFF
+        cdp.click_element("document.querySelector('button[aria-label=\"Settings\"]')", desc="Settings nav button")
+        cdp.wait_js("Boolean(document.querySelector('#settings-debug-mode-toggle'))", desc="Settings page Debug Mode toggle")
+        cdp.click_element("document.querySelector('#settings-debug-mode-toggle')", desc="Enable Debug Mode")
+        cdp.wait_js(
+            "Boolean(document.querySelector('.nav-debug-pill')) && "
+            "Boolean(document.querySelector('.web-mode-bar')) && "
+            "Boolean(document.querySelector('button[title=\"Copy full compatibility hash\"]')) && "
+            "Boolean(document.querySelector('#settings-edge-proxy-url'))",
+            timeout=15.0,
+            desc="Debug Mode enabled sidebar indicator, Web Mode bar, Profile Compat, and Edge Proxy override",
+        )
+        cdp.click_element("document.querySelector('#settings-debug-mode-toggle')", desc="Disable Debug Mode")
+        cdp.wait_js(
+            "!document.querySelector('.nav-debug-pill') && !document.querySelector('.web-mode-bar')",
+            timeout=10.0,
+            desc="Debug Mode toggled back OFF cleanly",
+        )
+
         # 8. Subpath deep links (?subscribe= and ?room=)
         cdp.navigate(_web_url({"subscribe": "test-creator/demo-pack"}))
         _wait_for_real_web_mode_ready(cdp, timeout=90.0)
@@ -767,7 +845,7 @@ class RealPyodideWebsiteE2ETests(unittest.TestCase):
             "document.body.innerText.includes('Play & Host Room') && "
             f"(document.querySelector('#web-join-room-input')?.value || '') === {_js_str(demo_room)} && "
             "document.body.innerText.includes('Web Subpath Room') && "
-            "document.body.innerText.includes('Web Relay Ready')",
+            "document.body.innerText.includes('Browser Cross-Play Supported')",
             timeout=15.0,
             desc="Play & Host Room decoded subpath ?room= deep link cleanly",
         )

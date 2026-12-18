@@ -135,6 +135,7 @@ export type P2PTunnelMode = "auto" | "always" | "off";
 export interface StudioSettings {
   conflict_policy: ConflictPolicy;
   allow_vanilla_lan_override: boolean;
+  debug_mode?: boolean;
   auto_subscribe_followed_creators: string[];
   github_oauth_client_id: string;
   github_app_client_id: string;
@@ -142,6 +143,7 @@ export interface StudioSettings {
   p2p_relay_urls?: string[];
   edgeProxyUrl?: string;
   webRelayUrl?: string;
+  web_relay_url?: string;
   officialArtCdnTemplate?: string;
 }
 
@@ -165,6 +167,7 @@ export interface SettingsResponse {
 export interface SettingsPatch {
   conflict_policy?: ConflictPolicy;
   allow_vanilla_lan_override?: boolean;
+  debug_mode?: boolean;
   auto_subscribe_followed_creators?: string[];
   github_oauth_client_id?: string;
   github_app_client_id?: string;
@@ -172,6 +175,7 @@ export interface SettingsPatch {
   p2p_relay_urls?: string[] | string;
   edgeProxyUrl?: string;
   webRelayUrl?: string;
+  web_relay_url?: string;
   officialArtCdnTemplate?: string;
 }
 

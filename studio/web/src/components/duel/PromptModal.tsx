@@ -48,6 +48,7 @@ import {
   type CardInspectorData,
   type CardLookupFn,
 } from "./CardInspectorPanel";
+import { useDebugMode } from "../../context/DebugModeContext";
 
 const RACE_CHOICES: ReadonlyArray<{ bit: bigint; label: string }> = [
   { bit: 0x1n, label: "Warrior" },
@@ -155,6 +156,17 @@ export interface PromptModalProps {
   onSubmitResponse: (responseBytes: Uint8Array) => void;
 }
 
+const COMMON_COUNTER_NAMES: Record<number, string> = {
+  0x1: "Spell Counter",
+  0x1009: "Venom Counter",
+  0x100e: "A-Counter",
+  0x1015: "Ice Counter",
+  0x1019: "Fog Counter",
+  0x1021: "Guard Counter",
+  0x1024: "Bushido Counter",
+  0x1041: "Predator Counter",
+};
+
 export function PromptModal({
   prompt,
   playerName,
@@ -164,6 +176,7 @@ export function PromptModal({
   onInspectCard,
   onSubmitResponse,
 }: PromptModalProps) {
+  const { debugMode } = useDebugMode();
   const [selectedIndices, setSelectedIndices] = useState<number[]>([]);
   const [counterCounts, setCounterCounts] = useState<number[]>([]);
   const [sortOrder, setSortOrder] = useState<number[]>([]);
@@ -221,6 +234,21 @@ export function PromptModal({
     lastHint && lastHint.hintType === 3 && lastHint.data > 0n
       ? describeHintSelectMsg(lastHint.data)
       : null;
+
+  const formatCardLocation = (
+    controler: number,
+    location: number,
+    sequence?: number
+  ) => {
+    const loc = describeLocation(location);
+    if (debugMode) {
+      const slot = sequence !== undefined ? ` #${sequence + 1}` : "";
+      return `P${controler + 1} ${loc}${slot}`;
+    }
+    const actingPlayer = "player" in prompt ? prompt.player : 0;
+    const owner = controler === actingPlayer ? "Your" : "Opponent's";
+    return `${owner} ${loc}`;
+  };
 
   const inspectCode = (code: number) => {
     if (code <= 0) return;
@@ -346,7 +374,9 @@ export function PromptModal({
               Decision for <strong style={{ color: "var(--accent-amber)" }}>{playerName}</strong>
             </div>
           </div>
-          <span className="badge badge-cyan">{prompt.type.replace("MSG_", "")}</span>
+          {debugMode ? (
+            <span className="badge badge-cyan">{prompt.type.replace("MSG_", "")}</span>
+          ) : null}
         </div>
 
         {/* MSG_SELECT_YESNO */}
@@ -447,7 +477,9 @@ export function PromptModal({
                 <span>
                   {describeOcgDesc(optDesc, lookupCard)}
                 </span>
-                <span className="badge badge-amber">Option {idx + 1}</span>
+                {debugMode ? (
+                  <span className="badge badge-amber">Option {idx + 1}</span>
+                ) : null}
               </button>
             ))}
           </div>
@@ -505,7 +537,10 @@ export function PromptModal({
                 renderCardButton(
                   {
                     code: ch.code,
-                    locationLabel: `P${ch.location.controler + 1} ${describeLocation(ch.location.location)}`,
+                    locationLabel: formatCardLocation(
+                      ch.location.controler,
+                      ch.location.location
+                    ),
                     subtitle: describeOcgDesc(
                       ch.desc,
                       lookupCard,
@@ -547,7 +582,11 @@ export function PromptModal({
                   renderCardButton(
                     {
                       code: c.code,
-                      locationLabel: `P${c.location.controler + 1} ${describeLocation(c.location.location)} #${c.location.sequence + 1}`,
+                      locationLabel: formatCardLocation(
+                        c.location.controler,
+                        c.location.location,
+                        c.location.sequence
+                      ),
                     },
                     idx,
                     selectedIndices.includes(idx),
@@ -597,7 +636,7 @@ export function PromptModal({
                   renderCardButton(
                     {
                       code: c.code,
-                      locationLabel: `P${c.controler + 1} ${describeLocation(c.location)}`,
+                      locationLabel: formatCardLocation(c.controler, c.location),
                       subtitle: `${c.tributeValue} Tribute${c.tributeValue > 1 ? "s" : ""}`,
                     },
                     idx,
@@ -689,7 +728,10 @@ export function PromptModal({
                   renderCardButton(
                     {
                       code: c.code,
-                      locationLabel: `P${c.location.controler + 1} ${describeLocation(c.location.location)}`,
+                      locationLabel: formatCardLocation(
+                        c.location.controler,
+                        c.location.location
+                      ),
                       subtitle: formatSumParam(c.sumParam),
                     },
                     idx,
@@ -732,7 +774,10 @@ export function PromptModal({
                     renderCardButton(
                       {
                         code: c.code,
-                        locationLabel: `P${c.location.controler + 1} ${describeLocation(c.location.location)}`,
+                        locationLabel: formatCardLocation(
+                          c.location.controler,
+                          c.location.location
+                        ),
                       },
                       idx,
                       false,
@@ -753,7 +798,10 @@ export function PromptModal({
                     renderCardButton(
                       {
                         code: c.code,
-                        locationLabel: `P${c.location.controler + 1} ${describeLocation(c.location.location)}`,
+                        locationLabel: formatCardLocation(
+                          c.location.controler,
+                          c.location.location
+                        ),
                         subtitle: "Selected",
                       },
                       idx,
@@ -798,9 +846,21 @@ export function PromptModal({
           return (
             <div>
               <div style={{ fontSize: 12, color: "var(--text-secondary)", marginBottom: 10 }}>
-                Remove <strong>{prompt.count}</strong> counter(s) of type{" "}
-                <span className="mono">0x{prompt.counterType.toString(16)}</span> ({sum}/
-                {prompt.count} chosen).
+                {debugMode ? (
+                  <>
+                    Remove <strong>{prompt.count}</strong> counter(s) of type{" "}
+                    <span className="mono">0x{prompt.counterType.toString(16)}</span> ({sum}/
+                    {prompt.count} chosen).
+                  </>
+                ) : (
+                  <>
+                    Remove <strong>{prompt.count}</strong>{" "}
+                    {COMMON_COUNTER_NAMES[prompt.counterType]
+                      ? `${COMMON_COUNTER_NAMES[prompt.counterType]}(s)`
+                      : "counter(s)"}{" "}
+                    ({sum}/{prompt.count} chosen).
+                  </>
+                )}
               </div>
               <div className="duel-option-list">
                 {prompt.cards.map((c, idx) => {
@@ -973,7 +1033,7 @@ export function PromptModal({
                   className="input"
                   value={announceQuery}
                   onChange={(e) => setAnnounceQuery(e.target.value)}
-                  placeholder="Search card name or passcode..."
+                  placeholder={debugMode ? "Search card name or passcode..." : "Search card name..."}
                   aria-label="Search card to declare"
                 />
               </div>
@@ -988,37 +1048,44 @@ export function PromptModal({
               </button>
             </div>
 
-            <div className="inline-form">
-              <div className="input-grow">
-                <input
-                  type="text"
-                  className="input mono"
-                  value={announceCodeInput}
-                  onChange={(e) => setAnnounceCodeInput(e.target.value)}
-                  placeholder="Or enter exact passcode (e.g. 46986414)"
-                  aria-label="Card passcode to declare"
-                />
+            {debugMode ? (
+              <div className="inline-form">
+                <div className="input-grow">
+                  <input
+                    type="text"
+                    className="input mono"
+                    value={announceCodeInput}
+                    onChange={(e) => setAnnounceCodeInput(e.target.value)}
+                    placeholder="Or enter exact passcode (e.g. 46986414)"
+                    aria-label="Card passcode to declare"
+                  />
+                </div>
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  disabled={!Number.isFinite(Number(announceCodeInput)) || Number(announceCodeInput) <= 0}
+                  onClick={() =>
+                    onSubmitResponse(buildAnnounceCardResponse(Math.trunc(Number(announceCodeInput))))
+                  }
+                >
+                  Declare Code
+                </button>
               </div>
-              <button
-                type="button"
-                className="btn btn-primary"
-                disabled={!Number.isFinite(Number(announceCodeInput)) || Number(announceCodeInput) <= 0}
-                onClick={() =>
-                  onSubmitResponse(buildAnnounceCardResponse(Math.trunc(Number(announceCodeInput))))
-                }
-              >
-                Declare Code
-              </button>
-            </div>
+            ) : null}
 
             <div className="duel-prompt-list">
               {officialResults.map((item, idx) =>
                 renderCardButton(
-                  {
-                    code: item.passcode,
-                    locationLabel: `#${item.passcode}`,
-                    subtitle: "Official Card",
-                  },
+                  debugMode
+                    ? {
+                        code: item.passcode,
+                        locationLabel: `#${item.passcode}`,
+                        subtitle: "Official Card",
+                      }
+                    : {
+                        code: item.passcode,
+                        locationLabel: "Official Card",
+                      },
                   idx,
                   false,
                   () => onSubmitResponse(buildAnnounceCardResponse(item.passcode))
@@ -1026,11 +1093,16 @@ export function PromptModal({
               )}
               {filteredKnownCards.map((item, idx) =>
                 renderCardButton(
-                  {
-                    code: item.code,
-                    locationLabel: `#${item.code}`,
-                    subtitle: item.isCustom ? "Loaded Custom Card" : "Loaded Card",
-                  },
+                  debugMode
+                    ? {
+                        code: item.code,
+                        locationLabel: `#${item.code}`,
+                        subtitle: item.isCustom ? "Loaded Custom Card" : "Loaded Card",
+                      }
+                    : {
+                        code: item.code,
+                        locationLabel: item.isCustom ? "Loaded Custom Card" : "Loaded Card",
+                      },
                   officialResults.length + idx,
                   false,
                   () => onSubmitResponse(buildAnnounceCardResponse(item.code))

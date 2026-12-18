@@ -10,6 +10,15 @@ import {
   Trash2,
 } from "lucide-react";
 import { studioApi, type MechanicsDescriptor } from "../../api/client";
+import { FieldLabel } from "../../components/FieldLabel";
+import { useDebugMode } from "../../context/DebugModeContext";
+
+const CATEGORY_LABELS: Record<string, string> = {
+  monster_subtype: "Monster Subtype",
+  spell_sub_property: "Spell Sub-Property",
+  trap_sub_property: "Trap Sub-Property",
+  extra_deck_mechanic: "Extra Deck Mechanic",
+};
 
 export interface BlockRange {
   block_index?: number;
@@ -98,6 +107,7 @@ export function MechanicsEditor({
   onMechanicsSaved,
   onToast,
 }: MechanicsEditorProps) {
+  const { debugMode } = useDebugMode();
   const [draft, setDraft] = useState<MechanicsDescriptor>(() =>
     normalizeMechanics(mechanics, packKey)
   );
@@ -318,7 +328,9 @@ export function MechanicsEditor({
       value: info.value,
       summary:
         newRaceSummary.trim() ||
-        `Custom Monster Type (bit ${info.bit}, !system ${info.system_id} ${name}).`,
+        (debugMode
+          ? `Custom Monster Type (bit ${info.bit}, !system ${info.system_id} ${name}).`
+          : `Custom Monster Type: ${name}.`),
     };
     setDraft((prev) => ({
       ...prev,
@@ -499,13 +511,18 @@ export function MechanicsEditor({
                 <div style={{ flex: "1 1 320px" }}>
                   <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                     <strong>{String(item.name || "Unnamed")}</strong>
-                    {item.setcode ? (
+                    {debugMode && item.setcode ? (
                       <span className="badge badge-cyan mono">
                         {String(item.setcode)}
                       </span>
                     ) : null}
                     {item.category ? (
-                      <span className="badge">{String(item.category)}</span>
+                      <span className="badge">
+                        {debugMode
+                          ? String(item.category)
+                          : CATEGORY_LABELS[String(item.category)] ||
+                            String(item.category)}
+                      </span>
                     ) : null}
                     {item.label ? (
                       <span className="mono" style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>
@@ -548,7 +565,11 @@ export function MechanicsEditor({
           }}
         >
           <div className="field-group">
-            <label className="field-label">Type Name</label>
+            <FieldLabel
+              label="Type Name"
+              optional={false}
+              tooltip="Name of the custom card ability, subtype, or mechanic (e.g. Undying)."
+            />
             <input
               type="text"
               className="input"
@@ -558,7 +579,11 @@ export function MechanicsEditor({
             />
           </div>
           <div className="field-group">
-            <label className="field-label">Category</label>
+            <FieldLabel
+              label="Category"
+              optional={false}
+              tooltip="Which kind of card property this defines (Monster Subtype, Spell/Trap Sub-Property, or Extra Deck Mechanic)."
+            />
             <select
               className="select"
               value={newTypeCategory}
@@ -570,20 +595,28 @@ export function MechanicsEditor({
               <option value="extra_deck_mechanic">Extra Deck Mechanic</option>
             </select>
           </div>
+          {debugMode ? (
+            <div className="field-group">
+              <FieldLabel
+                label={`Setcode (Suggested: ${suggestedSetcode})`}
+                optional={true}
+                tooltip="Hexadecimal setcode value used to detect this custom type in scripts. Leave blank to auto-assign."
+              />
+              <input
+                type="text"
+                className="input mono"
+                value={newTypeSetcode}
+                onChange={(e) => setNewTypeSetcode(e.target.value)}
+                placeholder={suggestedSetcode}
+              />
+            </div>
+          ) : null}
           <div className="field-group">
-            <label className="field-label">
-              Setcode (Suggested: {suggestedSetcode})
-            </label>
-            <input
-              type="text"
-              className="input mono"
-              value={newTypeSetcode}
-              onChange={(e) => setNewTypeSetcode(e.target.value)}
-              placeholder={suggestedSetcode}
+            <FieldLabel
+              label="Card Box Label"
+              optional={true}
+              tooltip="Bracketed label displayed on card frames (defaults to [Type Name] if left blank)."
             />
-          </div>
-          <div className="field-group">
-            <label className="field-label">Card Box Label</label>
             <input
               type="text"
               className="input"
@@ -593,7 +626,11 @@ export function MechanicsEditor({
             />
           </div>
           <div className="field-group">
-            <label className="field-label">Helper Lua Module</label>
+            <FieldLabel
+              label="Helper Lua Module"
+              optional={true}
+              tooltip="Optional shared Lua library filename (e.g. pack_lib.lua) if this custom type uses shared script helpers. Leave blank for standard or rules-only types."
+            />
             <input
               type="text"
               className="input mono"
@@ -603,7 +640,11 @@ export function MechanicsEditor({
             />
           </div>
           <div className="field-group">
-            <label className="field-label">Register Call</label>
+            <FieldLabel
+              label="Register Call"
+              optional={true}
+              tooltip="Optional Lua setup function called by cards using this type (e.g. PACK.RegisterUndying(c)). Leave blank if no shared helper library is used."
+            />
             <input
               type="text"
               className="input mono"
@@ -613,7 +654,11 @@ export function MechanicsEditor({
             />
           </div>
           <div className="field-group" style={{ gridColumn: "1 / -1" }}>
-            <label className="field-label">Rules Summary</label>
+            <FieldLabel
+              label="Rules Summary"
+              optional={true}
+              tooltip="Plain-English explanation shown in the card's in-game Mechanics tab."
+            />
             <div className="inline-form">
               <input
                 type="text"
@@ -636,7 +681,7 @@ export function MechanicsEditor({
       </section>
 
       {/* 2. Custom Keywords (Off-Card Rules) & Generated strings.conf Preview */}
-      <div className="grid-2">
+      <div className={debugMode ? "grid-2" : undefined}>
         <section className="panel">
           <div className="panel-header">
             <h3 className="panel-title">
@@ -687,83 +732,115 @@ export function MechanicsEditor({
             }}
           >
             <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 8 }}>
-              <input
-                type="text"
-                className="input"
-                value={newKeywordName}
-                onChange={(e) => setNewKeywordName(e.target.value)}
-                placeholder="Keyword (e.g. Seal)"
-              />
-              <input
-                type="text"
-                className="input mono"
-                value={newKeywordHelper}
-                onChange={(e) => setNewKeywordHelper(e.target.value)}
-                placeholder="Helper .lua"
-              />
-              <input
-                type="text"
-                className="input mono"
-                value={newKeywordCall}
-                onChange={(e) => setNewKeywordCall(e.target.value)}
-                placeholder="Helper fn"
-              />
+              <div className="field-group">
+                <FieldLabel
+                  label="Keyword"
+                  optional={false}
+                  tooltip="Short keyword name used in your card effect text (e.g. Seal)."
+                />
+                <input
+                  type="text"
+                  className="input"
+                  value={newKeywordName}
+                  onChange={(e) => setNewKeywordName(e.target.value)}
+                  placeholder="Keyword (e.g. Seal)"
+                />
+              </div>
+              <div className="field-group">
+                <FieldLabel
+                  label="Helper .lua"
+                  optional={true}
+                  tooltip="Optional shared Lua helper file implementing this keyword's effect logic. Leave blank for reminder/rules-only keywords."
+                />
+                <input
+                  type="text"
+                  className="input mono"
+                  value={newKeywordHelper}
+                  onChange={(e) => setNewKeywordHelper(e.target.value)}
+                  placeholder="Helper .lua"
+                />
+              </div>
+              <div className="field-group">
+                <FieldLabel
+                  label="Helper fn"
+                  optional={true}
+                  tooltip="Optional Lua function name called by card scripts for this keyword. Leave blank if no shared helper function is used."
+                />
+                <input
+                  type="text"
+                  className="input mono"
+                  value={newKeywordCall}
+                  onChange={(e) => setNewKeywordCall(e.target.value)}
+                  placeholder="Helper fn"
+                />
+              </div>
             </div>
-            <div className="inline-form">
-              <input
-                type="text"
-                className="input input-grow"
-                value={newKeywordSummary}
-                onChange={(e) => setNewKeywordSummary(e.target.value)}
-                placeholder="Off-card rules text for this keyword..."
+            <div className="field-group">
+              <FieldLabel
+                label="Off-Card Rules Text"
+                optional={true}
+                tooltip="Rule explanation shown in the card's in-game Mechanics tab when a card references this keyword."
               />
-              <button
-                type="button"
-                className="btn btn-cyan btn-sm"
-                onClick={addKeyword}
-              >
-                <Plus size={13} />
-                <span>Add Keyword</span>
-              </button>
+              <div className="inline-form">
+                <input
+                  type="text"
+                  className="input input-grow"
+                  value={newKeywordSummary}
+                  onChange={(e) => setNewKeywordSummary(e.target.value)}
+                  placeholder="Off-card rules text for this keyword..."
+                />
+                <button
+                  type="button"
+                  className="btn btn-cyan btn-sm"
+                  onClick={addKeyword}
+                >
+                  <Plus size={13} />
+                  <span>Add Keyword</span>
+                </button>
+              </div>
             </div>
           </div>
         </section>
 
-        <section className="panel" style={{ marginTop: 0 }}>
-          <div className="panel-header">
-            <h3 className="panel-title">
-              <Cpu size={16} color="var(--accent-emerald)" />
-              <span>Generated strings.conf Preview</span>
-            </h3>
-          </div>
-          <p style={{ marginTop: 0, fontSize: 12, color: "var(--text-secondary)" }}>
-            Automatically compiled into your pack&apos;s <span className="mono">strings.conf</span> on
-            Build, Local Refresh, and GitHub Release.
-          </p>
-          <pre
-            className="mono"
-            style={{
-              margin: 0,
-              padding: 12,
-              borderRadius: "var(--radius-sm)",
-              background: "var(--bg-input)",
-              border: "1px solid var(--border-subtle)",
-              fontSize: 12,
-              color: "var(--accent-cyan)",
-              minHeight: 110,
-              overflowX: "auto",
-            }}
-          >
-            {stringsConfPreview.length > 0
-              ? `# EDOPro Custom Studio generated strings\n${stringsConfPreview.join("\n")}`
-              : "# No custom Monster Types, setcodes, or counters defined yet."}
-          </pre>
-        </section>
+        {debugMode ? (
+          <section className="panel" style={{ marginTop: 0 }}>
+            <div className="panel-header">
+              <h3 className="panel-title">
+                <Cpu size={16} color="var(--accent-emerald)" />
+                <span>Generated strings.conf Preview</span>
+              </h3>
+            </div>
+            <p style={{ marginTop: 0, fontSize: 12, color: "var(--text-secondary)" }}>
+              Automatically compiled into your pack&apos;s <span className="mono">strings.conf</span> on
+              Build, Local Refresh, and GitHub Release.
+            </p>
+            <pre
+              className="mono"
+              style={{
+                margin: 0,
+                padding: 12,
+                borderRadius: "var(--radius-sm)",
+                background: "var(--bg-input)",
+                border: "1px solid var(--border-subtle)",
+                fontSize: 12,
+                color: "var(--accent-cyan)",
+                minHeight: 110,
+                overflowX: "auto",
+              }}
+            >
+              {stringsConfPreview.length > 0
+                ? `# EDOPro Custom Studio generated strings\n${stringsConfPreview.join("\n")}`
+                : "# No custom Monster Types, setcodes, or counters defined yet."}
+            </pre>
+          </section>
+        ) : null}
       </div>
 
       <div style={{ marginTop: 4 }}>
         <h2 style={{ margin: "0 0 4px", fontSize: 15, fontWeight: 600 }}>
-          Pack Definitions (strings.conf &amp; Card Editor Identifiers)
+          {debugMode
+            ? "Pack Definitions (strings.conf & Card Editor Identifiers)"
+            : "Pack Definitions (Card Editor Identifiers)"}
         </h2>
         <p style={{ margin: 0, fontSize: 12.5, color: "var(--text-secondary)" }}>
           Standard Yu-Gi-Oh!/EDOPro identifiers used by cards and filters — these do
@@ -777,12 +854,18 @@ export function MechanicsEditor({
         <div className="panel-header">
           <h3 className="panel-title">
             <Cpu size={16} color="var(--accent-cyan)" />
-            <span>Custom Monster Types (Bit ≥ 30)</span>
+            <span>
+              {debugMode
+                ? "Custom Monster Types (Bit ≥ 30)"
+                : "Custom Monster Types"}
+            </span>
             <span className="badge">{draft.custom_races.length}</span>
           </h3>
-          <span className="badge badge-cyan mono">
-            Next Auto Bit: {suggestedRaceBit} · !system {2500 + (suggestedRaceBit - 30)}
-          </span>
+          {debugMode ? (
+            <span className="badge badge-cyan mono">
+              Next Auto Bit: {suggestedRaceBit} · !system {2500 + (suggestedRaceBit - 30)}
+            </span>
+          ) : null}
         </div>
 
         {draft.custom_races.length > 0 ? (
@@ -796,12 +879,16 @@ export function MechanicsEditor({
                   <div style={{ flex: "1 1 320px" }}>
                     <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                       <strong>{String(item.name || "Custom Monster Type")}</strong>
-                      <span className="badge badge-cyan mono">Bit {bit}</span>
-                      <span className="badge badge-emerald mono">
-                        !system {sysId}
-                      </span>
-                      {item.hex ? (
-                        <span className="badge mono">{String(item.hex)}</span>
+                      {debugMode ? (
+                        <>
+                          <span className="badge badge-cyan mono">Bit {bit}</span>
+                          <span className="badge badge-emerald mono">
+                            !system {sysId}
+                          </span>
+                          {item.hex ? (
+                            <span className="badge mono">{String(item.hex)}</span>
+                          ) : null}
+                        </>
                       ) : null}
                     </div>
                     {item.summary ? (
@@ -835,7 +922,11 @@ export function MechanicsEditor({
           }}
         >
           <div className="field-group">
-            <label className="field-label">Monster Type Name</label>
+            <FieldLabel
+              label="Monster Type Name"
+              optional={false}
+              tooltip="Custom Monster Type name selectable in the Card Editor (e.g. Celestial)."
+            />
             <input
               type="text"
               className="input"
@@ -844,37 +935,55 @@ export function MechanicsEditor({
               placeholder="e.g. Celestial"
             />
           </div>
-          <div className="field-group">
-            <label className="field-label">
-              Monster Type Bit (30–52, auto {suggestedRaceBit})
-            </label>
-            <input
-              type="number"
-              min={30}
-              max={52}
-              className="input mono"
-              value={newRaceBit}
-              onChange={(e) => setNewRaceBit(e.target.value)}
-              placeholder={String(suggestedRaceBit)}
-            />
-          </div>
-          <div className="field-group">
-            <label className="field-label">Allocated !system ID &amp; Hex</label>
-            <div className="code-box" style={{ padding: "7px 10px" }}>
-              <span>
-                !system {racePreview.system_id} · {racePreview.hex}
-              </span>
-            </div>
-          </div>
+          {debugMode ? (
+            <>
+              <div className="field-group">
+                <FieldLabel
+                  label={`Monster Type Bit (30–52, auto ${suggestedRaceBit})`}
+                  optional={true}
+                  tooltip="Bit position (30–52) in the 64-bit race bitmask. Leave blank to auto-allocate."
+                />
+                <input
+                  type="number"
+                  min={30}
+                  max={52}
+                  className="input mono"
+                  value={newRaceBit}
+                  onChange={(e) => setNewRaceBit(e.target.value)}
+                  placeholder={String(suggestedRaceBit)}
+                />
+              </div>
+              <div className="field-group">
+                <FieldLabel
+                  label="Allocated !system ID & Hex"
+                  optional={false}
+                  tooltip="Automatically calculated strings.conf !system ID and bitmask hex value."
+                />
+                <div className="code-box" style={{ padding: "7px 10px" }}>
+                  <span>
+                    !system {racePreview.system_id} · {racePreview.hex}
+                  </span>
+                </div>
+              </div>
+            </>
+          ) : null}
           <div className="field-group" style={{ gridColumn: "1 / -1" }}>
-            <label className="field-label">Note (optional)</label>
+            <FieldLabel
+              label="Note"
+              optional={true}
+              tooltip="Optional note describing this custom Monster Type."
+            />
             <div className="inline-form">
               <input
                 type="text"
                 className="input input-grow"
                 value={newRaceSummary}
                 onChange={(e) => setNewRaceSummary(e.target.value)}
-                placeholder={`Custom Monster Type (bit ${racePreview.bit}, !system ${racePreview.system_id})`}
+                placeholder={
+                  debugMode
+                    ? `Custom Monster Type (bit ${racePreview.bit}, !system ${racePreview.system_id})`
+                    : "Optional note for this custom Monster Type..."
+                }
               />
               <button
                 type="button"
@@ -899,7 +1008,7 @@ export function MechanicsEditor({
               <span>Archetypes &amp; Setcodes</span>
               <span className="badge">{draft.custom_setcodes.length}</span>
             </h3>
-            {setcodeBlock ? (
+            {debugMode && setcodeBlock ? (
               <span className="badge mono">
                 Block {toHex4(setcodeBlock.start)}..{toHex4(setcodeBlock.end)}
               </span>
@@ -913,9 +1022,11 @@ export function MechanicsEditor({
                   <div>
                     <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
                       <strong>{String(item.name || "")}</strong>
-                      <span className="badge badge-amber mono">
-                        {String(item.setcode || toHex4(Number(item.value || 0)))}
-                      </span>
+                      {debugMode ? (
+                        <span className="badge badge-amber mono">
+                          {String(item.setcode || toHex4(Number(item.value || 0)))}
+                        </span>
+                      ) : null}
                     </div>
                     {item.summary ? (
                       <div style={{ fontSize: 11.5, color: "var(--text-secondary)", marginTop: 3 }}>
@@ -946,9 +1057,19 @@ export function MechanicsEditor({
               border: "1px solid var(--border-subtle)",
             }}
           >
-            <div style={{ display: "grid", gridTemplateColumns: "1fr 120px", gap: 8 }}>
+            <div
+              style={{
+                display: "grid",
+                gridTemplateColumns: debugMode ? "1fr 120px" : "1fr",
+                gap: 8,
+              }}
+            >
               <div className="field-group">
-                <label className="field-label">Archetype / Setcode Name</label>
+                <FieldLabel
+                  label="Archetype / Setcode Name"
+                  optional={false}
+                  tooltip="Archetype name cards can belong to and reference in effects (e.g. Apocalyptic)."
+                />
                 <input
                   type="text"
                   className="input"
@@ -957,33 +1078,46 @@ export function MechanicsEditor({
                   placeholder="e.g. Apocalyptic"
                 />
               </div>
-              <div className="field-group">
-                <label className="field-label">Hex ({suggestedSetcode})</label>
+              {debugMode ? (
+                <div className="field-group">
+                  <FieldLabel
+                    label={`Hex (${suggestedSetcode})`}
+                    optional={true}
+                    tooltip="Optional hexadecimal setcode ID within your reserved block. Leave blank to auto-assign."
+                  />
+                  <input
+                    type="text"
+                    className="input mono"
+                    value={newSetcodeHex}
+                    onChange={(e) => setNewSetcodeHex(e.target.value)}
+                    placeholder={suggestedSetcode}
+                  />
+                </div>
+              ) : null}
+            </div>
+            <div className="field-group">
+              <FieldLabel
+                label="Archetype Note"
+                optional={true}
+                tooltip="Optional note describing this archetype."
+              />
+              <div className="inline-form">
                 <input
                   type="text"
-                  className="input mono"
-                  value={newSetcodeHex}
-                  onChange={(e) => setNewSetcodeHex(e.target.value)}
-                  placeholder={suggestedSetcode}
+                  className="input input-grow"
+                  value={newSetcodeSummary}
+                  onChange={(e) => setNewSetcodeSummary(e.target.value)}
+                  placeholder="Optional archetype note..."
                 />
+                <button
+                  type="button"
+                  className="btn btn-cyan btn-sm"
+                  onClick={addCustomSetcode}
+                >
+                  <Plus size={13} />
+                  <span>Add Setcode</span>
+                </button>
               </div>
-            </div>
-            <div className="inline-form">
-              <input
-                type="text"
-                className="input input-grow"
-                value={newSetcodeSummary}
-                onChange={(e) => setNewSetcodeSummary(e.target.value)}
-                placeholder="Optional archetype note..."
-              />
-              <button
-                type="button"
-                className="btn btn-cyan btn-sm"
-                onClick={addCustomSetcode}
-              >
-                <Plus size={13} />
-                <span>Add Setcode</span>
-              </button>
             </div>
           </div>
         </section>
@@ -996,7 +1130,7 @@ export function MechanicsEditor({
               <span>Custom Counters</span>
               <span className="badge">{draft.custom_counters.length}</span>
             </h3>
-            {counterBlock ? (
+            {debugMode && counterBlock ? (
               <span className="badge mono">
                 Block {toHex4(counterBlock.start)}..{toHex4(counterBlock.end)}
               </span>
@@ -1010,9 +1144,11 @@ export function MechanicsEditor({
                   <div>
                     <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
                       <strong>{String(item.name || "")}</strong>
-                      <span className="badge badge-emerald mono">
-                        {String(item.counter || item.hex || toHex4(Number(item.value || 0)))}
-                      </span>
+                      {debugMode ? (
+                        <span className="badge badge-emerald mono">
+                          {String(item.counter || item.hex || toHex4(Number(item.value || 0)))}
+                        </span>
+                      ) : null}
                     </div>
                     {item.summary ? (
                       <div style={{ fontSize: 11.5, color: "var(--text-secondary)", marginTop: 3 }}>
@@ -1043,9 +1179,19 @@ export function MechanicsEditor({
               border: "1px solid var(--border-subtle)",
             }}
           >
-            <div style={{ display: "grid", gridTemplateColumns: "1fr 120px", gap: 8 }}>
+            <div
+              style={{
+                display: "grid",
+                gridTemplateColumns: debugMode ? "1fr 120px" : "1fr",
+                gap: 8,
+              }}
+            >
               <div className="field-group">
-                <label className="field-label">Counter Name</label>
+                <FieldLabel
+                  label="Counter Name"
+                  optional={false}
+                  tooltip="Display name for a custom card counter (e.g. Plague Counter)."
+                />
                 <input
                   type="text"
                   className="input"
@@ -1054,33 +1200,46 @@ export function MechanicsEditor({
                   placeholder="e.g. Plague Counter"
                 />
               </div>
-              <div className="field-group">
-                <label className="field-label">Hex ({suggestedCounter})</label>
+              {debugMode ? (
+                <div className="field-group">
+                  <FieldLabel
+                    label={`Hex (${suggestedCounter})`}
+                    optional={true}
+                    tooltip="Optional hexadecimal counter ID within your reserved block. Leave blank to auto-assign."
+                  />
+                  <input
+                    type="text"
+                    className="input mono"
+                    value={newCounterHex}
+                    onChange={(e) => setNewCounterHex(e.target.value)}
+                    placeholder={suggestedCounter}
+                  />
+                </div>
+              ) : null}
+            </div>
+            <div className="field-group">
+              <FieldLabel
+                label="Counter Note"
+                optional={true}
+                tooltip="Optional note describing this custom counter."
+              />
+              <div className="inline-form">
                 <input
                   type="text"
-                  className="input mono"
-                  value={newCounterHex}
-                  onChange={(e) => setNewCounterHex(e.target.value)}
-                  placeholder={suggestedCounter}
+                  className="input input-grow"
+                  value={newCounterSummary}
+                  onChange={(e) => setNewCounterSummary(e.target.value)}
+                  placeholder="Optional counter note..."
                 />
+                <button
+                  type="button"
+                  className="btn btn-cyan btn-sm"
+                  onClick={addCustomCounter}
+                >
+                  <Plus size={13} />
+                  <span>Add Counter</span>
+                </button>
               </div>
-            </div>
-            <div className="inline-form">
-              <input
-                type="text"
-                className="input input-grow"
-                value={newCounterSummary}
-                onChange={(e) => setNewCounterSummary(e.target.value)}
-                placeholder="Optional counter note..."
-              />
-              <button
-                type="button"
-                className="btn btn-cyan btn-sm"
-                onClick={addCustomCounter}
-              >
-                <Plus size={13} />
-                <span>Add Counter</span>
-              </button>
             </div>
           </div>
         </section>

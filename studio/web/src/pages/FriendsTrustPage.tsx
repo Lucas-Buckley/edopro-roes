@@ -21,7 +21,9 @@ import {
   type VaultInviteResponse,
 } from "../api/client";
 import { createArtErrorHandler, useArtUrl } from "../api/useArtUrl";
+import { FieldLabel } from "../components/FieldLabel";
 import type { ToastKind } from "../components/ToastBanner";
+import { useDebugMode } from "../context/DebugModeContext";
 
 function FriendPackArtThumb({
   packKey,
@@ -69,6 +71,7 @@ export function FriendsTrustPage({
 }: FriendsTrustPageProps) {
   const webMode = isWebMode();
   const capabilities = getStudioCapabilities();
+  const { debugMode } = useDebugMode();
 
   // Friend form state
   const [friendId, setFriendId] = useState("");
@@ -189,7 +192,9 @@ export function FriendsTrustPage({
       notify(
         "success",
         `Subscribed to ${res.pack_key || fid}`,
-        `TOFU: ${res.tofu_status || "verified"}`
+        debugMode
+          ? `TOFU: ${res.tofu_status || "verified"}`
+          : "Pack added to your profile."
       );
     } catch (err) {
       notify(
@@ -206,7 +211,10 @@ export function FriendsTrustPage({
     e.preventDefault();
     const target = importPathOrUrl.trim();
     if (!target) {
-      notify("warning", "Enter a JSON path or URL");
+      notify(
+        "warning",
+        webMode ? "Enter an HTTPS URL" : "Enter a JSON path or URL"
+      );
       return;
     }
     if (webMode && !/^https?:\/\//i.test(target)) {
@@ -318,6 +326,42 @@ export function FriendsTrustPage({
     }
   };
 
+  const handleExportFriends = () => {
+    const friendsMap = status?.friends || {};
+    const count = Object.keys(friendsMap).length;
+    if (count === 0) {
+      notify(
+        "info",
+        "No friends to export",
+        "Add at least one friend before exporting your friends list."
+      );
+      return;
+    }
+    try {
+      const payload = JSON.stringify({ friends: friendsMap }, null, 2);
+      const blob = new Blob([payload], { type: "application/json" });
+      const blobUrl = URL.createObjectURL(blob);
+      const anchor = document.createElement("a");
+      anchor.href = blobUrl;
+      anchor.download = "friends.json";
+      document.body.appendChild(anchor);
+      anchor.click();
+      anchor.remove();
+      window.setTimeout(() => URL.revokeObjectURL(blobUrl), 1000);
+      notify(
+        "success",
+        "Exported friends list",
+        `Downloaded ${count} friend${count === 1 ? "" : "s"} to friends.json.`
+      );
+    } catch (err) {
+      notify(
+        "error",
+        "Export failed",
+        err instanceof Error ? err.message : "Could not export friends list"
+      );
+    }
+  };
+
   const handleImportVault = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!vaultCode.trim()) {
@@ -332,7 +376,7 @@ export function FriendsTrustPage({
     try {
       const res = await studioApi.importVaultInvite(
         vaultCode.trim(),
-        vaultPackOverride.trim() || undefined
+        debugMode ? vaultPackOverride.trim() || undefined : undefined
       );
       setLastVaultResult(res);
       setVaultCode("");
@@ -340,8 +384,10 @@ export function FriendsTrustPage({
       await onRefresh();
       notify(
         "success",
-        `Vault unlocked for ${res.pack_key}`,
-        `${res.owner}/${res.vault_repo}`
+        debugMode
+          ? `Vault unlocked for ${res.pack_key}`
+          : `Unlocked private card art for ${res.pack_key}`,
+        debugMode ? `${res.owner}/${res.vault_repo}` : undefined
       );
     } catch (err) {
       notify(
@@ -414,7 +460,7 @@ export function FriendsTrustPage({
             custom cards in matches.
           </p>
         </div>
-        {webMode ? (
+        {debugMode && webMode ? (
           <div className="header-actions">
             <span className="badge badge-cyan">
               <Database size={13} />
@@ -429,6 +475,18 @@ export function FriendsTrustPage({
         ) : null}
       </header>
 
+      <div className="callout callout-cyan" style={{ marginBottom: 16 }}>
+        <Users size={16} style={{ flexShrink: 0, marginTop: 2 }} />
+        <div>
+          <strong>What adding a Friend does:</strong> Saving a friend bookmarks
+          their GitHub handle or pack list so you can browse and subscribe to
+          their custom packs in one click and share or back up your friends list.
+          Adding someone as a friend does <em>not</em> automatically run their
+          unknown cards in online rooms unless you also trust them as an
+          opponent below or subscribe to their pack.
+        </div>
+      </div>
+
       <div className="grid-2" style={{ alignItems: "start" }}>
         {/* Left Column: Friend Aliases Book */}
         <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
@@ -438,15 +496,30 @@ export function FriendsTrustPage({
                 <UserPlus size={16} color="var(--accent-amber)" />
                 <span>Friend Aliases Book</span>
               </h2>
-              <span className="badge">{friendsList.length} saved</span>
+              <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                <span className="badge">{friendsList.length} saved</span>
+                <button
+                  type="button"
+                  className="btn btn-sm btn-ghost"
+                  onClick={handleExportFriends}
+                  disabled={friendsList.length === 0}
+                  title="Download your saved friends list as friends.json"
+                >
+                  <Download size={13} />
+                  <span>Export Friends List</span>
+                </button>
+              </div>
             </div>
 
             <form onSubmit={handleAddFriend} style={{ marginBottom: 16 }}>
               <div className="grid-2" style={{ gap: 10 }}>
                 <div className="field-group">
-                  <label className="field-label" htmlFor="friend-id-input">
-                    Friend Alias
-                  </label>
+                  <FieldLabel
+                    htmlFor="friend-id-input"
+                    label="Friend Alias"
+                    optional={false}
+                    tooltip="Short nickname you use to recognize this friend in your list (e.g. alex)."
+                  />
                   <input
                     id="friend-id-input"
                     type="text"
@@ -457,9 +530,12 @@ export function FriendsTrustPage({
                   />
                 </div>
                 <div className="field-group">
-                  <label className="field-label" htmlFor="friend-source-input">
-                    Pack Source (Handle / Repo / URL)
-                  </label>
+                  <FieldLabel
+                    htmlFor="friend-source-input"
+                    label="Pack Source"
+                    optional={false}
+                    tooltip="Your friend's GitHub handle, owner/repo, or pack release URL."
+                  />
                   <input
                     id="friend-source-input"
                     type="text"
@@ -470,9 +546,12 @@ export function FriendsTrustPage({
                   />
                 </div>
                 <div className="field-group">
-                  <label className="field-label" htmlFor="friend-pic-input">
-                    Custom Art URL (optional)
-                  </label>
+                  <FieldLabel
+                    htmlFor="friend-pic-input"
+                    label="Custom Art URL"
+                    optional
+                    tooltip="Optional card artwork base URL if your friend hosts artwork separately from their pack repository."
+                  />
                   <input
                     id="friend-pic-input"
                     type="text"
@@ -483,9 +562,12 @@ export function FriendsTrustPage({
                   />
                 </div>
                 <div className="field-group">
-                  <label className="field-label" htmlFor="friend-note-input">
-                    Note (optional)
-                  </label>
+                  <FieldLabel
+                    htmlFor="friend-note-input"
+                    label="Note"
+                    optional
+                    tooltip="Personal note about this friend or playgroup."
+                  />
                   <input
                     id="friend-note-input"
                     type="text"
@@ -593,11 +675,20 @@ export function FriendsTrustPage({
                 borderTop: "1px solid var(--border-subtle)",
               }}
             >
-              <label className="field-label" htmlFor="import-friends-input">
-                {webMode
-                  ? "Import Friends List (HTTPS URL or JSON file)"
-                  : "Import Friends List (JSON file path or URL)"}
-              </label>
+              <FieldLabel
+                htmlFor="import-friends-input"
+                label={
+                  webMode
+                    ? "Import Friends List (HTTPS URL)"
+                    : "Import Friends List (JSON file path or URL)"
+                }
+                optional
+                tooltip={
+                  webMode
+                    ? "Paste an HTTPS URL to a shared friends.json file, or upload a file below."
+                    : "Paste an HTTPS URL or local file path to a friends.json file to import multiple friends."
+                }
+              />
               <div className="inline-form" style={{ marginTop: 6 }}>
                 <div className="input-grow">
                   <input
@@ -623,19 +714,19 @@ export function FriendsTrustPage({
                 </button>
               </div>
               {webMode ? (
-                <div style={{ marginTop: 8 }}>
-                  <label
-                    className="field-label"
+                <div style={{ marginTop: 10 }}>
+                  <FieldLabel
                     htmlFor="import-friends-file-input"
-                    style={{ display: "block", marginBottom: 4 }}
-                  >
-                    Or upload local friends.json
-                  </label>
+                    label="Or upload local friends.json"
+                    optional
+                    tooltip="Select a friends.json file exported from Studio to merge into your friends list."
+                  />
                   <input
                     id="import-friends-file-input"
                     type="file"
                     accept=".json,application/json"
                     className="input"
+                    style={{ marginTop: 4 }}
                     disabled={importingFriends}
                     onChange={(e) => {
                       const file = e.target.files?.[0] ?? null;
@@ -670,9 +761,12 @@ export function FriendsTrustPage({
 
             <form onSubmit={handleImportVault}>
               <div className="field-group" style={{ marginBottom: 10 }}>
-                <label className="field-label" htmlFor="vault-invite-input">
-                  Vault Invite Code
-                </label>
+                <FieldLabel
+                  htmlFor="vault-invite-input"
+                  label="Vault Invite Code"
+                  optional={false}
+                  tooltip="Paste an EDOPRO-VAULT-... invite code from a creator to unlock private card art."
+                />
                 <input
                   id="vault-invite-input"
                   type="text"
@@ -682,37 +776,73 @@ export function FriendsTrustPage({
                   placeholder="EDOPRO-VAULT-..."
                 />
               </div>
-              <div className="inline-form">
-                <div className="input-grow">
-                  <input
-                    type="text"
-                    className="input"
-                    value={vaultPackOverride}
-                    onChange={(e) => setVaultPackOverride(e.target.value)}
-                    placeholder="Pack key override (optional, e.g. creator/pack)"
-                  />
+              {debugMode ? (
+                <div className="inline-form">
+                  <div className="input-grow">
+                    <FieldLabel
+                      htmlFor="vault-pack-override-input"
+                      label="Pack Key Override"
+                      optional
+                      tooltip="Optional creator/pack slug override if the vault invite targets a renamed pack."
+                    />
+                    <input
+                      id="vault-pack-override-input"
+                      type="text"
+                      className="input"
+                      style={{ marginTop: 4 }}
+                      value={vaultPackOverride}
+                      onChange={(e) => setVaultPackOverride(e.target.value)}
+                      placeholder="e.g. creator/pack"
+                    />
+                  </div>
+                  <button
+                    type="submit"
+                    className="btn btn-primary btn-sm"
+                    style={{ alignSelf: "flex-end" }}
+                    disabled={importingVault}
+                  >
+                    <KeyRound size={14} />
+                    <span>{importingVault ? "Importing..." : "Unlock Vault"}</span>
+                  </button>
                 </div>
-                <button
-                  type="submit"
-                  className="btn btn-primary btn-sm"
-                  disabled={importingVault}
-                >
-                  <KeyRound size={14} />
-                  <span>{importingVault ? "Importing..." : "Unlock Vault"}</span>
-                </button>
-              </div>
+              ) : (
+                <div style={{ display: "flex", justifyContent: "flex-end" }}>
+                  <button
+                    type="submit"
+                    className="btn btn-primary btn-sm"
+                    disabled={importingVault}
+                  >
+                    <KeyRound size={14} />
+                    <span>{importingVault ? "Importing..." : "Unlock Vault"}</span>
+                  </button>
+                </div>
+              )}
             </form>
 
             {lastVaultResult ? (
               <div className="callout callout-emerald" style={{ marginTop: 12 }}>
                 <ShieldCheck size={15} style={{ flexShrink: 0, marginTop: 2 }} />
                 <div>
-                  Unlocked{" "}
-                  <strong className="mono">{lastVaultResult.pack_key}</strong> →{" "}
-                  <span className="mono">
-                    {lastVaultResult.owner}/{lastVaultResult.vault_repo}
-                  </span>{" "}
-                  ({lastVaultResult.has_token ? "read token included" : "public/CLI auth"})
+                  {debugMode ? (
+                    <>
+                      Unlocked{" "}
+                      <strong className="mono">{lastVaultResult.pack_key}</strong>{" "}
+                      →{" "}
+                      <span className="mono">
+                        {lastVaultResult.owner}/{lastVaultResult.vault_repo}
+                      </span>{" "}
+                      (
+                      {lastVaultResult.has_token
+                        ? "read token included"
+                        : "public/CLI auth"}
+                      )
+                    </>
+                  ) : (
+                    <>
+                      Unlocked private card art for{" "}
+                      <strong>{lastVaultResult.pack_key}</strong>
+                    </>
+                  )}
                 </div>
               </div>
             ) : null}
@@ -760,9 +890,12 @@ export function FriendsTrustPage({
             <form onSubmit={handleAddTrusted} style={{ marginBottom: 14 }}>
               <div className="grid-2" style={{ gap: 10 }}>
                 <div className="field-group">
-                  <label className="field-label" htmlFor="trust-cid-input">
-                    Opponent Creator ID
-                  </label>
+                  <FieldLabel
+                    htmlFor="trust-cid-input"
+                    label="Opponent Creator ID"
+                    optional={false}
+                    tooltip="Creator ID of an opponent whose temporary custom cards can load automatically when joining their room."
+                  />
                   <input
                     id="trust-cid-input"
                     type="text"
@@ -773,9 +906,12 @@ export function FriendsTrustPage({
                   />
                 </div>
                 <div className="field-group">
-                  <label className="field-label" htmlFor="trust-name-input">
-                    Display Name (optional)
-                  </label>
+                  <FieldLabel
+                    htmlFor="trust-name-input"
+                    label="Display Name"
+                    optional
+                    tooltip="Friendly name displayed for this opponent in your trusted list."
+                  />
                   <input
                     id="trust-name-input"
                     type="text"
@@ -788,17 +924,26 @@ export function FriendsTrustPage({
               </div>
               <div className="inline-form" style={{ marginTop: 10 }}>
                 <div className="input-grow">
+                  <FieldLabel
+                    htmlFor="trust-note-input"
+                    label="Note"
+                    optional
+                    tooltip="Optional note reminding you why you trust this opponent (e.g. Playtest partner)."
+                  />
                   <input
+                    id="trust-note-input"
                     type="text"
                     className="input"
+                    style={{ marginTop: 4 }}
                     value={trustedNote}
                     onChange={(e) => setTrustedNote(e.target.value)}
-                    placeholder="Optional note (e.g. Playtest partner)"
+                    placeholder="e.g. Playtest partner"
                   />
                 </div>
                 <button
                   type="submit"
                   className="btn btn-cyan btn-sm"
+                  style={{ alignSelf: "flex-end" }}
                   disabled={addingTrusted}
                 >
                   <UserCheck size={14} />
@@ -824,7 +969,9 @@ export function FriendsTrustPage({
                         <span style={{ fontWeight: 600 }}>
                           {entry.display_name || cid}
                         </span>
-                        <span className="badge badge-emerald mono">{cid}</span>
+                        {debugMode ? (
+                          <span className="badge badge-emerald mono">{cid}</span>
+                        ) : null}
                       </div>
                       {entry.note ? (
                         <div style={{ fontSize: 12, color: "var(--text-secondary)", marginTop: 3 }}>

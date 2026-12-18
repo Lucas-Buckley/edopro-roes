@@ -216,7 +216,8 @@ class WebRuntimeParityTests(unittest.TestCase):
             self.assertEqual(w_settings["json"]["settings"], h_settings["settings"])
             self.assertEqual(Path(w_settings["json"]["profile"]), Path(web_tmp).resolve())
 
-            patch_payload = {"allow_vanilla_lan_override": True}
+            self.assertFalse(w_settings["json"]["settings"]["debug_mode"])
+            patch_payload = {"allow_vanilla_lan_override": True, "debug_mode": True}
             ps_status, _, ps_raw = _http_call(
                 server.port,
                 "PATCH",
@@ -234,6 +235,14 @@ class WebRuntimeParityTests(unittest.TestCase):
                 json.loads(ps_raw.decode("utf-8"))["settings"],
             )
             self.assertTrue(w_patch["json"]["settings"]["allow_vanilla_lan_override"])
+            self.assertTrue(w_patch["json"]["settings"]["debug_mode"])
+
+            # Verify debug_mode persists on subsequent GET and resets cleanly
+            self.assertTrue(runtime.dispatch_api_request("GET", "/api/settings")["json"]["settings"]["debug_mode"])
+            w_off = runtime.dispatch_api_request(
+                "PATCH", "/api/settings", body=json.dumps({"debug_mode": False})
+            )
+            self.assertFalse(w_off["json"]["settings"]["debug_mode"])
 
             # /api/packs
             pk_status, _, pk_raw = _http_call(server.port, "GET", "/api/packs")

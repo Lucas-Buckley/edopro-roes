@@ -40,6 +40,8 @@ import {
   type StudioStatus,
 } from "../api/client";
 import type { ToastKind } from "../components/ToastBanner";
+import { FieldLabel } from "../components/FieldLabel";
+import { useDebugMode } from "../context/DebugModeContext";
 import {
   ERRMSG_DECKERROR,
   ERRMSG_JOINERROR,
@@ -759,6 +761,7 @@ export function PlayRoomPage({
   onEnterDuel,
 }: PlayRoomPageProps) {
   const webMode = isWebMode();
+  const { debugMode } = useDebugMode();
 
   // ============================================================================
   // Desktop Mode State
@@ -1113,7 +1116,13 @@ export function PlayRoomPage({
       await studioApi.stopRoom();
       onRoomActiveChange(false);
       await loadRoomAndDiscovery(Number.parseInt(portInput, 10) || 7911);
-      notify("info", "Room stopped", "UPnP port mapping and tunnels closed.");
+      notify(
+        "info",
+        "Room stopped",
+        debugMode
+          ? "UPnP port mapping and tunnels closed."
+          : "Your hosted room is now closed."
+      );
     } catch (err) {
       notify(
         "error",
@@ -1342,7 +1351,9 @@ export function PlayRoomPage({
       notify(
         "success",
         "Cross-Play Bridge Connected!",
-        `Launch EDOPro and connect to ${res.listen} (loopback TCP).`
+        debugMode
+          ? `Launch EDOPro and connect to ${res.listen} (loopback TCP).`
+          : `Launch EDOPro and connect to ${res.listen}.`
       );
     } catch (err) {
       notify(
@@ -2205,8 +2216,10 @@ export function PlayRoomPage({
     if (!parsed.webSocketUrl) {
       notify(
         "warning",
-        "Room lacks Cross-Play Relay",
-        "This room code only contains a Desktop LAN/P2P address. Ask the host to enable 'Website Cross-Play Relay' when hosting."
+        debugMode ? "Room lacks Cross-Play Relay" : "Desktop App Required",
+        debugMode
+          ? "This room code only contains a Desktop LAN/P2P address. Ask the host to enable 'Website Cross-Play Relay' when hosting."
+          : "This room only supports the Desktop app. Ask the host to enable browser cross-play when hosting."
       );
       return;
     }
@@ -2423,6 +2436,14 @@ export function PlayRoomPage({
   const allLobbyPlayersReady =
     sortedSeats.length >= 2 && sortedSeats.every((s) => s.ready);
 
+  const getPackDisplayName = useCallback(
+    (packKey: string) =>
+      status?.subscriptions?.[packKey]?.display_name ||
+      packKey.split("/")[1] ||
+      packKey,
+    [status]
+  );
+
   // ============================================================================
   // Render: Web Mode Cross-Play Lobby
   // ============================================================================
@@ -2436,9 +2457,16 @@ export function PlayRoomPage({
               <span>Play &amp; Host Room</span>
             </h1>
             <p className="page-subtitle">
-              Host a live <span className="mono">ocgcore.wasm</span> room directly
-              in your browser or join a friend&apos;s Desktop EDOPro or Website
-              room over encrypted WebSocket / WebRTC relay.
+              {debugMode ? (
+                <>
+                  Host a live <span className="mono">ocgcore.wasm</span> room
+                  directly in your browser or join a friend&apos;s Desktop
+                  EDOPro or Website room over encrypted WebSocket / WebRTC
+                  relay.
+                </>
+              ) : (
+                "Host a duel room directly in your browser or join a friend's room with an invite code or link."
+              )}
             </p>
           </div>
           <div className="header-actions">
@@ -2473,12 +2501,16 @@ export function PlayRoomPage({
                 <strong style={{ fontSize: 15 }}>
                   {sessionMetaRef.current?.roomName || "Cross-Play Room"}
                 </strong>
-                <span className="badge badge-cyan mono">
-                  {webActiveTransport === "webrtc" ? "WebRTC P2P" : "WSS Relay"}
-                </span>
-                <span className="badge mono">{webTransportState}</span>
-                {webRoomId ? (
-                  <span className="badge mono">Room: {webRoomId}</span>
+                {debugMode ? (
+                  <>
+                    <span className="badge badge-cyan mono">
+                      {webActiveTransport === "webrtc" ? "WebRTC P2P" : "WSS Relay"}
+                    </span>
+                    <span className="badge mono">{webTransportState}</span>
+                    {webRoomId ? (
+                      <span className="badge mono">Room: {webRoomId}</span>
+                    ) : null}
+                  </>
                 ) : null}
               </div>
 
@@ -2669,15 +2701,19 @@ export function PlayRoomPage({
                 <Wifi size={16} color="var(--accent-amber)" />
                 <span>Host Cross-Play Room</span>
               </h2>
-              <span className="badge badge-emerald">WASM Engine</span>
+              {debugMode ? (
+                <span className="badge badge-emerald">WASM Engine</span>
+              ) : null}
             </div>
 
             <form onSubmit={handleWebStartHosting}>
               <div className="grid-2" style={{ gap: 10 }}>
                 <div className="field-group">
-                  <label className="field-label" htmlFor="web-host-player-name">
-                    Your Duel Name
-                  </label>
+                  <FieldLabel
+                    htmlFor="web-host-player-name"
+                    label="Your Duel Name"
+                    tooltip="Display name shown to your opponent in the duel lobby and on the field."
+                  />
                   <input
                     id="web-host-player-name"
                     type="text"
@@ -2689,9 +2725,11 @@ export function PlayRoomPage({
                 </div>
 
                 <div className="field-group">
-                  <label className="field-label" htmlFor="web-host-room-name">
-                    Room Name
-                  </label>
+                  <FieldLabel
+                    htmlFor="web-host-room-name"
+                    label="Room Name"
+                    tooltip="Title shown when friends inspect your room invite."
+                  />
                   <input
                     id="web-host-room-name"
                     type="text"
@@ -2705,9 +2743,11 @@ export function PlayRoomPage({
 
               <div className="grid-2" style={{ gap: 10, marginTop: 10 }}>
                 <div className="field-group">
-                  <label className="field-label" htmlFor="web-host-deck-select">
-                    Your Deck
-                  </label>
+                  <FieldLabel
+                    htmlFor="web-host-deck-select"
+                    label="Your Deck"
+                    tooltip="Deck you will bring into this room."
+                  />
                   <select
                     id="web-host-deck-select"
                     className="select"
@@ -2728,9 +2768,12 @@ export function PlayRoomPage({
                 </div>
 
                 <div className="field-group">
-                  <label className="field-label" htmlFor="web-host-password">
-                    Room Password (optional)
-                  </label>
+                  <FieldLabel
+                    htmlFor="web-host-password"
+                    label="Room Password"
+                    optional
+                    tooltip="Optional password guests must enter unless using your direct invite link."
+                  />
                   <input
                     id="web-host-password"
                     type="text"
@@ -2742,22 +2785,27 @@ export function PlayRoomPage({
                 </div>
               </div>
 
-              <div className="field-group" style={{ marginTop: 10 }}>
-                <label className="field-label" htmlFor="web-host-relay-url">
-                  Cross-Play Relay URL (Edge Worker)
-                </label>
-                <input
-                  id="web-host-relay-url"
-                  type="url"
-                  className="input mono"
-                  value={webHostRelayUrl}
-                  onChange={(e) => {
-                    setWebHostRelayTouched(true);
-                    setWebHostRelayUrl(e.target.value);
-                  }}
-                  placeholder="https://edopro-studio-edge.<account>.workers.dev"
-                />
-              </div>
+              {debugMode ? (
+                <div className="field-group" style={{ marginTop: 10 }}>
+                  <FieldLabel
+                    htmlFor="web-host-relay-url"
+                    label="Cross-Play Relay URL (Edge Worker)"
+                    optional
+                    tooltip="Override the Edge Worker relay URL used for browser cross-play."
+                  />
+                  <input
+                    id="web-host-relay-url"
+                    type="url"
+                    className="input mono"
+                    value={webHostRelayUrl}
+                    onChange={(e) => {
+                      setWebHostRelayTouched(true);
+                      setWebHostRelayUrl(e.target.value);
+                    }}
+                    placeholder="https://edopro-studio-edge.<account>.workers.dev"
+                  />
+                </div>
+              ) : null}
 
               <div
                 style={{
@@ -2775,7 +2823,9 @@ export function PlayRoomPage({
                   <Play size={14} />
                   <span>
                     {webConnecting
-                      ? "Booting WASM Host..."
+                      ? debugMode
+                        ? "Booting WASM Host..."
+                        : "Starting Room..."
                       : webSessionMode === "host"
                         ? "Restart & New Invite"
                         : "Start Hosting Room"}
@@ -2797,9 +2847,11 @@ export function PlayRoomPage({
             <form onSubmit={handleWebJoinRoom}>
               <div className="grid-2" style={{ gap: 10, marginBottom: 10 }}>
                 <div className="field-group">
-                  <label className="field-label" htmlFor="web-join-player-name">
-                    Your Duel Name
-                  </label>
+                  <FieldLabel
+                    htmlFor="web-join-player-name"
+                    label="Your Duel Name"
+                    tooltip="Display name shown to the host and in the duel HUD."
+                  />
                   <input
                     id="web-join-player-name"
                     type="text"
@@ -2811,9 +2863,11 @@ export function PlayRoomPage({
                 </div>
 
                 <div className="field-group">
-                  <label className="field-label" htmlFor="web-join-deck-select">
-                    Your Deck
-                  </label>
+                  <FieldLabel
+                    htmlFor="web-join-deck-select"
+                    label="Your Deck"
+                    tooltip="Deck you will use in this match."
+                  />
                   <select
                     id="web-join-deck-select"
                     className="select"
@@ -2835,9 +2889,11 @@ export function PlayRoomPage({
               </div>
 
               <div className="field-group">
-                <label className="field-label" htmlFor="web-join-room-input">
-                  Room Invite Code or Browser Invite Link
-                </label>
+                <FieldLabel
+                  htmlFor="web-join-room-input"
+                  label="Room Invite Code or Browser Invite Link"
+                  tooltip="Paste an EDOPRO-ROOM invite code or browser link shared by the host."
+                />
                 <textarea
                   id="web-join-room-input"
                   className="textarea mono"
@@ -2891,11 +2947,15 @@ export function PlayRoomPage({
                     <div className="pack-meta-row">
                       {webParsedInvite.webSocketUrl ? (
                         <span className="badge badge-emerald">
-                          Web Relay Ready
+                          {debugMode
+                            ? "Web Relay Ready"
+                            : "Browser Cross-Play Supported"}
                         </span>
                       ) : (
                         <span className="badge badge-amber">
-                          Desktop-Only (No Relay)
+                          {debugMode
+                            ? "Desktop-Only (No Relay)"
+                            : "Desktop App Required"}
                         </span>
                       )}
                       {webParsedInvite.roomPassword ? (
@@ -2907,7 +2967,7 @@ export function PlayRoomPage({
                     </div>
                   </div>
 
-                  {webParsedInvite.relayUrl ? (
+                  {debugMode && webParsedInvite.relayUrl ? (
                     <div
                       className="mono"
                       style={{ fontSize: 11.5, color: "var(--text-muted)" }}
@@ -2926,10 +2986,10 @@ export function PlayRoomPage({
                       {webParsedInvite.requiredPacks.map((p) => (
                         <span
                           key={p.pack_key}
-                          className="badge badge-cyan mono"
+                          className={`badge badge-cyan${debugMode ? " mono" : ""}`}
                           style={{ marginRight: 6 }}
                         >
-                          {p.pack_key}
+                          {debugMode ? p.pack_key : getPackDisplayName(p.pack_key)}
                         </span>
                       ))}
                     </div>
@@ -2938,12 +2998,12 @@ export function PlayRoomPage({
                   {webParsedInvite.webSocketUrl &&
                   !webParsedInvite.roomPassword ? (
                     <div className="field-group" style={{ marginTop: 10 }}>
-                      <label
-                        className="field-label"
+                      <FieldLabel
                         htmlFor="web-join-password"
-                      >
-                        Room Password (if required by host)
-                      </label>
+                        label="Room Password"
+                        optional
+                        tooltip="Enter the password if the host protected this room."
+                      />
                       <input
                         id="web-join-password"
                         type="text"
@@ -3031,25 +3091,34 @@ export function PlayRoomPage({
                           Creator:{" "}
                           <strong>
                             {prompt.creatorHandle || prompt.creatorId}
-                          </strong>{" "}
-                          <span className="mono" style={{ color: "var(--accent-cyan)" }}>
-                            ({prompt.creatorId})
-                          </span>
-                          {prompt.creatorAnchor ? (
-                            <span className="mono"> • {prompt.creatorAnchor}</span>
+                          </strong>
+                          {debugMode ? (
+                            <>
+                              {" "}
+                              <span className="mono" style={{ color: "var(--accent-cyan)" }}>
+                                ({prompt.creatorId})
+                              </span>
+                              {prompt.creatorAnchor ? (
+                                <span className="mono"> • {prompt.creatorAnchor}</span>
+                              ) : null}
+                            </>
                           ) : null}
                         </div>
-                        <div className="mono" style={{ fontSize: 11.5, color: "var(--text-muted)", marginTop: 2 }}>
-                          Pack ID: {prompt.packId} ({prompt.packKey})
-                        </div>
+                        {debugMode ? (
+                          <div className="mono" style={{ fontSize: 11.5, color: "var(--text-muted)", marginTop: 2 }}>
+                            Pack ID: {prompt.packId} ({prompt.packKey})
+                          </div>
+                        ) : null}
                       </div>
 
-                      <span className="badge badge-amber mono">
-                        {prompt.tofuStatus || "untrusted"}
-                      </span>
+                      {debugMode ? (
+                        <span className="badge badge-amber mono">
+                          {prompt.tofuStatus || "untrusted"}
+                        </span>
+                      ) : null}
                     </div>
 
-                    {prompt.sourceUrl ? (
+                    {debugMode && prompt.sourceUrl ? (
                       <div
                         style={{
                           fontSize: 11.5,
@@ -3229,10 +3298,16 @@ export function PlayRoomPage({
             <span>Play &amp; Host Room</span>
           </h1>
           <p className="page-subtitle">
-            Host a zero-upkeep room with automatic UPnP, Tailscale, Cloudflare
-            Tunnel, or Website Cross-Play Relay, or paste a friend&apos;s{" "}
-            <span className="mono">EDOPRO-ROOM-</span> invite code to verify and
-            sync packs in one click.
+            {debugMode ? (
+              <>
+                Host a zero-upkeep room with automatic UPnP, Tailscale, Cloudflare
+                Tunnel, or Website Cross-Play Relay, or paste a friend&apos;s{" "}
+                <span className="mono">EDOPRO-ROOM-</span> invite code to verify and
+                sync packs in one click.
+              </>
+            ) : (
+              "Host a duel room for friends or paste an invite code to verify and sync custom cards in one click."
+            )}
           </p>
         </div>
       </header>
@@ -3245,133 +3320,139 @@ export function PlayRoomPage({
               <Wifi size={16} color="var(--accent-amber)" />
               <span>Host Room for Friends</span>
             </h2>
-            <button
-              type="button"
-              className="btn btn-ghost btn-sm"
-              disabled={probingNetwork}
-              onClick={() =>
-                loadRoomAndDiscovery(Number.parseInt(portInput, 10) || 7911)
-              }
-            >
-              <RefreshCw size={13} className={probingNetwork ? "spin" : ""} />
-              <span>Re-probe Network</span>
-            </button>
-          </div>
-
-          {/* Live Network Reachability Status */}
-          <div
-            style={{
-              background: "var(--bg-input)",
-              border: "1px solid var(--border-subtle)",
-              borderRadius: "var(--radius-md)",
-              padding: 12,
-              marginBottom: 14,
-            }}
-          >
-            <div
-              style={{
-                display: "flex",
-                alignItems: "center",
-                justifyContent: "space-between",
-                gap: 8,
-                marginBottom: 8,
-              }}
-            >
-              <span className="field-label" style={{ color: "var(--text-primary)" }}>
-                Reachability Discovery
-              </span>
-              {discovery?.status_badge ? (
-                <span
-                  className={`badge ${
-                    p2pEnabled || upnpMapped || tailscaleAvailable
-                      ? "badge-emerald"
-                      : "badge-amber"
-                  }`}
-                >
-                  {discovery.status_badge}
-                </span>
-              ) : null}
-            </div>
-
-            <div className="pack-meta-row" style={{ marginBottom: 8 }}>
-              <span
-                className={`badge ${
-                  roomStatus?.p2p_tunnel?.active || p2pEnabled
-                    ? "badge-emerald"
-                    : p2pAvailable
-                    ? "badge-cyan"
-                    : ""
-                }`}
-                title={discovery?.p2p_tunnel?.relay_summary || "Built-in encrypted P2P TCP tunnel"}
+            {debugMode ? (
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm"
+                disabled={probingNetwork}
+                onClick={() =>
+                  loadRoomAndDiscovery(Number.parseInt(portInput, 10) || 7911)
+                }
               >
-                <ShieldCheck size={12} />
-                <span>
-                  {roomStatus?.p2p_tunnel?.active
-                    ? "Built-in P2P: Active"
-                    : p2pEnabled
-                    ? "Built-in P2P: Ready"
-                    : p2pAvailable
-                    ? "Built-in P2P: Off"
-                    : "Built-in P2P: Unavailable"}
-                </span>
-              </span>
-
-              <span
-                className={`badge ${upnpMapped ? "badge-emerald" : ""}`}
-                title={discovery?.upnp?.error || "UPnP / NAT-PMP port mapping"}
-              >
-                <Globe size={12} />
-                <span>
-                  {upnpMapped
-                    ? `UPnP: ${discovery?.upnp?.external_ip || "Mapped"}`
-                    : "UPnP: Unavailable"}
-                </span>
-              </span>
-
-              <span
-                className={`badge ${tailscaleAvailable ? "badge-cyan" : ""}`}
-              >
-                <Network size={12} />
-                <span>
-                  {tailscaleAvailable
-                    ? `Tailscale: ${discovery?.tailscale?.ip}`
-                    : "Tailscale: Offline"}
-                </span>
-              </span>
-
-              <span
-                className={`badge ${
-                  roomStatus?.tunnel_url
-                    ? "badge-emerald"
-                    : cloudflaredAvailable
-                    ? "badge-cyan"
-                    : ""
-                }`}
-              >
-                <Cloud size={12} />
-                <span>
-                  {roomStatus?.tunnel_url
-                    ? "Quick Tunnel: Active"
-                    : cloudflaredAvailable
-                    ? "Cloudflare Tunnel: Ready"
-                    : "Cloudflare Tunnel: Not Installed"}
-                </span>
-              </span>
-
-              {discovery?.lan_ip ? (
-                <span className="badge">
-                  <Laptop size={12} />
-                  <span>LAN: {discovery.lan_ip}</span>
-                </span>
-              ) : null}
-            </div>
-
-            {discovery?.guidance?.length ? (
-              <div style={{ fontSize: 12, color: "var(--text-secondary)" }}>
-                {discovery.guidance[0]}
-              </div>
+                <RefreshCw size={13} className={probingNetwork ? "spin" : ""} />
+                <span>Re-probe Network</span>
+              </button>
             ) : null}
           </div>
+
+          {/* Live Network Reachability Status (Debug Mode only) */}
+          {debugMode ? (
+            <div
+              style={{
+                background: "var(--bg-input)",
+                border: "1px solid var(--border-subtle)",
+                borderRadius: "var(--radius-md)",
+                padding: 12,
+                marginBottom: 14,
+              }}
+            >
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 8,
+                  marginBottom: 8,
+                }}
+              >
+                <span className="field-label" style={{ color: "var(--text-primary)" }}>
+                  Reachability Discovery
+                </span>
+                {discovery?.status_badge ? (
+                  <span
+                    className={`badge ${
+                      p2pEnabled || upnpMapped || tailscaleAvailable
+                        ? "badge-emerald"
+                        : "badge-amber"
+                    }`}
+                  >
+                    {discovery.status_badge}
+                  </span>
+                ) : null}
+              </div>
+
+              <div className="pack-meta-row" style={{ marginBottom: 8 }}>
+                <span
+                  className={`badge ${
+                    roomStatus?.p2p_tunnel?.active || p2pEnabled
+                      ? "badge-emerald"
+                      : p2pAvailable
+                      ? "badge-cyan"
+                      : ""
+                  }`}
+                  title={discovery?.p2p_tunnel?.relay_summary || "Built-in encrypted P2P TCP tunnel"}
+                >
+                  <ShieldCheck size={12} />
+                  <span>
+                    {roomStatus?.p2p_tunnel?.active
+                      ? "Built-in P2P: Active"
+                      : p2pEnabled
+                      ? "Built-in P2P: Ready"
+                      : p2pAvailable
+                      ? "Built-in P2P: Off"
+                      : "Built-in P2P: Unavailable"}
+                  </span>
+                </span>
+
+                <span
+                  className={`badge ${upnpMapped ? "badge-emerald" : ""}`}
+                  title={discovery?.upnp?.error || "UPnP / NAT-PMP port mapping"}
+                >
+                  <Globe size={12} />
+                  <span>
+                    {upnpMapped
+                      ? `UPnP: ${discovery?.upnp?.external_ip || "Mapped"}`
+                      : "UPnP: Unavailable"}
+                  </span>
+                </span>
+
+                <span
+                  className={`badge ${tailscaleAvailable ? "badge-cyan" : ""}`}
+                >
+                  <Network size={12} />
+                  <span>
+                    {tailscaleAvailable
+                      ? `Tailscale: ${discovery?.tailscale?.ip}`
+                      : "Tailscale: Offline"}
+                  </span>
+                </span>
+
+                {useQuickTunnel || Boolean(roomStatus?.tunnel_url) ? (
+                  <span
+                    className={`badge ${
+                      roomStatus?.tunnel_url
+                        ? "badge-emerald"
+                        : cloudflaredAvailable
+                        ? "badge-cyan"
+                        : ""
+                    }`}
+                  >
+                    <Cloud size={12} />
+                    <span>
+                      {roomStatus?.tunnel_url
+                        ? "Quick Tunnel: Active"
+                        : cloudflaredAvailable
+                        ? "Cloudflare Tunnel: Ready"
+                        : "Cloudflare Tunnel: Not Installed"}
+                    </span>
+                  </span>
+                ) : null}
+
+                {discovery?.lan_ip ? (
+                  <span className="badge">
+                    <Laptop size={12} />
+                    <span>LAN: {discovery.lan_ip}</span>
+                  </span>
+                ) : null}
+              </div>
+
+              {discovery?.guidance?.length ? (
+                <div style={{ fontSize: 12, color: "var(--text-secondary)" }}>
+                  {discovery.guidance[0]}
+                </div>
+              ) : null}
+            </div>
+          ) : null}
 
           {/* Active Hosted Room Banner */}
           {roomStatus?.active && roomStatus.room_code ? (
@@ -3438,15 +3519,17 @@ export function PlayRoomPage({
                     <span className="field-label">
                       Browser Invite Link (Website Cross-Play)
                     </span>
-                    <span
-                      className={`badge ${
-                        roomStatus.web_crossplay.status === "connected"
-                          ? "badge-emerald"
-                          : "badge-amber"
-                      }`}
-                    >
-                      Relay: {roomStatus.web_crossplay.status}
-                    </span>
+                    {debugMode ? (
+                      <span
+                        className={`badge ${
+                          roomStatus.web_crossplay.status === "connected"
+                            ? "badge-emerald"
+                            : "badge-amber"
+                        }`}
+                      >
+                        Relay: {roomStatus.web_crossplay.status}
+                      </span>
+                    ) : null}
                   </div>
                   <div className="code-box">
                     <span style={{ fontSize: 11.5 }}>
@@ -3476,50 +3559,59 @@ export function PlayRoomPage({
                         color: "var(--accent-rose)",
                       }}
                     >
-                      Cross-play relay error: {roomStatus.web_crossplay.error}
+                      {debugMode
+                        ? `Cross-play relay error: ${roomStatus.web_crossplay.error}`
+                        : "Browser invite link is currently unavailable."}
                     </div>
                   ) : null}
                 </div>
               ) : null}
 
-              <div style={{ fontSize: 12, color: "var(--text-secondary)" }}>
-                Primary endpoint:{" "}
-                <span className="mono" style={{ color: "var(--text-primary)" }}>
-                  {roomStatus.primary_endpoint?.host}:
-                  {roomStatus.primary_endpoint?.port}
-                </span>{" "}
-                ({roomStatus.primary_endpoint?.label}) •{" "}
-                {roomStatus.required_packs.length} required pack(s)
-              </div>
-              {roomStatus.p2p_tunnel?.active ? (
-                <div
-                  style={{
-                    fontSize: 12,
-                    color: "var(--accent-emerald)",
-                    marginTop: 4,
-                  }}
-                >
-                  Built-in Encrypted P2P active{" "}
-                  <span style={{ color: "var(--text-secondary)" }}>
-                    ({roomStatus.p2p_tunnel.custom_relays?.length
-                      ? `custom relays: ${roomStatus.p2p_tunnel.custom_relays.join(", ")}`
-                      : "default multi-region relay fallback"})
-                  </span>
-                </div>
-              ) : null}
-              {liveHostJoinGuidance ? (
-                <div
-                  style={{
-                    fontSize: 12,
-                    color: "var(--text-secondary)",
-                    marginTop: 4,
-                  }}
-                >
-                  Friends joining need:{" "}
-                  <strong style={{ color: "var(--text-primary)" }}>
-                    {liveHostJoinGuidance.hostSideSummary}
-                  </strong>
-                </div>
+              {debugMode ? (
+                <>
+                  <div style={{ fontSize: 12, color: "var(--text-secondary)" }}>
+                    Primary endpoint:{" "}
+                    <span className="mono" style={{ color: "var(--text-primary)" }}>
+                      {roomStatus.primary_endpoint?.host}:
+                      {roomStatus.primary_endpoint?.port}
+                    </span>{" "}
+                    ({roomStatus.primary_endpoint?.label}) •{" "}
+                    {roomStatus.required_packs.length} required pack(s)
+                  </div>
+                  {roomStatus.p2p_tunnel?.active ? (
+                    <div
+                      style={{
+                        fontSize: 12,
+                        color: "var(--accent-emerald)",
+                        marginTop: 4,
+                      }}
+                    >
+                      Built-in Encrypted P2P active{" "}
+                      <span style={{ color: "var(--text-secondary)" }}>
+                        ({roomStatus.p2p_tunnel.custom_relays?.length
+                          ? `custom relays: ${roomStatus.p2p_tunnel.custom_relays.join(", ")}`
+                          : "default multi-region relay fallback"})
+                      </span>
+                    </div>
+                  ) : null}
+                  {liveHostJoinGuidance &&
+                  (roomStatus.primary_endpoint?.transport_hint !== "cloudflared" ||
+                    useQuickTunnel ||
+                    Boolean(roomStatus.tunnel_url)) ? (
+                    <div
+                      style={{
+                        fontSize: 12,
+                        color: "var(--text-secondary)",
+                        marginTop: 4,
+                      }}
+                    >
+                      Friends joining need:{" "}
+                      <strong style={{ color: "var(--text-primary)" }}>
+                        {liveHostJoinGuidance.hostSideSummary}
+                      </strong>
+                    </div>
+                  ) : null}
+                </>
               ) : null}
             </div>
           ) : null}
@@ -3528,9 +3620,11 @@ export function PlayRoomPage({
           <form onSubmit={handleStartHosting}>
             <div className="grid-2" style={{ gap: 10 }}>
               <div className="field-group">
-                <label className="field-label" htmlFor="host-room-name">
-                  Room Name
-                </label>
+                <FieldLabel
+                  htmlFor="host-room-name"
+                  label="Room Name"
+                  tooltip="Display title shown to friends inspecting your room invite."
+                />
                 <input
                   id="host-room-name"
                   type="text"
@@ -3542,9 +3636,11 @@ export function PlayRoomPage({
               </div>
 
               <div className="field-group">
-                <label className="field-label" htmlFor="host-room-port">
-                  Room Port
-                </label>
+                <FieldLabel
+                  htmlFor="host-room-port"
+                  label="Room Port"
+                  tooltip="Local port used by your EDOPro room server (default 7911)."
+                />
                 <input
                   id="host-room-port"
                   type="number"
@@ -3557,9 +3653,12 @@ export function PlayRoomPage({
               </div>
 
               <div className="field-group">
-                <label className="field-label" htmlFor="host-room-password">
-                  Room Password (optional)
-                </label>
+                <FieldLabel
+                  htmlFor="host-room-password"
+                  label="Room Password"
+                  optional
+                  tooltip="Leave blank for an open room, or set a password for friends."
+                />
                 <input
                   id="host-room-password"
                   type="text"
@@ -3571,9 +3670,12 @@ export function PlayRoomPage({
               </div>
 
               <div className="field-group">
-                <label className="field-label" htmlFor="host-display-name">
-                  Your Display Name (optional)
-                </label>
+                <FieldLabel
+                  htmlFor="host-display-name"
+                  label="Your Display Name"
+                  optional
+                  tooltip="Friendly name shown to players joining your room."
+                />
                 <input
                   id="host-display-name"
                   type="text"
@@ -3585,19 +3687,24 @@ export function PlayRoomPage({
               </div>
             </div>
 
-            <div className="field-group" style={{ marginTop: 10 }}>
-              <label className="field-label" htmlFor="host-creator-id">
-                Your Creator ID (optional, lets friends trust you in 1 click)
-              </label>
-              <input
-                id="host-creator-id"
-                type="text"
-                className="input"
-                value={hostCreatorId}
-                onChange={(e) => setHostCreatorId(e.target.value)}
-                placeholder="e.g. lucas-buckley"
-              />
-            </div>
+            {debugMode ? (
+              <div className="field-group" style={{ marginTop: 10 }}>
+                <FieldLabel
+                  htmlFor="host-creator-id"
+                  label="Your Creator ID"
+                  optional
+                  tooltip="Lets friends recognize and trust your creator identity in 1 click."
+                />
+                <input
+                  id="host-creator-id"
+                  type="text"
+                  className="input"
+                  value={hostCreatorId}
+                  onChange={(e) => setHostCreatorId(e.target.value)}
+                  placeholder="e.g. lucas-buckley"
+                />
+              </div>
+            ) : null}
 
             <div style={{ marginTop: 14 }}>
               <div className="field-label" style={{ marginBottom: 6 }}>
@@ -3630,10 +3737,15 @@ export function PlayRoomPage({
                         onChange={() => togglePackSelection(p.pack_key)}
                       />
                       <span style={{ flex: 1, fontSize: 13 }}>
-                        <strong>{p.display_name || p.pack_id}</strong>{" "}
-                        <span className="mono" style={{ fontSize: 11.5, color: "var(--accent-cyan)" }}>
-                          ({p.pack_key})
-                        </span>
+                        <strong>{p.display_name || p.pack_id}</strong>
+                        {debugMode ? (
+                          <>
+                            {" "}
+                            <span className="mono" style={{ fontSize: 11.5, color: "var(--accent-cyan)" }}>
+                              ({p.pack_key})
+                            </span>
+                          </>
+                        ) : null}
                       </span>
                       <span className="badge mono">
                         {p.passcodes?.length ?? 0} cards
@@ -3654,64 +3766,72 @@ export function PlayRoomPage({
                 borderTop: "1px solid var(--border-subtle)",
               }}
             >
-              <label
-                className="checkbox-row"
-                style={{
-                  fontSize: 12.5,
-                  opacity: p2pAvailable ? 1 : 0.6,
-                }}
-                title={
-                  p2pAvailable
-                    ? "Embed a zero-setup encrypted P2P tunnel ticket in the room code"
-                    : discovery?.p2p_tunnel?.reason || "Bundled edopro-tunnel binary unavailable"
-                }
-              >
-                <input
-                  type="checkbox"
-                  checked={useP2PTunnel}
-                  disabled={Boolean(discovery && !p2pAvailable)}
-                  onChange={(e) => {
-                    setP2pPrefTouched(true);
-                    setUseP2PTunnel(e.target.checked);
-                  }}
-                />
-                <span>Use Built-in P2P Tunnel (Zero-setup)</span>
-              </label>
+              {debugMode ? (
+                <>
+                  <label
+                    className="checkbox-row"
+                    style={{
+                      fontSize: 12.5,
+                      opacity: p2pAvailable ? 1 : 0.6,
+                    }}
+                    title={
+                      p2pAvailable
+                        ? "Embed a zero-setup encrypted P2P tunnel ticket in the room code"
+                        : discovery?.p2p_tunnel?.reason || "Bundled edopro-tunnel binary unavailable"
+                    }
+                  >
+                    <input
+                      type="checkbox"
+                      checked={useP2PTunnel}
+                      disabled={Boolean(discovery && !p2pAvailable)}
+                      onChange={(e) => {
+                        setP2pPrefTouched(true);
+                        setUseP2PTunnel(e.target.checked);
+                      }}
+                    />
+                    <span>Use Built-in P2P Tunnel (Zero-setup)</span>
+                  </label>
 
-              <label className="checkbox-row" style={{ fontSize: 12.5 }}>
-                <input
-                  type="checkbox"
-                  checked={tryUpnp}
-                  onChange={(e) => setTryUpnp(e.target.checked)}
-                />
-                <span>Auto-map router port via UPnP / NAT-PMP</span>
-              </label>
+                  <label className="checkbox-row" style={{ fontSize: 12.5 }}>
+                    <input
+                      type="checkbox"
+                      checked={tryUpnp}
+                      onChange={(e) => setTryUpnp(e.target.checked)}
+                    />
+                    <span>Auto-map router port via UPnP / NAT-PMP</span>
+                  </label>
 
-              <label
-                className="checkbox-row"
-                style={{
-                  fontSize: 12.5,
-                  opacity: cloudflaredAvailable ? 1 : 0.6,
-                }}
-                title={
-                  cloudflaredAvailable
-                    ? "Creates a temporary *.trycloudflare.com TCP tunnel"
-                    : "Install cloudflared CLI to enable Quick Tunnels"
-                }
-              >
-                <input
-                  type="checkbox"
-                  checked={useQuickTunnel}
-                  disabled={!cloudflaredAvailable}
-                  onChange={(e) => setUseQuickTunnel(e.target.checked)}
-                />
-                <span>Start Cloudflare Quick Tunnel</span>
-              </label>
+                  <label
+                    className="checkbox-row"
+                    style={{
+                      fontSize: 12.5,
+                      opacity: cloudflaredAvailable ? 1 : 0.6,
+                    }}
+                    title={
+                      cloudflaredAvailable
+                        ? "Creates a temporary *.trycloudflare.com TCP tunnel"
+                        : "Install cloudflared CLI to enable Quick Tunnels"
+                    }
+                  >
+                    <input
+                      type="checkbox"
+                      checked={useQuickTunnel}
+                      disabled={!cloudflaredAvailable}
+                      onChange={(e) => setUseQuickTunnel(e.target.checked)}
+                    />
+                    <span>Start Cloudflare Quick Tunnel</span>
+                  </label>
+                </>
+              ) : null}
 
               <label
                 className="checkbox-row"
                 style={{ fontSize: 12.5 }}
-                title="Bridge your local EDOPro TCP server over WSS so Website friends can join your room"
+                title={
+                  debugMode
+                    ? "Bridge your local EDOPro TCP server over WSS so Website friends can join your room"
+                    : "Allow friends playing in a web browser to join your room"
+                }
               >
                 <input
                   id="host-use-web-relay"
@@ -3722,15 +3842,22 @@ export function PlayRoomPage({
                     setUseWebRelay(e.target.checked);
                   }}
                 />
-                <span>Enable Website Cross-Play Relay</span>
+                <span>
+                  {debugMode
+                    ? "Enable Website Cross-Play Relay"
+                    : "Allow Browser Cross-Play"}
+                </span>
               </label>
             </div>
 
-            {useWebRelay ? (
+            {debugMode && useWebRelay ? (
               <div className="field-group" style={{ marginTop: 10 }}>
-                <label className="field-label" htmlFor="host-web-relay-url">
-                  Web Relay URL (Edge Worker override)
-                </label>
+                <FieldLabel
+                  htmlFor="host-web-relay-url"
+                  label="Web Relay URL (Edge Worker override)"
+                  optional
+                  tooltip="Override the Cloudflare Edge Worker URL used for browser cross-play."
+                />
                 <input
                   id="host-web-relay-url"
                   type="text"
@@ -3774,64 +3901,74 @@ export function PlayRoomPage({
           </div>
 
           <p style={{ margin: "0 0 10px", fontSize: 12.5, color: "var(--text-secondary)" }}>
-            Paste your friend&apos;s <span className="mono">EDOPRO-ROOM-</span>{" "}
-            invite code (or browser invite link) to inspect their endpoint,
-            trust status, and required custom packs before syncing.
+            {debugMode ? (
+              <>
+                Paste your friend&apos;s <span className="mono">EDOPRO-ROOM-</span>{" "}
+                invite code (or browser invite link) to inspect their endpoint,
+                trust status, and required custom packs before syncing.
+              </>
+            ) : (
+              "Paste your friend's invite code or browser link to review required custom cards and connect."
+            )}
           </p>
 
-          <div
-            style={{
-              background: "var(--bg-input)",
-              border: "1px solid var(--border-subtle)",
-              borderRadius: "var(--radius-md)",
-              padding: "10px 12px",
-              marginBottom: 14,
-              fontSize: 12,
-              color: "var(--text-secondary)",
-            }}
-          >
+          {debugMode ? (
             <div
-              className="field-label"
-              style={{ color: "var(--text-primary)", marginBottom: 4 }}
+              style={{
+                background: "var(--bg-input)",
+                border: "1px solid var(--border-subtle)",
+                borderRadius: "var(--radius-md)",
+                padding: "10px 12px",
+                marginBottom: 14,
+                fontSize: 12,
+                color: "var(--text-secondary)",
+              }}
             >
-              Joining Network Requirements
+              <div
+                className="field-label"
+                style={{ color: "var(--text-primary)", marginBottom: 4 }}
+              >
+                Joining Network Requirements
+              </div>
+              <div style={{ marginBottom: 4 }}>
+                Joining is simpler than hosting — you{" "}
+                <strong style={{ color: "var(--text-primary)" }}>
+                  never need UPnP or router port forwarding
+                </strong>
+                . Requirements depend only on how the host exposes their room:
+              </div>
+              <ul style={{ margin: 0, paddingLeft: 16, lineHeight: 1.55 }}>
+                <li>
+                  <strong>Built-in P2P (Default):</strong> Zero extra setup — Studio
+                  automatically opens a local encrypted bridge (
+                  <span className="mono">127.0.0.1</span>).
+                </li>
+                <li>
+                  <strong>Website Cross-Play Relay:</strong> Joins browser-hosted
+                  or relayed rooms seamlessly via local{" "}
+                  <span className="mono">127.0.0.1</span> TCP bridge.
+                </li>
+                <li>
+                  <strong>UPnP / Public Host:</strong> Normal outbound internet
+                  only (no extra setup).
+                </li>
+                <li>
+                  <strong>Tailscale:</strong> Must be signed into the host&apos;s
+                  Tailscale Tailnet.
+                </li>
+                <li>
+                  <strong>LAN:</strong> Must be on the same local Wi-Fi / LAN.
+                </li>
+                {useQuickTunnel || decodedRoom?.transport_hint === "cloudflared" ? (
+                  <li>
+                    <strong>Cloudflare Tunnel:</strong> Requires{" "}
+                    <span className="mono">cloudflared access tcp</span> for raw
+                    EDOPro TCP.
+                  </li>
+                ) : null}
+              </ul>
             </div>
-            <div style={{ marginBottom: 4 }}>
-              Joining is simpler than hosting — you{" "}
-              <strong style={{ color: "var(--text-primary)" }}>
-                never need UPnP or router port forwarding
-              </strong>
-              . Requirements depend only on how the host exposes their room:
-            </div>
-            <ul style={{ margin: 0, paddingLeft: 16, lineHeight: 1.55 }}>
-              <li>
-                <strong>Built-in P2P (Default):</strong> Zero extra setup — Studio
-                automatically opens a local encrypted bridge (
-                <span className="mono">127.0.0.1</span>).
-              </li>
-              <li>
-                <strong>Website Cross-Play Relay:</strong> Joins browser-hosted
-                or relayed rooms seamlessly via local{" "}
-                <span className="mono">127.0.0.1</span> TCP bridge.
-              </li>
-              <li>
-                <strong>UPnP / Public Host:</strong> Normal outbound internet
-                only (no extra setup).
-              </li>
-              <li>
-                <strong>Tailscale:</strong> Must be signed into the host&apos;s
-                Tailscale Tailnet.
-              </li>
-              <li>
-                <strong>LAN:</strong> Must be on the same local Wi-Fi / LAN.
-              </li>
-              <li>
-                <strong>Cloudflare Tunnel:</strong> Requires{" "}
-                <span className="mono">cloudflared access tcp</span> for raw
-                EDOPro TCP.
-              </li>
-            </ul>
-          </div>
+          ) : null}
 
           <form
             onSubmit={(e) => {
@@ -3840,9 +3977,11 @@ export function PlayRoomPage({
             }}
           >
             <div className="field-group">
-              <label className="field-label" htmlFor="join-room-code-input">
-                Friend&apos;s Room Invite Code
-              </label>
+              <FieldLabel
+                htmlFor="join-room-code-input"
+                label="Friend's Room Invite Code"
+                tooltip="Paste an EDOPRO-ROOM invite code or browser link to inspect required cards and join."
+              />
               <textarea
                 id="join-room-code-input"
                 className="textarea mono"
@@ -3905,7 +4044,7 @@ export function PlayRoomPage({
                           decodedRoom.host_creator_id ||
                           "Unknown Host"}
                       </strong>
-                      {decodedRoom.host_creator_id ? (
+                      {debugMode && decodedRoom.host_creator_id ? (
                         <span className="mono" style={{ color: "var(--accent-cyan)" }}>
                           {" "}
                           ({decodedRoom.host_creator_id})
@@ -3915,12 +4054,14 @@ export function PlayRoomPage({
                   </div>
 
                   <div className="pack-meta-row">
-                    <span className="badge badge-cyan mono">
-                      {decodedRoom.transport_hint || "direct"}
-                    </span>
+                    {debugMode ? (
+                      <span className="badge badge-cyan mono">
+                        {decodedRoom.transport_hint || "direct"}
+                      </span>
+                    ) : null}
                     {decodedRoom.web_relay ? (
                       <span className="badge badge-emerald">
-                        Cross-Play Relay
+                        {debugMode ? "Cross-Play Relay" : "Browser Cross-Play"}
                       </span>
                     ) : null}
                     {decodedRoom.room_password ? (
@@ -3949,56 +4090,75 @@ export function PlayRoomPage({
                     <span>
                       {copiedHostAddr
                         ? "Copied"
-                        : crossplayBridge?.listen ||
-                            (joinTunnel?.active && joinTunnel.listen)
-                          ? "Copy Local Bridge"
-                          : "Copy Address"}
+                        : debugMode
+                          ? crossplayBridge?.listen ||
+                              (joinTunnel?.active && joinTunnel.listen)
+                            ? "Copy Local Bridge"
+                            : "Copy Address"
+                          : "Copy Room Address"}
                     </span>
                   </button>
                 </div>
 
-                {crossplayBridge?.listen ? (
+                {debugMode ? (
+                  <>
+                    {crossplayBridge?.listen ? (
+                      <div
+                        style={{
+                          fontSize: 11.5,
+                          color: "var(--accent-emerald)",
+                          marginBottom: 8,
+                        }}
+                      >
+                        Website Cross-Play loopback TCP bridge active at{" "}
+                        <span className="mono">{crossplayBridge.listen}</span> (relay:{" "}
+                        {crossplayBridge.relay_url})
+                      </div>
+                    ) : null}
+
+                    {joinTunnel?.active && joinTunnel.listen ? (
+                      <div
+                        style={{
+                          fontSize: 11.5,
+                          color: "var(--accent-emerald)",
+                          marginBottom: 8,
+                        }}
+                      >
+                        Encrypted P2P bridge active at{" "}
+                        <span className="mono">{joinTunnel.listen}</span> (LAN direct
+                        fallback: {decodedRoom.host}:{decodedRoom.port})
+                      </div>
+                    ) : null}
+
+                    {decodedJoinGuidance ? (
+                      <div
+                        className={`callout callout-${decodedJoinGuidance.tone}`}
+                        style={{ marginBottom: decodedRoom.host_creator_id ? 10 : 0 }}
+                      >
+                        <Network size={15} style={{ flexShrink: 0, marginTop: 2 }} />
+                        <div style={{ fontSize: 12 }}>
+                          <div>
+                            <strong>{decodedJoinGuidance.title}</strong>
+                          </div>
+                          <div style={{ marginTop: 2 }}>
+                            {decodedJoinGuidance.detail}
+                          </div>
+                        </div>
+                      </div>
+                    ) : null}
+                  </>
+                ) : crossplayBridge?.listen ||
+                  (joinTunnel?.active && joinTunnel.listen) ||
+                  joinReady ? (
                   <div
                     style={{
-                      fontSize: 11.5,
+                      fontSize: 12,
                       color: "var(--accent-emerald)",
                       marginBottom: 8,
+                      fontWeight: 600,
                     }}
                   >
-                    Website Cross-Play loopback TCP bridge active at{" "}
-                    <span className="mono">{crossplayBridge.listen}</span> (relay:{" "}
-                    {crossplayBridge.relay_url})
-                  </div>
-                ) : null}
-
-                {joinTunnel?.active && joinTunnel.listen ? (
-                  <div
-                    style={{
-                      fontSize: 11.5,
-                      color: "var(--accent-emerald)",
-                      marginBottom: 8,
-                    }}
-                  >
-                    Encrypted P2P bridge active at{" "}
-                    <span className="mono">{joinTunnel.listen}</span> (LAN direct
-                    fallback: {decodedRoom.host}:{decodedRoom.port})
-                  </div>
-                ) : null}
-
-                {decodedJoinGuidance ? (
-                  <div
-                    className={`callout callout-${decodedJoinGuidance.tone}`}
-                    style={{ marginBottom: decodedRoom.host_creator_id ? 10 : 0 }}
-                  >
-                    <Network size={15} style={{ flexShrink: 0, marginTop: 2 }} />
-                    <div style={{ fontSize: 12 }}>
-                      <div>
-                        <strong>{decodedJoinGuidance.title}</strong>
-                      </div>
-                      <div style={{ marginTop: 2 }}>
-                        {decodedJoinGuidance.detail}
-                      </div>
-                    </div>
+                    Connected to friend&apos;s room
                   </div>
                 ) : null}
 
@@ -4059,68 +4219,82 @@ export function PlayRoomPage({
                       <thead>
                         <tr>
                           <th>Pack</th>
-                          <th>Signature</th>
-                          <th>Local Status</th>
+                          {debugMode ? <th>Signature</th> : null}
+                          <th>{debugMode ? "Local Status" : "Status"}</th>
                         </tr>
                       </thead>
                       <tbody>
                         {evaluatedJoinPacks.map((rp) => (
                           <tr key={rp.pack_key}>
                             <td>
-                              <div className="mono" style={{ color: "var(--accent-cyan)", fontSize: 12 }}>
-                                {rp.pack_key}
-                              </div>
-                              {rp.source_url ? (
-                                <div
-                                  style={{
-                                    fontSize: 11,
-                                    color: "var(--text-muted)",
-                                    maxWidth: 230,
-                                    overflow: "hidden",
-                                    textOverflow: "ellipsis",
-                                    whiteSpace: "nowrap",
-                                  }}
-                                  title={rp.source_url}
-                                >
-                                  {rp.source_url}
-                                </div>
-                              ) : null}
-                            </td>
-                            <td>
-                              {rp.tofuBadge === "pinned" ? (
-                                <span className="badge badge-emerald">
-                                  <ShieldCheck size={11} />
-                                  <span>Pinned</span>
-                                </span>
-                              ) : rp.tofuBadge === "key_present" ? (
-                                <span className="badge badge-cyan">
-                                  <ShieldCheck size={11} />
-                                  <span>Signed</span>
-                                </span>
-                              ) : rp.tofuBadge === "key_mismatch" ? (
-                                <span className="badge badge-rose">
-                                  <ShieldAlert size={11} />
-                                  <span>Key Changed!</span>
-                                </span>
+                              {debugMode ? (
+                                <>
+                                  <div className="mono" style={{ color: "var(--accent-cyan)", fontSize: 12 }}>
+                                    {rp.pack_key}
+                                  </div>
+                                  {rp.source_url ? (
+                                    <div
+                                      style={{
+                                        fontSize: 11,
+                                        color: "var(--text-muted)",
+                                        maxWidth: 230,
+                                        overflow: "hidden",
+                                        textOverflow: "ellipsis",
+                                        whiteSpace: "nowrap",
+                                      }}
+                                      title={rp.source_url}
+                                    >
+                                      {rp.source_url}
+                                    </div>
+                                  ) : null}
+                                </>
                               ) : (
-                                <span className="badge badge-amber">
-                                  <span>Unsigned</span>
-                                </span>
+                                <div style={{ fontWeight: 600, fontSize: 12.5 }}>
+                                  {getPackDisplayName(rp.pack_key)}
+                                </div>
                               )}
                             </td>
+                            {debugMode ? (
+                              <td>
+                                {rp.tofuBadge === "pinned" ? (
+                                  <span className="badge badge-emerald">
+                                    <ShieldCheck size={11} />
+                                    <span>Pinned</span>
+                                  </span>
+                                ) : rp.tofuBadge === "key_present" ? (
+                                  <span className="badge badge-cyan">
+                                    <ShieldCheck size={11} />
+                                    <span>Signed</span>
+                                  </span>
+                                ) : rp.tofuBadge === "key_mismatch" ? (
+                                  <span className="badge badge-rose">
+                                    <ShieldAlert size={11} />
+                                    <span>Key Changed!</span>
+                                  </span>
+                                ) : (
+                                  <span className="badge badge-amber">
+                                    <span>Unsigned</span>
+                                  </span>
+                                )}
+                              </td>
+                            ) : null}
                             <td>
                               {rp.syncState === "ready" ? (
                                 <span className="badge badge-emerald">
                                   <CheckCircle2 size={11} />
-                                  <span>Matched</span>
+                                  <span>{debugMode ? "Matched" : "Ready"}</span>
                                 </span>
                               ) : rp.syncState === "outdated" ? (
                                 <span className="badge badge-amber">
-                                  <span>Update Needed</span>
+                                  <span>
+                                    {debugMode ? "Update Needed" : "Needs Sync"}
+                                  </span>
                                 </span>
                               ) : (
                                 <span className="badge badge-rose">
-                                  <span>Not Installed</span>
+                                  <span>
+                                    {debugMode ? "Not Installed" : "Needs Sync"}
+                                  </span>
                                 </span>
                               )}
                             </td>

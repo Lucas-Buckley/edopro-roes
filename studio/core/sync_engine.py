@@ -136,6 +136,7 @@ def _default_settings() -> dict[str, Any]:
     return {
         "conflict_policy": str(STUDIO_SETTINGS_DEFAULTS["conflict_policy"]),
         "allow_vanilla_lan_override": bool(STUDIO_SETTINGS_DEFAULTS["allow_vanilla_lan_override"]),
+        "debug_mode": bool(STUDIO_SETTINGS_DEFAULTS["debug_mode"]),
         "auto_subscribe_followed_creators": list(
             STUDIO_SETTINGS_DEFAULTS["auto_subscribe_followed_creators"]
         ),
@@ -286,6 +287,8 @@ def _normalize_settings(
             settings["allow_vanilla_lan_override"] = bool(
                 raw_settings["allow_vanilla_lan_override"]
             )
+        if "debug_mode" in raw_settings:
+            settings["debug_mode"] = bool(raw_settings["debug_mode"])
         if "github_oauth_client_id" in raw_settings:
             settings["github_oauth_client_id"] = str(
                 raw_settings.get("github_oauth_client_id") or ""
@@ -3214,6 +3217,12 @@ def update_settings(profile: Path | str, patch: dict[str, Any]) -> dict[str, Any
             if not isinstance(val, bool):
                 raise ValueError("allow_vanilla_lan_override must be a boolean")
             settings["allow_vanilla_lan_override"] = val
+
+        if "debug_mode" in patch:
+            val = patch["debug_mode"]
+            if not isinstance(val, bool):
+                raise ValueError("debug_mode must be a boolean")
+            settings["debug_mode"] = val
 
         if "conflict_policy" in patch:
             pol = str(patch["conflict_policy"] or "").strip()

@@ -42,6 +42,7 @@ import {
   type CardInspectorData,
   type CardLookupFn,
 } from "./CardInspectorPanel";
+import { useDebugMode } from "../../context/DebugModeContext";
 
 export interface CardActionPill {
   id: string;
@@ -257,6 +258,24 @@ function toInspectorData(
   };
 }
 
+function formatWinReason(winType: number, isDraw: boolean): string {
+  if (isDraw) return "Duel Ended in a Draw";
+  switch (winType) {
+    case 0:
+      return "Victory by Surrender";
+    case 1:
+      return "Victory — Opponent's LP reached 0";
+    case 2:
+      return "Victory by Deck Out";
+    case 3:
+      return "Victory by Time Limit";
+    case 4:
+      return "Victory by Disconnect";
+    default:
+      return winType >= 0x10 ? "Victory by Special Condition" : "Victory";
+  }
+}
+
 export function DuelField({
   boardState,
   playerNames,
@@ -268,6 +287,7 @@ export function DuelField({
   onSurrender,
   surrenderDisabled = false,
 }: DuelFieldProps) {
+  const { debugMode } = useDebugMode();
   const bottomIdx: 0 | 1 = boardState.localPlayer === 1 ? 1 : 0;
   const topIdx: 0 | 1 = bottomIdx === 0 ? 1 : 0;
   const bottomPlayer = boardState.players[bottomIdx];
@@ -637,7 +657,8 @@ export function DuelField({
                   : "Duel Ended in a Draw"}
               </strong>
               <span style={{ fontSize: 12, color: "var(--text-secondary)", marginLeft: 8 }}>
-                (Reason code: {boardState.winner.winType})
+                {formatWinReason(boardState.winner.winType, boardState.winner.player > 1)}
+                {debugMode ? ` (Reason code: ${boardState.winner.winType})` : ""}
               </span>
             </div>
           </div>
@@ -654,7 +675,7 @@ export function DuelField({
             P{bottomIdx + 1}
           </span>
           <div className="duel-player-meta">
-            <div className="duel-player-name">{playerNames[bottomIdx]} (You / Bottom)</div>
+            <div className="duel-player-name">{playerNames[bottomIdx]} (You)</div>
             <div className={lpClass(bottomPlayer.lp)}>{bottomPlayer.lp} LP</div>
           </div>
         </div>
@@ -724,7 +745,7 @@ export function DuelField({
 
         <div className="duel-player-hud is-right">
           <div className="duel-player-meta">
-            <div className="duel-player-name">{playerNames[topIdx]} (Opp / Top)</div>
+            <div className="duel-player-name">{playerNames[topIdx]} (Opponent)</div>
             <div className={lpClass(topPlayer.lp)}>{topPlayer.lp} LP</div>
           </div>
           <span

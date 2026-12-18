@@ -34,6 +34,8 @@ import {
   type WorkspacePackSummary,
 } from "../api/client";
 import { createArtErrorHandler, useArtUrl } from "../api/useArtUrl";
+import { FieldLabel } from "../components/FieldLabel";
+import { useDebugMode } from "../context/DebugModeContext";
 
 export interface DeckBuilderPageProps {
   onPlaytestDeck?: (deckId: string) => void;
@@ -272,7 +274,8 @@ function formatFrameLabel(typeVal: number): string {
 
 function resolveRaceName(
   raceVal: number,
-  mechanics?: MechanicsDescriptor | null
+  mechanics?: MechanicsDescriptor | null,
+  debugMode = false
 ): string {
   if (!raceVal) return "";
   if (RACE_LABELS[raceVal]) return RACE_LABELS[raceVal];
@@ -280,11 +283,11 @@ function resolveRaceName(
     for (const item of mechanics.custom_races) {
       const val = raceValueFromDescriptor(item);
       if (val === raceVal) {
-        return String(item.name || item.label || `Custom Race (${raceVal})`);
+        return String(item.name || item.label || (debugMode ? `Custom Race (${raceVal})` : "Custom Type"));
       }
     }
   }
-  return `Race 0x${raceVal.toString(16)}`;
+  return debugMode ? `Race 0x${raceVal.toString(16)}` : "Custom Type";
 }
 
 function matchesCardTypeFilter(typeVal: number, filter: string): boolean {
@@ -411,14 +414,15 @@ function normalizeDeckMetaCard(m: DeckCardMetadata): CatalogCard {
 
 function formatQuickStats(
   card: CatalogCard,
-  mechanics?: MechanicsDescriptor | null
+  mechanics?: MechanicsDescriptor | null,
+  debugMode = false
 ): string {
   const frame = formatFrameLabel(card.type);
   if ((card.type & TYPE_MONSTER) === 0) {
     return frame;
   }
   const attr = ATTRIBUTE_LABELS[card.attribute] || "";
-  const race = resolveRaceName(card.race, mechanics);
+  const race = resolveRaceName(card.race, mechanics, debugMode);
   const isLink = (card.type & TYPE_LINK) !== 0;
   const isXyz = (card.type & TYPE_XYZ) !== 0;
   const lv = isLink
@@ -488,6 +492,7 @@ export function DeckBuilderPage({
   onRefresh,
   notify,
 }: DeckBuilderPageProps): JSX.Element {
+  const { debugMode } = useDebugMode();
   const [inlineToast, setInlineToast] = useState<{
     tone: "success" | "error" | "info";
     message: string;
@@ -554,7 +559,9 @@ export function DeckBuilderPage({
   const [creatingDeck, setCreatingDeck] = useState(false);
 
   const [importModalOpen, setImportModalOpen] = useState(false);
+  const [importDeckNameInput, setImportDeckNameInput] = useState("");
   const [importDeckIdInput, setImportDeckIdInput] = useState("");
+  const [importDeckIdTouched, setImportDeckIdTouched] = useState(false);
   const [importYdkText, setImportYdkText] = useState("");
   const [importingYdk, setImportingYdk] = useState(false);
 
@@ -887,6 +894,21 @@ export function DeckBuilderPage({
     return counts;
   }, [extraCards, mainCards, sideCards]);
 
+  const packDisplayNameByKey = useMemo(() => {
+    const map: Record<string, string> = {};
+    for (const c of customCards) {
+      if (c.pack_key && c.pack_display_name) {
+        map[c.pack_key] = c.pack_display_name;
+      }
+    }
+    for (const cp of activeDeckMeta?.custom_packs ?? []) {
+      if (cp.pack_key && !map[cp.pack_key]) {
+        map[cp.pack_key] = cp.pack_id || cp.pack_key;
+      }
+    }
+    return map;
+  }, [activeDeckMeta, customCards]);
+
   // Live Custom-Card Guard computation
   const customGuard = useMemo(() => {
     const allCodes = [...mainCards, ...extraCards, ...sideCards];
@@ -1045,7 +1067,12 @@ export function DeckBuilderPage({
       const targetId = (overrideId || activeDeckId).trim();
       if (!targetId) {
         setNewDeckModalOpen(true);
-        emitNotify("Choose a safe Deck ID first to save this deck.", "info");
+        emitNotify(
+          debugMode
+            ? "Choose a safe Deck ID first to save this deck."
+            : "Name your new deck first to save it.",
+          "info"
+        );
         return null;
       }
       if (!DECK_ID_REGEX.test(targetId)) {
@@ -1067,7 +1094,12 @@ export function DeckBuilderPage({
         applyDeckDetail(res.deck);
         await loadDecksList(res.deck.id);
         await onRefresh?.();
-        emitNotify(`Saved deck "${res.deck.name}" (${res.deck.id}).`, "success");
+        emitNotify(
+          debugMode
+            ? `Saved deck "${res.deck.name}" (${res.deck.id}).`
+            : `Saved deck "${res.deck.name}".`,
+          "success"
+        );
         return res.deck;
       } catch (err) {
         const msg =
@@ -1085,6 +1117,7 @@ export function DeckBuilderPage({
     [
       activeDeckId,
       applyDeckDetail,
+      debugMode,
       deckName,
       emitNotify,
       extraCards,
@@ -1097,10 +1130,18 @@ export function DeckBuilderPage({
 
   const handleCreateDeckSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    const safeId = newDeckIdInput.trim();
+    const trimmedName = newDeckNameInput.trim();
+    const derivedId =
+      sanitizeDeckId(trimmedName) ||
+      (trimmedName ? `deck-${Date.now().toString(36)}` : "");
+    const safeId = debugMode
+      ? newDeckIdInput.trim()
+      : newDeckIdInput.trim() || derivedId;
     if (!DECK_ID_REGEX.test(safeId)) {
       emitNotify(
-        "Deck ID must be 1-64 characters: lowercase letters, digits, '-' or '_'.",
+        debugMode
+          ? "Deck ID must be 1-64 characters: lowercase letters, digits, '-' or '_'."
+          : "Enter a deck name first.",
         "error"
       );
       return;
@@ -1112,7 +1153,7 @@ export function DeckBuilderPage({
         main: [],
         extra: [],
         side: [],
-        name: newDeckNameInput.trim() || safeId,
+        name: trimmedName || safeId,
       });
       setNewDeckModalOpen(false);
       setNewDeckIdInput("");
@@ -1121,7 +1162,10 @@ export function DeckBuilderPage({
       applyDeckDetail(res.deck);
       await loadDecksList(res.deck.id);
       await onRefresh?.();
-      emitNotify(`Created new deck "${res.deck.id}".`, "success");
+      emitNotify(
+        `Created new deck "${res.deck.name || res.deck.id}".`,
+        "success"
+      );
     } catch (err) {
       emitNotify(
         err instanceof Error ? err.message : "Failed to create deck",
@@ -1136,12 +1180,14 @@ export function DeckBuilderPage({
     if (!activeDeckId) return;
     setDeletingDeck(true);
     try {
+      const deletedLabel = debugMode
+        ? activeDeckId
+        : deckName || activeDeckMeta?.name || activeDeckId;
       await studioApi.deleteDeck(activeDeckId);
-      const deletedId = activeDeckId;
       setDeleteConfirmOpen(false);
       await loadDecksList();
       await onRefresh?.();
-      emitNotify(`Deleted deck "${deletedId}".`, "success");
+      emitNotify(`Deleted deck "${deletedLabel}".`, "success");
     } catch (err) {
       emitNotify(
         err instanceof Error ? err.message : "Failed to delete deck",
@@ -1190,8 +1236,11 @@ export function DeckBuilderPage({
     try {
       const text = await file.text();
       setImportYdkText(text);
-      if (!importDeckIdInput.trim()) {
-        const stem = file.name.replace(/\.[^.]+$/, "");
+      const stem = file.name.replace(/\.[^.]+$/, "");
+      if (!importDeckNameInput.trim() && stem) {
+        setImportDeckNameInput(stem);
+      }
+      if (!importDeckIdTouched && !importDeckIdInput.trim()) {
         setImportDeckIdInput(sanitizeDeckId(stem) || "imported-deck");
       }
     } catch {
@@ -1203,7 +1252,12 @@ export function DeckBuilderPage({
 
   const handleImportYdkSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    const safeId = importDeckIdInput.trim();
+    const trimmedName = importDeckNameInput.trim();
+    const derivedId =
+      sanitizeDeckId(trimmedName) ||
+      importDeckIdInput.trim() ||
+      `imported-deck-${Date.now().toString(36)}`;
+    const safeId = debugMode ? importDeckIdInput.trim() : derivedId;
     if (!DECK_ID_REGEX.test(safeId)) {
       emitNotify(
         "Target Deck ID must match ^[a-z0-9_-]{1,64}$ (lowercase, digits, '-', '_').",
@@ -1221,17 +1275,35 @@ export function DeckBuilderPage({
         id: safeId,
         ydk_text: importYdkText,
       });
+      let finalDeck = res.deck;
+      if (trimmedName && trimmedName !== res.deck.name) {
+        const renamed = await studioApi
+          .saveDeck({
+            id: res.deck.id,
+            main: res.deck.main,
+            extra: res.deck.extra,
+            side: res.deck.side,
+            name: trimmedName,
+          })
+          .catch(() => null);
+        if (renamed?.deck) {
+          finalDeck = renamed.deck;
+        }
+      }
       setImportModalOpen(false);
+      setImportDeckNameInput("");
       setImportDeckIdInput("");
+      setImportDeckIdTouched(false);
       setImportYdkText("");
-      applyDeckDetail(res.deck);
-      await loadDecksList(res.deck.id);
+      applyDeckDetail(finalDeck);
+      await loadDecksList(finalDeck.id);
       await onRefresh?.();
-      const warnCount = res.deck.warnings?.length || 0;
+      const warnCount = finalDeck.warnings?.length || 0;
+      const deckLabel = debugMode ? finalDeck.id : finalDeck.name || finalDeck.id;
       emitNotify(
         warnCount > 0
-          ? `Imported "${res.deck.id}" with ${warnCount} warning(s).`
-          : `Imported "${res.deck.id}" (${res.deck.main_count}/${res.deck.extra_count}/${res.deck.side_count}).`,
+          ? `Imported "${deckLabel}" with ${warnCount} warning(s).`
+          : `Imported "${deckLabel}" (${finalDeck.main_count}/${finalDeck.extra_count}/${finalDeck.side_count}).`,
         warnCount > 0 ? "info" : "success"
       );
     } catch (err) {
@@ -1342,13 +1414,19 @@ export function DeckBuilderPage({
         <div>
           <h1 className="page-title">
             <Layers size={22} color="var(--accent-amber)" />
-            <span>Deck Builder &amp; .ydk Editor</span>
+            <span>Deck Builder</span>
           </h1>
           <p className="page-subtitle">
-            Build hybrid decks with official Yu-Gi-Oh! cards and custom pack
-            cards, import or export <span className="mono">.ydk</span> files,
-            inspect custom mechanics, and launch straight into playtest or
-            friend rooms.
+            {debugMode ? (
+              <>
+                Build hybrid decks with official Yu-Gi-Oh! cards and custom pack
+                cards, import or export <span className="mono">.ydk</span> files,
+                inspect custom mechanics, and launch straight into playtest or
+                friend rooms.
+              </>
+            ) : (
+              "Build decks with official Yu-Gi-Oh! and custom cards, import or export deck files, and launch into playtest or friend rooms."
+            )}
           </p>
         </div>
 
@@ -1441,9 +1519,11 @@ export function DeckBuilderPage({
       <section className="toolbar-strip db-selector-bar" aria-label="Deck selector and file operations">
         <div className="db-selector-left">
           <div className="db-inline-field">
-            <label className="field-label" htmlFor="db-deck-select">
-              Saved Deck
-            </label>
+            <FieldLabel
+              htmlFor="db-deck-select"
+              label="Saved Deck"
+              tooltip="Choose one of your saved decks to view or edit."
+            />
             <select
               id="db-deck-select"
               className="select"
@@ -1457,7 +1537,8 @@ export function DeckBuilderPage({
               ) : null}
               {decks.map((d) => (
                 <option key={d.id} value={d.id}>
-                  {d.name} ({d.id}) · {d.main_count}/{d.extra_count}/
+                  {d.name}
+                  {debugMode ? ` (${d.id})` : ""} · {d.main_count}/{d.extra_count}/
                   {d.side_count}
                   {d.has_custom_cards ? " [Custom]" : ""}
                 </option>
@@ -1466,9 +1547,11 @@ export function DeckBuilderPage({
           </div>
 
           <div className="db-inline-field db-name-field">
-            <label className="field-label" htmlFor="db-deck-name-input">
-              Deck Name
-            </label>
+            <FieldLabel
+              htmlFor="db-deck-name-input"
+              label="Deck Name"
+              tooltip="Friendly display name shown in your deck list and duel rooms."
+            />
             <input
               id="db-deck-name-input"
               type="text"
@@ -1484,9 +1567,11 @@ export function DeckBuilderPage({
           </div>
 
           {activeDeckId ? (
-            <span className="badge mono" title="Deck file ID">
-              {activeDeckId}.ydk
-            </span>
+            debugMode ? (
+              <span className="badge mono" title="Deck file ID">
+                {activeDeckId}.ydk
+              </span>
+            ) : null
           ) : (
             <span className="badge badge-amber">Unsaved Draft</span>
           )}
@@ -1511,7 +1596,9 @@ export function DeckBuilderPage({
             type="button"
             className="btn btn-sm"
             onClick={() => {
+              setImportDeckNameInput("");
               setImportDeckIdInput(activeDeckId || "");
+              setImportDeckIdTouched(false);
               setImportModalOpen(true);
             }}
           >
@@ -1565,9 +1652,14 @@ export function DeckBuilderPage({
             customGuard.unresolvedCustomCount > 0) ? (
             <div className="db-guard-packs">
               {customGuard.customPackIds.map((pid) => (
-                <span key={pid} className="badge badge-cyan mono">
+                <span
+                  key={pid}
+                  className={`badge badge-cyan${debugMode ? " mono" : ""}`}
+                >
                   <Sparkles size={11} />
-                  <span>{pid}</span>
+                  <span>
+                    {debugMode ? pid : packDisplayNameByKey[pid] || pid}
+                  </span>
                 </span>
               ))}
               {customGuard.unresolvedCustomCount > 0 ? (
@@ -1691,8 +1783,14 @@ export function DeckBuilderPage({
           {searchSource !== "custom" && !officialAvailable ? (
             <div className="callout callout-cyan" style={{ marginBottom: 10 }}>
               <span>
-                Official <span className="mono">cards.cdb</span> is not loaded
-                in this environment. Custom cards and passcodes still work.
+                {debugMode ? (
+                  <>
+                    Official <span className="mono">cards.cdb</span> is not loaded
+                    in this environment. Custom cards and passcodes still work.
+                  </>
+                ) : (
+                  "Official card database is not loaded yet."
+                )}
               </span>
             </div>
           ) : null}
@@ -1748,21 +1846,29 @@ export function DeckBuilderPage({
                       </div>
 
                       <div className="db-search-sub">
-                        {formatQuickStats(card, mech)}
+                        {formatQuickStats(card, mech, debugMode)}
                       </div>
 
                       <div className="db-search-badges">
                         {card.is_custom ? (
-                          <span className="badge badge-cyan" title={card.pack_key || ""}>
+                          <span
+                            className="badge badge-cyan"
+                            title={debugMode ? card.pack_key || "" : undefined}
+                          >
                             <Sparkles size={10} />
                             <span>
                               {card.source === "workspace" ? "Draft" : "Custom"} ·{" "}
-                              {card.pack_id || card.pack_key || "pack"}
+                              {debugMode
+                                ? card.pack_id || card.pack_key || "pack"
+                                : card.pack_display_name ||
+                                  (card.pack_key && packDisplayNameByKey[card.pack_key]) ||
+                                  card.pack_id ||
+                                  "Custom Pack"}
                             </span>
                           </span>
-                        ) : (
+                        ) : debugMode ? (
                           <span className="badge mono">{card.passcode}</span>
-                        )}
+                        ) : null}
                       </div>
 
                       <div
@@ -2127,7 +2233,7 @@ export function DeckBuilderPage({
               <BookOpen size={16} color="var(--accent-cyan)" />
               <span>Card Inspector</span>
             </h2>
-            {selectedCard ? (
+            {debugMode && selectedCard ? (
               <span className="badge mono">#{selectedCard.passcode}</span>
             ) : null}
           </div>
@@ -2192,7 +2298,12 @@ export function DeckBuilderPage({
                             <Sparkles size={10} />
                             <span>
                               Custom ·{" "}
-                              {selectedCard.pack_key || "Custom Pack"}
+                              {debugMode
+                                ? selectedCard.pack_key || "Custom Pack"
+                                : selectedCard.pack_display_name ||
+                                  (selectedCard.pack_key &&
+                                    packDisplayNameByKey[selectedCard.pack_key]) ||
+                                  "Custom Pack"}
                             </span>
                           </span>
                         ) : (
@@ -2270,7 +2381,8 @@ export function DeckBuilderPage({
                           <span className="db-stat-val">
                             {resolveRaceName(
                               selectedCard.race,
-                              selectedMechanics
+                              selectedMechanics,
+                              debugMode
                             ) || "—"}
                           </span>
                         </div>
@@ -2361,8 +2473,13 @@ export function DeckBuilderPage({
                     <div>
                       <strong>
                         Pack:{" "}
-                        <span className="mono">
-                          {selectedCard.pack_key || "Unindexed Custom Pack"}
+                        <span className={debugMode ? "mono" : undefined}>
+                          {debugMode
+                            ? selectedCard.pack_key || "Unindexed Custom Pack"
+                            : selectedCard.pack_display_name ||
+                              (selectedCard.pack_key &&
+                                packDisplayNameByKey[selectedCard.pack_key]) ||
+                              "Custom Pack"}
                         </span>
                       </strong>
                       <div style={{ marginTop: 3 }}>
@@ -2385,7 +2502,8 @@ export function DeckBuilderPage({
                     </div>
                   ) : null}
 
-                  {selectedCard.functional_classes &&
+                  {debugMode &&
+                  selectedCard.functional_classes &&
                   selectedCard.functional_classes.length > 0 ? (
                     <div className="db-mech-block">
                       <div className="db-stat-label">Functional Classes</div>
@@ -2411,12 +2529,14 @@ export function DeckBuilderPage({
                                 "Custom Race"
                             )}
                           </span>
-                          <span className="badge mono">
-                            {String(
-                              selectedCustomRace.hex ||
-                                `bit ${selectedCustomRace.bit ?? "?"}`
-                            )}
-                          </span>
+                          {debugMode ? (
+                            <span className="badge mono">
+                              {String(
+                                selectedCustomRace.hex ||
+                                  `bit ${selectedCustomRace.bit ?? "?"}`
+                              )}
+                            </span>
+                          ) : null}
                         </div>
                         {selectedCustomRace.summary ? (
                           <p className="db-mech-item-desc">
@@ -2427,17 +2547,25 @@ export function DeckBuilderPage({
                     </div>
                   ) : null}
 
-                  {selectedCustomSetcodes.length > 0 ? (
+                  {(debugMode
+                    ? selectedCustomSetcodes
+                    : selectedCustomSetcodes.filter((sc) => Boolean(sc.name))
+                  ).length > 0 ? (
                     <div className="db-mech-block">
                       <div className="db-stat-label">Archetype Setcodes</div>
                       <div className="list-stack">
-                        {selectedCustomSetcodes.map((sc) => (
+                        {(debugMode
+                          ? selectedCustomSetcodes
+                          : selectedCustomSetcodes.filter((sc) => Boolean(sc.name))
+                        ).map((sc) => (
                           <div key={sc.code} className="db-mech-item">
                             <div className="db-mech-item-title">
                               <span>{sc.name || "Setcode"}</span>
-                              <span className="badge badge-amber mono">
-                                {sc.hex}
-                              </span>
+                              {debugMode ? (
+                                <span className="badge badge-amber mono">
+                                  {sc.hex}
+                                </span>
+                              ) : null}
                             </div>
                             {sc.summary ? (
                               <p className="db-mech-item-desc">{sc.summary}</p>
@@ -2497,7 +2625,7 @@ export function DeckBuilderPage({
                                       kw.name || kw.keyword || `Keyword ${idx + 1}`
                                     )}
                                   </span>
-                                  {kw.helper ? (
+                                  {debugMode && kw.helper ? (
                                     <span className="badge mono">
                                       {String(kw.helper)}
                                     </span>
@@ -2529,7 +2657,7 @@ export function DeckBuilderPage({
                                   <span>
                                     {String(cc.name || `Counter ${idx + 1}`)}
                                   </span>
-                                  {cc.hex || cc.id ? (
+                                  {debugMode && (cc.hex || cc.id) ? (
                                     <span className="badge badge-emerald mono">
                                       {String(cc.hex || cc.id)}
                                     </span>
@@ -2559,8 +2687,14 @@ export function DeckBuilderPage({
                     </>
                   ) : (
                     <div className="db-empty-mini">
-                      No <span className="mono">mechanics.json</span> descriptor
-                      found for this custom card&apos;s pack.
+                      {debugMode ? (
+                        <>
+                          No <span className="mono">mechanics.json</span> descriptor
+                          found for this custom card&apos;s pack.
+                        </>
+                      ) : (
+                        "No custom mechanic details found for this pack."
+                      )}
                     </div>
                   )}
                 </div>
@@ -2585,16 +2719,28 @@ export function DeckBuilderPage({
                 <h2 id="new-deck-modal-title" className="modal-title">
                   Create New Deck
                 </h2>
-                <p
-                  style={{
-                    margin: "4px 0 0",
-                    fontSize: 12,
-                    color: "var(--text-secondary)",
-                  }}
-                >
-                  Deck IDs must match{" "}
-                  <span className="mono">^[a-z0-9_-]&#123;1,64&#125;$</span>.
-                </p>
+                {debugMode ? (
+                  <p
+                    style={{
+                      margin: "4px 0 0",
+                      fontSize: 12,
+                      color: "var(--text-secondary)",
+                    }}
+                  >
+                    Deck IDs must match{" "}
+                    <span className="mono">^[a-z0-9_-]&#123;1,64&#125;$</span>.
+                  </p>
+                ) : (
+                  <p
+                    style={{
+                      margin: "4px 0 0",
+                      fontSize: 12,
+                      color: "var(--text-secondary)",
+                    }}
+                  >
+                    Choose a name for your new deck.
+                  </p>
+                )}
               </div>
               <button
                 type="button"
@@ -2609,9 +2755,11 @@ export function DeckBuilderPage({
             <form onSubmit={(e) => void handleCreateDeckSubmit(e)}>
               <div className="list-stack" style={{ gap: 12 }}>
                 <div className="field-group">
-                  <label className="field-label" htmlFor="new-deck-name-input">
-                    Display Name
-                  </label>
+                  <FieldLabel
+                    htmlFor="new-deck-name-input"
+                    label="Display Name"
+                    tooltip="Name shown in your saved decks list and duel rooms."
+                  />
                   <input
                     id="new-deck-name-input"
                     type="text"
@@ -2620,40 +2768,45 @@ export function DeckBuilderPage({
                     onChange={(e) => {
                       const val = e.target.value;
                       setNewDeckNameInput(val);
-                      if (!newDeckIdTouched) {
+                      if (!newDeckIdTouched || !debugMode) {
                         setNewDeckIdInput(sanitizeDeckId(val));
                       }
                     }}
                     placeholder="e.g. Astral Knights Hybrid"
                     aria-label="New deck display name"
                     autoFocus
+                    required={!debugMode}
                   />
                 </div>
 
-                <div className="field-group">
-                  <label className="field-label" htmlFor="new-deck-id-input">
-                    Safe Deck ID *
-                  </label>
-                  <input
-                    id="new-deck-id-input"
-                    type="text"
-                    className="input mono"
-                    value={newDeckIdInput}
-                    onChange={(e) => {
-                      setNewDeckIdTouched(true);
-                      setNewDeckIdInput(e.target.value);
-                    }}
-                    placeholder="e.g. astral-knights-hybrid"
-                    aria-label="New deck ID"
-                    required
-                  />
-                  {newDeckIdInput && !DECK_ID_REGEX.test(newDeckIdInput.trim()) ? (
-                    <span style={{ fontSize: 11.5, color: "var(--accent-rose)" }}>
-                      Use only lowercase letters, digits, hyphens (-), or
-                      underscores (_), 1–64 chars.
-                    </span>
-                  ) : null}
-                </div>
+                {debugMode ? (
+                  <div className="field-group">
+                    <FieldLabel
+                      htmlFor="new-deck-id-input"
+                      label="Safe Deck ID *"
+                      tooltip="Unique slug used for the .ydk filename (lowercase letters, digits, hyphens, underscores)."
+                    />
+                    <input
+                      id="new-deck-id-input"
+                      type="text"
+                      className="input mono"
+                      value={newDeckIdInput}
+                      onChange={(e) => {
+                        setNewDeckIdTouched(true);
+                        setNewDeckIdInput(e.target.value);
+                      }}
+                      placeholder="e.g. astral-knights-hybrid"
+                      aria-label="New deck ID"
+                      required
+                    />
+                    {newDeckIdInput && !DECK_ID_REGEX.test(newDeckIdInput.trim()) ? (
+                      <span style={{ fontSize: 11.5, color: "var(--accent-rose)" }}>
+                        Use only lowercase letters, digits, hyphens (-), or
+                        underscores (_), 1–64 chars.
+                      </span>
+                    ) : null}
+                  </div>
+                ) : null}
               </div>
 
               <div className="modal-footer">
@@ -2668,7 +2821,10 @@ export function DeckBuilderPage({
                   type="submit"
                   className="btn btn-primary"
                   disabled={
-                    creatingDeck || !DECK_ID_REGEX.test(newDeckIdInput.trim())
+                    creatingDeck ||
+                    (debugMode
+                      ? !DECK_ID_REGEX.test(newDeckIdInput.trim())
+                      : !newDeckNameInput.trim())
                   }
                 >
                   <FolderPlus size={14} />
@@ -2719,31 +2875,65 @@ export function DeckBuilderPage({
             <form onSubmit={(e) => void handleImportYdkSubmit(e)}>
               <div className="list-stack" style={{ gap: 12 }}>
                 <div className="field-group">
-                  <label className="field-label" htmlFor="import-deck-id-input">
-                    Target Deck ID *
-                  </label>
-                  <input
-                    id="import-deck-id-input"
-                    type="text"
-                    className="input mono"
-                    value={importDeckIdInput}
-                    onChange={(e) => setImportDeckIdInput(e.target.value)}
-                    placeholder="e.g. imported-deck"
-                    aria-label="Import deck ID"
-                    required
+                  <FieldLabel
+                    htmlFor="import-deck-name-input"
+                    label="Deck Name"
+                    optional
+                    tooltip="Friendly display name for the imported deck."
                   />
-                  {importDeckIdInput &&
-                  !DECK_ID_REGEX.test(importDeckIdInput.trim()) ? (
-                    <span style={{ fontSize: 11.5, color: "var(--accent-rose)" }}>
-                      Deck ID must match ^[a-z0-9_-]&#123;1,64&#125;$.
-                    </span>
-                  ) : null}
+                  <input
+                    id="import-deck-name-input"
+                    type="text"
+                    className="input"
+                    value={importDeckNameInput}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setImportDeckNameInput(val);
+                      if (!importDeckIdTouched || !debugMode) {
+                        setImportDeckIdInput(sanitizeDeckId(val));
+                      }
+                    }}
+                    placeholder="e.g. Imported Tournament Deck"
+                    aria-label="Import deck display name"
+                  />
                 </div>
 
+                {debugMode ? (
+                  <div className="field-group">
+                    <FieldLabel
+                      htmlFor="import-deck-id-input"
+                      label="Target Deck ID *"
+                      tooltip="Safe filename slug matching ^[a-z0-9_-]{1,64}$."
+                    />
+                    <input
+                      id="import-deck-id-input"
+                      type="text"
+                      className="input mono"
+                      value={importDeckIdInput}
+                      onChange={(e) => {
+                        setImportDeckIdTouched(true);
+                        setImportDeckIdInput(e.target.value);
+                      }}
+                      placeholder="e.g. imported-deck"
+                      aria-label="Import deck ID"
+                      required
+                    />
+                    {importDeckIdInput &&
+                    !DECK_ID_REGEX.test(importDeckIdInput.trim()) ? (
+                      <span style={{ fontSize: 11.5, color: "var(--accent-rose)" }}>
+                        Deck ID must match ^[a-z0-9_-]&#123;1,64&#125;$.
+                      </span>
+                    ) : null}
+                  </div>
+                ) : null}
+
                 <div className="field-group">
-                  <label className="field-label" htmlFor="import-ydk-file-input">
-                    Choose .ydk File
-                  </label>
+                  <FieldLabel
+                    htmlFor="import-ydk-file-input"
+                    label="Choose .ydk File"
+                    optional
+                    tooltip="Select a .ydk deck file from your computer to populate the contents below."
+                  />
                   <input
                     id="import-ydk-file-input"
                     type="file"
@@ -2755,9 +2945,11 @@ export function DeckBuilderPage({
                 </div>
 
                 <div className="field-group">
-                  <label className="field-label" htmlFor="import-ydk-textarea">
-                    .ydk Contents *
-                  </label>
+                  <FieldLabel
+                    htmlFor="import-ydk-textarea"
+                    label=".ydk Contents *"
+                    tooltip="Paste .ydk deck lines or load a file above."
+                  />
                   <textarea
                     id="import-ydk-textarea"
                     className="textarea mono"
@@ -2784,7 +2976,8 @@ export function DeckBuilderPage({
                   className="btn btn-primary"
                   disabled={
                     importingYdk ||
-                    !DECK_ID_REGEX.test(importDeckIdInput.trim()) ||
+                    (debugMode &&
+                      !DECK_ID_REGEX.test(importDeckIdInput.trim())) ||
                     !importYdkText.trim()
                   }
                 >
@@ -2809,7 +3002,11 @@ export function DeckBuilderPage({
           <div className="modal" onClick={(e) => e.stopPropagation()}>
             <div className="modal-header">
               <h2 id="delete-deck-modal-title" className="modal-title">
-                Delete Deck &quot;{activeDeckId}&quot;?
+                Delete Deck &quot;
+                {debugMode
+                  ? activeDeckId
+                  : deckName || activeDeckMeta?.name || activeDeckId}
+                &quot;?
               </h2>
               <button
                 type="button"
@@ -2823,8 +3020,14 @@ export function DeckBuilderPage({
 
             <p style={{ margin: 0, color: "var(--text-secondary)" }}>
               This permanently removes{" "}
-              <span className="mono">{activeDeckId}.ydk</span> from your Studio
-              profile. This action cannot be undone.
+              {debugMode ? (
+                <span className="mono">{activeDeckId}.ydk</span>
+              ) : (
+                <strong>
+                  &quot;{deckName || activeDeckMeta?.name || activeDeckId}&quot;
+                </strong>
+              )}{" "}
+              from your Studio profile. This action cannot be undone.
             </p>
 
             <div className="modal-footer">

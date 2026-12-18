@@ -43,6 +43,7 @@ import {
 } from "../components/duel/CardInspectorPanel";
 import { DuelField } from "../components/duel/DuelField";
 import { PromptModal } from "../components/duel/PromptModal";
+import { useDebugMode } from "../context/DebugModeContext";
 import "../components/duel/duel.css";
 import {
   STOC_CHAT,
@@ -628,6 +629,7 @@ export function DuelPage({
   onRefreshStatus,
   notify,
 }: DuelPageProps) {
+  const { debugMode } = useDebugMode();
   const [mode, setMode] = useState<DuelPageMode>(() =>
     activeSession ? "multiplayer" : "sandbox"
   );
@@ -1101,6 +1103,7 @@ export function DuelPage({
             artUrl: card.has_art ? `/api/art/preview/${encodeURIComponent(info.pack_key)}/${card.passcode}.png` : undefined,
             packKey: info.pack_key,
             packId,
+            packDisplayName: info.subscription?.display_name,
             creatorId,
             creatorAnchor: info.subscription?.creator_anchor,
             sourceUrl,
@@ -1287,12 +1290,17 @@ export function DuelPage({
       emitToast(
         "error",
         "Failed to start playtest sandbox",
-        err instanceof Error ? err.message : "Could not initialize ocgcore.wasm"
+        err instanceof Error
+          ? err.message
+          : debugMode
+            ? "Could not initialize ocgcore.wasm"
+            : "Could not start playtest duel"
       );
     } finally {
       setSandboxLoading(false);
     }
   }, [
+    debugMode,
     emitToast,
     p1DeckChoice,
     p1NameInput,
@@ -1452,7 +1460,11 @@ export function DuelPage({
         case STOC_ERROR_MSG: {
           try {
             const err = decodeStocErrorMsg(payload);
-            emitToast("error", "Room Error", `Protocol error type ${err.type}`);
+            if (debugMode) {
+              emitToast("error", "Room Error", `Protocol error type ${err.type}`);
+            } else {
+              emitToast("error", "Connection Error", "A room connection error occurred.");
+            }
           } catch {
             // Ignore.
           }
@@ -1481,7 +1493,7 @@ export function DuelPage({
     return () => {
       for (const unsub of unsubs) unsub();
     };
-  }, [activeSession, emitToast, mpLocalSeat]);
+  }, [activeSession, debugMode, emitToast, mpLocalSeat]);
 
   // Lazy-fetch unknown official card metadata seen on multiplayer board.
   useEffect(() => {
@@ -1564,6 +1576,7 @@ export function DuelPage({
             artUrl: c.art?.dataUrl || c.art?.sourceUrl,
             packKey: c.pack?.packKey,
             packId: c.pack?.packId,
+            packDisplayName: c.pack?.displayName,
             creatorId: c.pack?.creatorId,
             sourceUrl: c.pack?.sourceUrl,
             type: c.type,
@@ -1666,13 +1679,17 @@ export function DuelPage({
         emitToast(
           "error",
           "Failed to initialize replay",
-          err instanceof Error ? err.message : "Invalid replay or WASM error"
+          err instanceof Error
+            ? err.message
+            : debugMode
+              ? "Invalid replay or WASM error"
+              : "Could not load duel replay"
         );
       } finally {
         setReplayLoading(false);
       }
     },
-    [emitToast]
+    [debugMode, emitToast]
   );
 
   // Auto-play timer for Replay Playback
@@ -1716,7 +1733,7 @@ export function DuelPage({
     } catch (err) {
       emitToast(
         "error",
-        "Invalid replay JSON",
+        debugMode ? "Invalid replay JSON" : "Invalid Replay File",
         err instanceof Error ? err.message : "Could not parse replay file"
       );
     }
@@ -1817,8 +1834,9 @@ export function DuelPage({
             <span>Interactive Duel Arena &amp; Replay Lab</span>
           </h1>
           <p className="page-subtitle">
-            Playtest decks in dual-seat WASM sandbox, battle live over WebSocket/WebRTC cross-play,
-            inspect custom mechanics, and play back portable JSON duel replays.
+            {debugMode
+              ? "Playtest decks in dual-seat WASM sandbox, battle live over WebSocket/WebRTC cross-play, inspect custom mechanics, and play back portable JSON duel replays."
+              : "Playtest decks locally, battle friends in cross-play rooms, and watch saved duel replays."}
           </p>
         </div>
       </div>
@@ -1916,7 +1934,7 @@ export function DuelPage({
                 onClick={() => handleExportReplayJson(recordedReplay)}
               >
                 <Download size={13} />
-                <span>Export Replay JSON</span>
+                <span>{debugMode ? "Export Replay JSON" : "Export Replay"}</span>
               </button>
               <button
                 type="button"
@@ -2012,11 +2030,17 @@ export function DuelPage({
             }}
           >
             <div style={{ fontSize: 12, color: "var(--text-secondary)" }}>
-              Runs live in-browser <span className="mono">ocgcore.wasm</span> with full chain
-              timing, zones, and <span className="mono">ReplayRecorder</span> capture.
+              {debugMode ? (
+                <>
+                  Runs live in-browser <span className="mono">ocgcore.wasm</span> with full chain
+                  timing, zones, and <span className="mono">ReplayRecorder</span> capture.
+                </>
+              ) : (
+                "Test your decks locally with full duel rules, chain timing, and automatic replay saving."
+              )}
             </div>
             <div style={{ display: "flex", gap: 8 }}>
-              {sandboxRunning && sandboxRecorderRef.current ? (
+              {debugMode && sandboxRunning && sandboxRecorderRef.current ? (
                 <button
                   type="button"
                   className="btn btn-sm btn-ghost"
@@ -2040,7 +2064,9 @@ export function DuelPage({
                 <Play size={15} />
                 <span>
                   {sandboxLoading
-                    ? "Booting ocgcore.wasm..."
+                    ? debugMode
+                      ? "Booting ocgcore.wasm..."
+                      : "Starting duel..."
                     : sandboxRunning
                       ? "Restart Playtest Duel"
                       : "Start Dual-Seat Playtest"}
@@ -2057,7 +2083,7 @@ export function DuelPage({
           <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
             <label className="btn btn-sm btn-cyan" style={{ cursor: "pointer" }}>
               <FileUp size={14} />
-              <span>Import Replay JSON</span>
+              <span>{debugMode ? "Import Replay JSON" : "Import Replay"}</span>
               <input
                 type="file"
                 accept=".json,application/json"
@@ -2168,13 +2194,19 @@ export function DuelPage({
                 onClick={() => handleExportReplayJson(loadedReplay)}
               >
                 <Download size={13} />
-                <span>Export JSON</span>
+                <span>{debugMode ? "Export JSON" : "Export Replay"}</span>
               </button>
             </div>
           ) : (
             <span style={{ fontSize: 12, color: "var(--text-secondary)" }}>
-              Load a <span className="mono">.json</span> replay file or finish a Sandbox duel to
-              watch it here.
+              {debugMode ? (
+                <>
+                  Load a <span className="mono">.json</span> replay file or finish a Sandbox duel to
+                  watch it here.
+                </>
+              ) : (
+                "Load a saved replay file or finish a playtest duel to watch it here."
+              )}
             </span>
           )}
         </div>
@@ -2221,31 +2253,33 @@ export function DuelPage({
               surrenderDisabled={mode === "multiplayer" && mpEnded}
             />
 
-            {/* Duel Event Log */}
-            <div className="duel-log-box">
-              <div
-                style={{
-                  display: "flex",
-                  alignItems: "center",
-                  justifyContent: "space-between",
-                }}
-              >
-                <strong style={{ fontSize: 12.5 }}>Duel Activity Log</strong>
-                <span className="mono" style={{ fontSize: 11, color: "var(--text-muted)" }}>
-                  {activeBoard.logs.length} events
-                </span>
+            {/* Duel Event Log (Debug Mode only) */}
+            {debugMode ? (
+              <div className="duel-log-box">
+                <div
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                  }}
+                >
+                  <strong style={{ fontSize: 12.5 }}>Duel Activity Log</strong>
+                  <span className="mono" style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                    {activeBoard.logs.length} events
+                  </span>
+                </div>
+                <div className="duel-log-scroll">
+                  {activeBoard.logs
+                    .slice(-40)
+                    .reverse()
+                    .map((entry, idx) => (
+                      <div key={`${entry.msgId}-${idx}`} className="duel-log-entry">
+                        {entry.summary}
+                      </div>
+                    ))}
+                </div>
               </div>
-              <div className="duel-log-scroll">
-                {activeBoard.logs
-                  .slice(-40)
-                  .reverse()
-                  .map((entry, idx) => (
-                    <div key={`${entry.msgId}-${idx}`} className="duel-log-entry">
-                      {entry.summary}
-                    </div>
-                  ))}
-              </div>
-            </div>
+            ) : null}
           </div>
 
           <div className="duel-sidebar-col">
@@ -2325,7 +2359,9 @@ export function DuelPage({
           </h3>
           <p>
             {mode === "replay"
-              ? "Import a portable RecordedDuelReplay JSON file above, or run a Sandbox duel and click Watch Replay."
+              ? debugMode
+                ? "Import a portable RecordedDuelReplay JSON file above, or run a Sandbox duel and click Watch Replay."
+                : "Import a saved duel replay file above, or finish a playtest duel and click Watch Replay."
               : mode === "multiplayer"
                 ? "Start or join a cross-play duel from Play & Host Room to view the live board here."
                 : "Select Player 1 and Player 2 decks above (or use the built-in Starter decks) and click Start Dual-Seat Playtest."}

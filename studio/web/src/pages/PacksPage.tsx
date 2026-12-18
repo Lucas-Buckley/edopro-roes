@@ -15,6 +15,7 @@ import {
   FolderSync,
   GitCompare,
   Globe,
+  HelpCircle,
   KeyRound,
   Layers,
   Link2,
@@ -22,10 +23,7 @@ import {
   Plug,
   Plus,
   RefreshCw,
-  RotateCcw,
-  Save,
   Search,
-  Settings,
   Shield,
   ShieldAlert,
   ShieldCheck,
@@ -50,7 +48,6 @@ import {
   type ConflictReport,
   type ConflictsResponse,
   type FollowedCreatorEntry,
-  type P2PTunnelMode,
   type PackInfoResponse,
   type PackSubscription,
   type PreviewProfileBundleResponse,
@@ -63,8 +60,11 @@ import {
   createArtErrorHandler,
   useArtUrl,
 } from "../api/useArtUrl";
+import { loadStoredWebSettings } from "../api/webSettingsStorage";
 import { BrowserWorkerTransport } from "../api/workerTransport";
+import { FieldLabel } from "../components/FieldLabel";
 import type { ToastKind } from "../components/ToastBanner";
+import { useDebugMode } from "../context/DebugModeContext";
 import {
   CompanionBridgeClient,
   DEFAULT_COMPANION_PORTS,
@@ -76,54 +76,6 @@ import {
   syncVfsToDirectory,
   type StorageQuotaInfo,
 } from "../runtime/vfsStorage";
-
-interface StoredWebSettings {
-  edgeProxyUrl?: string;
-  webRelayUrl?: string;
-  officialArtCdnTemplate?: string;
-}
-
-const WEB_SETTINGS_STORAGE_KEY = "edopro_studio_web_settings_v1";
-
-function loadStoredWebSettings(): StoredWebSettings {
-  try {
-    if (typeof window === "undefined" || !window.localStorage) {
-      return {};
-    }
-    const raw = window.localStorage.getItem(WEB_SETTINGS_STORAGE_KEY);
-    if (!raw) return {};
-    const parsed = JSON.parse(raw) as unknown;
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-      return {};
-    }
-    const rec = parsed as Record<string, unknown>;
-    return {
-      edgeProxyUrl:
-        typeof rec.edgeProxyUrl === "string" ? rec.edgeProxyUrl : undefined,
-      webRelayUrl:
-        typeof rec.webRelayUrl === "string" ? rec.webRelayUrl : undefined,
-      officialArtCdnTemplate:
-        typeof rec.officialArtCdnTemplate === "string"
-          ? rec.officialArtCdnTemplate
-          : undefined,
-    };
-  } catch {
-    return {};
-  }
-}
-
-function saveStoredWebSettings(patch: StoredWebSettings): void {
-  try {
-    if (typeof window === "undefined" || !window.localStorage) {
-      return;
-    }
-    const current = loadStoredWebSettings();
-    const next: StoredWebSettings = { ...current, ...patch };
-    window.localStorage.setItem(WEB_SETTINGS_STORAGE_KEY, JSON.stringify(next));
-  } catch {
-    // Ignore storage quota/security errors.
-  }
-}
 
 function readInitialSubscribeQuery(): string {
   try {
@@ -183,14 +135,7 @@ interface PacksPageProps {
   notify: (kind: ToastKind, title: string, message?: string) => void;
 }
 
-const POLICY_OPTIONS: Array<{ value: ConflictPolicy; label: string }> = [
-  { value: "auto_remap", label: "Auto-Remap Custom Monster Types [Recommended]" },
-  { value: "prefer_existing", label: "Prefer Existing" },
-  { value: "prefer_incoming", label: "Prefer Incoming" },
-  { value: "prompt", label: "Ask Every Time" },
-];
-
-function renderTofuBadge(sub: PackSubscription) {
+function renderTofuBadge(sub: PackSubscription, debugMode: boolean) {
   const status = (sub.tofu_status || "unsigned").toLowerCase();
   if (
     status === "verified" ||
@@ -198,6 +143,7 @@ function renderTofuBadge(sub: PackSubscription) {
     status === "first_seen" ||
     status === "tofu_pinned_new"
   ) {
+    if (!debugMode) return null;
     return (
       <span
         className="badge badge-cyan"
@@ -212,24 +158,42 @@ function renderTofuBadge(sub: PackSubscription) {
       </span>
     );
   }
-  if (status === "verified_renamed" || status === "verified_key_rotated") {
+  if (status === "verified_renamed") {
+    if (!debugMode) return null;
     return (
       <span
         className="badge badge-emerald"
-        title={
-          status === "verified_renamed"
-            ? "Creator rename verified via signed anchor"
-            : "Key rotation confirmed under verified creator anchor"
-        }
+        title="Creator rename verified via signed anchor"
       >
         <ShieldCheck size={12} />
-        <span>
-          {status === "verified_renamed" ? "Renamed & Verified" : "Key Rotated"}
+        <span>Renamed &amp; Verified</span>
+      </span>
+    );
+  }
+  if (status === "verified_key_rotated") {
+    if (!debugMode) {
+      return (
+        <span
+          className="badge badge-amber"
+          title="The publisher's verification key changed on a recent update."
+        >
+          <ShieldAlert size={12} />
+          <span>Publisher Key Changed</span>
         </span>
+      );
+    }
+    return (
+      <span
+        className="badge badge-emerald"
+        title="Key rotation confirmed under verified creator anchor"
+      >
+        <ShieldCheck size={12} />
+        <span>Key Rotated</span>
       </span>
     );
   }
   if (status === "native_git") {
+    if (!debugMode) return null;
     return (
       <span className="badge badge-emerald">
         <Shield size={12} />
@@ -238,9 +202,16 @@ function renderTofuBadge(sub: PackSubscription) {
     );
   }
   return (
-    <span className="badge badge-amber" title="No Ed25519 pack signature">
+    <span
+      className="badge badge-amber"
+      title={
+        debugMode
+          ? "No Ed25519 pack signature"
+          : "This pack does not include a verified publisher signature."
+      }
+    >
       <ShieldAlert size={12} />
-      <span>Unsigned</span>
+      <span>{debugMode ? "Unsigned" : "Unverified"}</span>
     </span>
   );
 }
@@ -286,6 +257,7 @@ export function PacksPage({
   notify,
 }: PacksPageProps) {
   const webMode = isWebMode();
+  const { debugMode } = useDebugMode();
   const activeTransport = getStudioTransport();
   const workerTransport =
     activeTransport instanceof BrowserWorkerTransport ? activeTransport : null;
@@ -307,8 +279,6 @@ export function PacksPage({
 
   const [subscribing, setSubscribing] = useState(false);
   const [syncingAll, setSyncingAll] = useState(false);
-  const [rollingBack, setRollingBack] = useState(false);
-  const [updatingPolicy, setUpdatingPolicy] = useState(false);
   const [busyPackKey, setBusyPackKey] = useState<string | null>(null);
 
   const [previewData, setPreviewData] = useState<PackInfoResponse | null>(null);
@@ -319,7 +289,6 @@ export function PacksPage({
   const [friendCompatInput, setFriendCompatInput] = useState("");
   const [copiedLocalHash, setCopiedLocalHash] = useState(false);
 
-  const [rollbackModalOpen, setRollbackModalOpen] = useState(false);
   const [unsubscribeTarget, setUnsubscribeTarget] =
     useState<PackSubscription | null>(null);
 
@@ -352,10 +321,6 @@ export function PacksPage({
     string | null
   >(null);
 
-  // Studio Settings card state
-  const [settingsExpanded, setSettingsExpanded] = useState(false);
-  const [settingsLoading, setSettingsLoading] = useState(false);
-  const [savingSettings, setSavingSettings] = useState(false);
   const [studioSettings, setStudioSettings] = useState<StudioSettings>({
     conflict_policy: status?.conflict_policy || "auto_remap",
     allow_vanilla_lan_override: Boolean(
@@ -373,34 +338,12 @@ export function PacksPage({
   const [followedCreators, setFollowedCreators] = useState<
     Record<string, FollowedCreatorEntry>
   >(status?.followed_creators || {});
-  const [oauthClientIdDraft, setOauthClientIdDraft] = useState(
-    status?.settings?.github_oauth_client_id || ""
-  );
-  const [appClientIdDraft, setAppClientIdDraft] = useState(
-    status?.settings?.github_app_client_id || ""
-  );
-  const [p2pRelaysDraft, setP2pRelaysDraft] = useState(
-    (status?.settings?.p2p_relay_urls || []).join(", ")
-  );
-
-  // Web Mode & Cross-Play Settings drafts
   const initialStoredWeb = useMemo(() => loadStoredWebSettings(), []);
-  const [edgeProxyUrlDraft, setEdgeProxyUrlDraft] = useState(
-    () =>
-      status?.settings?.edgeProxyUrl ??
-      initialStoredWeb.edgeProxyUrl ??
-      workerTransport?.capabilities.defaultEdgeProxyUrl ??
-      ""
-  );
-  const [webRelayUrlDraft, setWebRelayUrlDraft] = useState(
-    () => status?.settings?.webRelayUrl ?? initialStoredWeb.webRelayUrl ?? ""
-  );
-  const [officialArtCdnDraft, setOfficialArtCdnDraft] = useState(
-    () =>
-      status?.settings?.officialArtCdnTemplate ??
-      initialStoredWeb.officialArtCdnTemplate ??
-      OFFICIAL_ART_CDN_TEMPLATE
-  );
+  const officialArtCdnTemplate =
+    studioSettings.officialArtCdnTemplate ??
+    status?.settings?.officialArtCdnTemplate ??
+    initialStoredWeb.officialArtCdnTemplate ??
+    OFFICIAL_ART_CDN_TEMPLATE;
 
   // Portable Profile Migration & Live Companion Sync state (conditional React toggle; never <details>)
   const [showMigrationPanel, setShowMigrationPanel] = useState(false);
@@ -463,13 +406,9 @@ export function PacksPage({
   useEffect(() => {
     let cancelled = false;
     const loadSettings = async () => {
-      setSettingsLoading(true);
       try {
         const res = await studioApi.getSettings();
         if (cancelled) return;
-        if (res.settings.allow_vanilla_lan_override !== undefined) {
-          // Loaded settings cleanly.
-        }
         const stored = loadStoredWebSettings();
         const resolvedEdgeProxy =
           res.settings.edgeProxyUrl ??
@@ -490,12 +429,6 @@ export function PacksPage({
           officialArtCdnTemplate: resolvedArtTemplate,
         });
         setFollowedCreators(res.followed_creators || {});
-        setOauthClientIdDraft(res.settings.github_oauth_client_id || "");
-        setAppClientIdDraft(res.settings.github_app_client_id || "");
-        setP2pRelaysDraft((res.settings.p2p_relay_urls || []).join(", "));
-        setEdgeProxyUrlDraft(resolvedEdgeProxy);
-        setWebRelayUrlDraft(resolvedWebRelay);
-        setOfficialArtCdnDraft(resolvedArtTemplate);
         if (
           workerTransport &&
           (res.settings.edgeProxyUrl !== undefined ||
@@ -505,11 +438,9 @@ export function PacksPage({
         }
       } catch {
         // Fall back to status values if /api/settings is temporarily unreachable
-      } finally {
-        if (!cancelled) setSettingsLoading(false);
       }
     };
-    loadSettings();
+    void loadSettings();
     return () => {
       cancelled = true;
     };
@@ -530,7 +461,7 @@ export function PacksPage({
   }, [workerTransport]);
 
   useEffect(() => {
-    if (webMode || !showMigrationPanel) return;
+    if (webMode || !showMigrationPanel || !debugMode) return;
     let cancelled = false;
     setCompanionLoading(true);
     void studioApi
@@ -551,7 +482,7 @@ export function PacksPage({
     return () => {
       cancelled = true;
     };
-  }, [webMode, showMigrationPanel]);
+  }, [webMode, showMigrationPanel, debugMode]);
 
   useEffect(() => {
     if (!status?.settings) return;
@@ -559,19 +490,11 @@ export function PacksPage({
       ...prev,
       ...status.settings,
       conflict_policy: status.conflict_policy || status.settings!.conflict_policy,
-      edgeProxyUrl:
-        status.settings!.edgeProxyUrl ?? prev.edgeProxyUrl ?? edgeProxyUrlDraft,
-      webRelayUrl:
-        status.settings!.webRelayUrl ?? prev.webRelayUrl ?? webRelayUrlDraft,
-      officialArtCdnTemplate:
-        status.settings!.officialArtCdnTemplate ??
-        prev.officialArtCdnTemplate ??
-        officialArtCdnDraft,
     }));
     if (status.followed_creators) {
       setFollowedCreators(status.followed_creators);
     }
-  }, [status, edgeProxyUrlDraft, webRelayUrlDraft, officialArtCdnDraft]);
+  }, [status]);
 
   const packs = useMemo(() => {
     const subs = status?.subscriptions || {};
@@ -727,85 +650,6 @@ export function PacksPage({
         err instanceof Error ? err.message : "Settings update failed"
       );
     }
-  };
-
-  const handleUpdateSettings = async (
-    patch: Partial<StudioSettings>,
-    successTitle: string,
-    successMsg?: string
-  ) => {
-    setSavingSettings(true);
-    try {
-      const res = await studioApi.updateSettings(patch);
-      const nextWebSettings: StoredWebSettings = {
-        edgeProxyUrl:
-          patch.edgeProxyUrl ??
-          res.settings.edgeProxyUrl ??
-          edgeProxyUrlDraft,
-        webRelayUrl:
-          patch.webRelayUrl ?? res.settings.webRelayUrl ?? webRelayUrlDraft,
-        officialArtCdnTemplate:
-          patch.officialArtCdnTemplate ??
-          res.settings.officialArtCdnTemplate ??
-          officialArtCdnDraft,
-      };
-      if (
-        patch.edgeProxyUrl !== undefined ||
-        patch.webRelayUrl !== undefined ||
-        patch.officialArtCdnTemplate !== undefined
-      ) {
-        saveStoredWebSettings(nextWebSettings);
-      }
-      if (patch.edgeProxyUrl !== undefined && workerTransport) {
-        workerTransport.setEdgeProxyUrl(patch.edgeProxyUrl);
-      }
-      setStudioSettings({
-        ...res.settings,
-        ...nextWebSettings,
-      });
-      setFollowedCreators(res.followed_creators || {});
-      setOauthClientIdDraft(res.settings.github_oauth_client_id || "");
-      setAppClientIdDraft(res.settings.github_app_client_id || "");
-      await onRefresh();
-      notify("success", successTitle, successMsg);
-    } catch (err) {
-      notify(
-        "error",
-        "Settings update failed",
-        err instanceof Error ? err.message : "Could not save Studio settings"
-      );
-    } finally {
-      setSavingSettings(false);
-    }
-  };
-
-  const handleEdgeProxyDraftChange = (value: string) => {
-    setEdgeProxyUrlDraft(value);
-    saveStoredWebSettings({ edgeProxyUrl: value.trim() });
-    if (workerTransport) {
-      workerTransport.setEdgeProxyUrl(value);
-    }
-  };
-
-  const handleSaveWebSettings = async () => {
-    const cleanedEdge = edgeProxyUrlDraft.trim().replace(/\/+$/, "");
-    const cleanedRelay = webRelayUrlDraft.trim().replace(/\/+$/, "");
-    const cleanedArt =
-      officialArtCdnDraft.trim() || OFFICIAL_ART_CDN_TEMPLATE;
-    setEdgeProxyUrlDraft(cleanedEdge);
-    setWebRelayUrlDraft(cleanedRelay);
-    setOfficialArtCdnDraft(cleanedArt);
-    await handleUpdateSettings(
-      {
-        edgeProxyUrl: cleanedEdge,
-        webRelayUrl: cleanedRelay,
-        officialArtCdnTemplate: cleanedArt,
-      },
-      "Web Mode & Cross-Play settings saved",
-      cleanedEdge
-        ? `Edge proxy active: ${cleanedEdge}`
-        : "Using direct browser requests / built-in defaults."
-    );
   };
 
   const handleCopySubscribeLink = async (sub: PackSubscription) => {
@@ -1199,10 +1043,12 @@ export function PacksPage({
       ? { ...savedRequest, policy: overridePolicy }
       : {
           source: sourceInput.trim(),
-          creator_id: creatorIdOverride.trim() || undefined,
-          pack_id: packIdOverride.trim() || undefined,
+          creator_id: debugMode
+            ? creatorIdOverride.trim() || undefined
+            : undefined,
+          pack_id: debugMode ? packIdOverride.trim() || undefined : undefined,
           vault_invite: vaultInviteInput.trim() || undefined,
-          pic_url: picUrlInput.trim() || undefined,
+          pic_url: debugMode ? picUrlInput.trim() || undefined : undefined,
           policy: overridePolicy,
         };
 
@@ -1210,7 +1056,9 @@ export function PacksPage({
       notify(
         "warning",
         "Enter a pack source",
-        "Provide a GitHub handle, owner/repo, URL, or local pack folder."
+        webMode
+          ? "Provide a GitHub handle, owner/repo, or pack URL."
+          : "Provide a GitHub handle, owner/repo, URL, or local pack folder."
       );
       return;
     }
@@ -1256,18 +1104,23 @@ export function PacksPage({
       await onRefresh();
       const remapCount = res.remaps_applied?.length || 0;
       const failCount = res.art_failed_cards?.length || 0;
+      const subscribeDetails = [
+        debugMode ? `TOFU: ${res.tofu_status || "verified"}` : null,
+        remapCount > 0
+          ? debugMode
+            ? `${remapCount} ID(s) auto-remapped`
+            : `${remapCount} ID overlap(s) handled automatically`
+          : null,
+        failCount > 0
+          ? `${failCount} artwork file(s) failed (procedural fallback ready)`
+          : null,
+      ]
+        .filter(Boolean)
+        .join(" • ");
       notify(
         failCount > 0 ? "warning" : "success",
         `Subscribed to ${res.pack_key || req.source}`,
-        [
-          `TOFU: ${res.tofu_status || "verified"}`,
-          remapCount > 0 ? `${remapCount} ID(s) auto-remapped` : null,
-          failCount > 0
-            ? `${failCount} artwork file(s) failed (procedural fallback ready)`
-            : null,
-        ]
-          .filter(Boolean)
-          .join(" • ")
+        subscribeDetails || undefined
       );
     } catch (err) {
       if (
@@ -1318,16 +1171,17 @@ export function PacksPage({
       const count = res.count ?? res.synced?.length ?? 0;
       const fails = res.art_failed_cards?.length ?? 0;
       const substantive = res.substantive_art_changes?.length ?? 0;
+      const syncDetails = [
+        debugMode ? `Compat ${res.profile_compat_sha256.slice(0, 10)}` : null,
+        substantive > 0 ? `${substantive} substantive art update(s)` : null,
+        fails > 0 ? `${fails} art download failure(s)` : null,
+      ]
+        .filter(Boolean)
+        .join(" • ");
       notify(
         fails > 0 ? "warning" : "success",
         `Synced ${count} pack${count === 1 ? "" : "s"}`,
-        [
-          `Compat ${res.profile_compat_sha256.slice(0, 10)}`,
-          substantive > 0 ? `${substantive} substantive art update(s)` : null,
-          fails > 0 ? `${fails} art download failure(s)` : null,
-        ]
-          .filter(Boolean)
-          .join(" • ")
+        syncDetails || undefined
       );
     } catch (err) {
       if (
@@ -1347,26 +1201,6 @@ export function PacksPage({
       }
     } finally {
       setSyncingAll(false);
-    }
-  };
-
-  const handlePolicyChange = async (newPolicy: ConflictPolicy) => {
-    setUpdatingPolicy(true);
-    try {
-      await studioApi.setConflictPolicy(newPolicy);
-      setStudioSettings((prev) => ({ ...prev, conflict_policy: newPolicy }));
-      await onRefresh();
-      const label =
-        POLICY_OPTIONS.find((p) => p.value === newPolicy)?.label || newPolicy;
-      notify("info", "Conflict policy updated", label);
-    } catch (err) {
-      notify(
-        "error",
-        "Policy update failed",
-        err instanceof Error ? err.message : "Could not save conflict policy"
-      );
-    } finally {
-      setUpdatingPolicy(false);
     }
   };
 
@@ -1441,32 +1275,6 @@ export function PacksPage({
     }
   };
 
-  const handleConfirmRollback = async () => {
-    setRollingBack(true);
-    try {
-      const res = await studioApi.rollbackAll();
-      setRollbackModalOpen(false);
-      await onRefresh();
-      notify(
-        "success",
-        "Profile rolled back cleanly",
-        `Removed ${res.removed_packs.length} managed pack(s)${
-          res.restored_from_backup
-            ? " and restored pre-Studio user_configs.json"
-            : ""
-        }.`
-      );
-    } catch (err) {
-      notify(
-        "error",
-        "Rollback failed",
-        err instanceof Error ? err.message : "Unable to roll back profile"
-      );
-    } finally {
-      setRollingBack(false);
-    }
-  };
-
   const handleCopyLocalHash = async () => {
     if (!compatHash) return;
     try {
@@ -1508,13 +1316,13 @@ export function PacksPage({
             <span>Custom Packs</span>
           </h1>
           <p className="page-subtitle">
-            Subscribe to creators by GitHub handle, repository, or local pack.
-            Signatures, custom Monster Type remapping, and EDOPro profile sync are
-            managed automatically.
+            {webMode
+              ? "Subscribe to creators by GitHub handle, repository, or pack URL. Custom card compatibility and your browser profile sync are managed automatically."
+              : "Subscribe to creators by GitHub handle, repository, or local pack. Custom card compatibility and EDOPro profile sync are managed automatically."}
           </p>
         </div>
         <div className="header-actions">
-          {webMode ? (
+          {debugMode && webMode ? (
             <span
               className={`badge ${
                 storageInfo?.persisted ? "badge-emerald" : "badge-cyan"
@@ -1553,15 +1361,6 @@ export function PacksPage({
             <RefreshCw size={15} className={syncingAll ? "spin" : ""} />
             <span>{syncingAll ? "Syncing..." : "Sync All"}</span>
           </button>
-          <button
-            type="button"
-            className="btn btn-danger"
-            onClick={() => setRollbackModalOpen(true)}
-            disabled={rollingBack}
-          >
-            <RotateCcw size={15} />
-            <span>Safe Rollback</span>
-          </button>
         </div>
       </header>
 
@@ -1578,19 +1377,44 @@ export function PacksPage({
             onClick={() => setShowAdvanced((v) => !v)}
           >
             <SlidersHorizontal size={13} />
-            <span>{showAdvanced ? "Hide Options" : "Advanced Options"}</span>
+            <span>
+              {showAdvanced
+                ? debugMode
+                  ? "Hide Options"
+                  : "Hide Vault Invite"
+                : debugMode
+                  ? "Advanced Options"
+                  : "Private Art Vault"}
+            </span>
           </button>
         </div>
 
         <form onSubmit={(e) => handleSubscribe(e)}>
+          <div className="field-group" style={{ marginBottom: 6 }}>
+            <FieldLabel
+              htmlFor="sub-source-input"
+              label="Creator or Pack Source"
+              optional={false}
+              tooltip={
+                webMode
+                  ? "Enter a creator's GitHub handle (e.g. Lucas-Buckley), owner/repo, or pack release URL."
+                  : "Enter a creator's GitHub handle (e.g. Lucas-Buckley), owner/repo, release URL, or local pack folder."
+              }
+            />
+          </div>
           <div className="inline-form">
             <div className="input-grow">
               <input
+                id="sub-source-input"
                 type="text"
                 className="input"
                 value={sourceInput}
                 onChange={(e) => setSourceInput(e.target.value)}
-                placeholder="GitHub handle (Lucas-Buckley), owner/repo, release URL, or local path..."
+                placeholder={
+                  webMode
+                    ? "GitHub handle (Lucas-Buckley), owner/repo, or release URL..."
+                    : "GitHub handle (Lucas-Buckley), owner/repo, release URL, or local path..."
+                }
                 aria-label="Pack source"
               />
             </div>
@@ -1618,39 +1442,56 @@ export function PacksPage({
 
           {showAdvanced ? (
             <div
-              className="grid-2"
-              style={{ marginTop: 12, paddingTop: 12, borderTop: "1px solid var(--border-subtle)" }}
+              className={debugMode ? "grid-2" : undefined}
+              style={{
+                marginTop: 12,
+                paddingTop: 12,
+                borderTop: "1px solid var(--border-subtle)",
+              }}
             >
+              {debugMode ? (
+                <>
+                  <div className="field-group">
+                    <FieldLabel
+                      htmlFor="sub-creator-id"
+                      label="Creator ID Override"
+                      optional
+                      tooltip="Optional override for the creator slug instead of using the pack's declared creator_id."
+                    />
+                    <input
+                      id="sub-creator-id"
+                      type="text"
+                      className="input"
+                      value={creatorIdOverride}
+                      onChange={(e) => setCreatorIdOverride(e.target.value)}
+                      placeholder="e.g. lucas-buckley"
+                    />
+                  </div>
+                  <div className="field-group">
+                    <FieldLabel
+                      htmlFor="sub-pack-id"
+                      label="Pack ID Override"
+                      optional
+                      tooltip="Optional override for the pack slug stored in your profile."
+                    />
+                    <input
+                      id="sub-pack-id"
+                      type="text"
+                      className="input"
+                      value={packIdOverride}
+                      onChange={(e) => setPackIdOverride(e.target.value)}
+                      placeholder="e.g. roes"
+                    />
+                  </div>
+                </>
+              ) : null}
               <div className="field-group">
-                <label className="field-label" htmlFor="sub-creator-id">
-                  Creator ID Override (optional)
-                </label>
-                <input
-                  id="sub-creator-id"
-                  type="text"
-                  className="input"
-                  value={creatorIdOverride}
-                  onChange={(e) => setCreatorIdOverride(e.target.value)}
-                  placeholder="e.g. lucas-buckley"
+                <FieldLabel
+                  htmlFor="sub-vault"
+                  label="Private Art Vault Invite"
+                  optional
+                  tooltip="Paste an EDOPRO-VAULT-... invite code if the creator shares private card artwork separately."
                 />
-              </div>
-              <div className="field-group">
-                <label className="field-label" htmlFor="sub-pack-id">
-                  Pack ID Override (optional)
-                </label>
-                <input
-                  id="sub-pack-id"
-                  type="text"
-                  className="input"
-                  value={packIdOverride}
-                  onChange={(e) => setPackIdOverride(e.target.value)}
-                  placeholder="e.g. roes"
-                />
-              </div>
-              <div className="field-group">
-                <label className="field-label" htmlFor="sub-vault">
-                  Private Art Vault Invite (optional)
-                </label>
                 <input
                   id="sub-vault"
                   type="text"
@@ -1660,19 +1501,24 @@ export function PacksPage({
                   placeholder="EDOPRO-VAULT-..."
                 />
               </div>
-              <div className="field-group">
-                <label className="field-label" htmlFor="sub-pic-url">
-                  Custom Artwork Base URL (optional)
-                </label>
-                <input
-                  id="sub-pic-url"
-                  type="text"
-                  className="input"
-                  value={picUrlInput}
-                  onChange={(e) => setPicUrlInput(e.target.value)}
-                  placeholder="https://raw.githubusercontent.com/..."
-                />
-              </div>
+              {debugMode ? (
+                <div className="field-group">
+                  <FieldLabel
+                    htmlFor="sub-pic-url"
+                    label="Custom Artwork Base URL"
+                    optional
+                    tooltip="Optional base URL override for downloading card artwork images."
+                  />
+                  <input
+                    id="sub-pic-url"
+                    type="text"
+                    className="input"
+                    value={picUrlInput}
+                    onChange={(e) => setPicUrlInput(e.target.value)}
+                    placeholder="https://raw.githubusercontent.com/..."
+                  />
+                </div>
+              ) : null}
             </div>
           ) : null}
         </form>
@@ -1693,8 +1539,19 @@ export function PacksPage({
           <div style={{ display: "flex", alignItems: "flex-start", gap: 8 }}>
             <ShieldAlert size={16} style={{ flexShrink: 0, marginTop: 2 }} />
             <div style={{ fontSize: 12.5 }}>
-              <strong>Creator Signing Key Rotated (Verified Anchor Match):</strong>{" "}
-              <span>{rotationPrompt.message}</span>
+              {debugMode ? (
+                <>
+                  <strong>
+                    Creator Signing Key Rotated (Verified Anchor Match):
+                  </strong>{" "}
+                  <span>{rotationPrompt.message}</span>
+                </>
+              ) : (
+                <>
+                  <strong>Publisher Verification Key Changed</strong> — confirm
+                  you trust this update to continue.
+                </>
+              )}
             </div>
           </div>
           <div style={{ display: "flex", gap: 8 }}>
@@ -1714,7 +1571,11 @@ export function PacksPage({
               }}
             >
               <ShieldCheck size={13} />
-              <span>Trust Rotated Key &amp; Retry</span>
+              <span>
+                {debugMode
+                  ? "Trust Rotated Key & Retry"
+                  : "Trust Update & Continue"}
+              </span>
             </button>
             <button
               type="button"
@@ -1727,434 +1588,28 @@ export function PacksPage({
         </div>
       ) : null}
 
-      {/* Policy & Compat Hash Toolbar */}
-      <div className="toolbar-strip">
-        <div className="toolbar-group">
-          <label
-            htmlFor="conflict-policy-select"
-            className="field-label"
-            style={{ marginRight: 4 }}
-          >
-            Conflict Resolution:
-          </label>
-          <select
-            id="conflict-policy-select"
-            className="select"
-            style={{ width: "auto", minWidth: 270 }}
-            value={currentPolicy}
-            disabled={updatingPolicy}
-            onChange={(e) =>
-              handlePolicyChange(e.target.value as ConflictPolicy)
-            }
-          >
-            {POLICY_OPTIONS.map((opt) => (
-              <option key={opt.value} value={opt.value}>
-                {opt.label}
-              </option>
-            ))}
-          </select>
-
-          <button
-            type="button"
-            className="btn btn-ghost btn-sm"
-            onClick={() => handleCheckConflicts()}
-          >
-            <AlertTriangle size={14} />
-            <span>Check Conflicts</span>
-          </button>
-        </div>
-
-        <div className="toolbar-group">
-          <span className="field-label">Compat Hash:</span>
-          <span className="badge badge-cyan mono">
-            {compatHash ? compatHash.slice(0, 12) : "—"}
-          </span>
-          <button
-            type="button"
-            className="btn btn-sm"
-            onClick={() => {
-              setFriendCompatInput("");
-              setCompatModalOpen(true);
-            }}
-          >
-            <GitCompare size={14} />
-            <span>Compare / Copy</span>
-          </button>
-          <button
-            type="button"
-            className={`btn btn-sm ${settingsExpanded ? "btn-cyan" : "btn-ghost"}`}
-            onClick={() => setSettingsExpanded((v) => !v)}
-            aria-expanded={settingsExpanded}
-          >
-            <Settings size={14} />
-            <span>Studio Settings</span>
-            {settingsExpanded ? (
-              <ChevronUp size={13} />
-            ) : (
-              <ChevronDown size={13} />
-            )}
-          </button>
-        </div>
-      </div>
-
-      {/* Expandable Studio Settings Card */}
-      <section className="panel" style={{ marginBottom: 16 }}>
-        <div
-          className="panel-header"
-          style={{ marginBottom: settingsExpanded ? 14 : 0, cursor: "pointer" }}
-          onClick={() => setSettingsExpanded((v) => !v)}
-        >
-          <h2 className="panel-title">
-            <Settings size={16} color="var(--accent-cyan)" />
-            <span>Studio Settings</span>
-            {studioSettings.allow_vanilla_lan_override ? (
-              <span className="badge badge-amber">LAN Override ON</span>
-            ) : (
-              <span className="badge badge-emerald">
-                <ShieldCheck size={11} />
-                <span>LAN Safeguard Active</span>
-              </span>
-            )}
-          </h2>
-          <button
-            type="button"
-            className="btn btn-ghost btn-sm"
-            onClick={(e) => {
-              e.stopPropagation();
-              setSettingsExpanded((v) => !v);
-            }}
-          >
-            <span>{settingsExpanded ? "Collapse" : "Configure"}</span>
-            {settingsExpanded ? (
-              <ChevronUp size={14} />
-            ) : (
-              <ChevronDown size={14} />
-            )}
-          </button>
-        </div>
-
-        {settingsExpanded ? (
-          <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
-            <div className="grid-2">
-              {/* Conflict Policy */}
-              <div className="field-group">
-                <label className="field-label" htmlFor="settings-conflict-policy">
-                  Conflict Policy
-                </label>
-                <select
-                  id="settings-conflict-policy"
-                  className="select"
-                  value={currentPolicy}
-                  disabled={savingSettings || updatingPolicy}
-                  onChange={(e) =>
-                    handleUpdateSettings(
-                      { conflict_policy: e.target.value as ConflictPolicy },
-                      "Conflict policy saved",
-                      POLICY_OPTIONS.find((o) => o.value === e.target.value)
-                        ?.label || e.target.value
-                    )
-                  }
-                >
-                  {POLICY_OPTIONS.map((opt) => (
-                    <option key={opt.value} value={opt.value}>
-                      {opt.label}
-                    </option>
-                  ))}
-                </select>
-                <span style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
-                  Controls how custom Monster Type bits, counters, and setcodes from
-                  multiple creators are reconciled during sync.
-                </span>
-              </div>
-
-              {/* LAN Vanilla Override Safeguard (Option 5A) */}
-              <div
-                style={{
-                  padding: 12,
-                  borderRadius: "var(--radius-sm)",
-                  background: studioSettings.allow_vanilla_lan_override
-                    ? "var(--accent-amber-dim)"
-                    : "var(--bg-elevated)",
-                  border: `1px solid ${
-                    studioSettings.allow_vanilla_lan_override
-                      ? "var(--accent-amber-border)"
-                      : "var(--border-subtle)"
-                  }`,
-                  display: "flex",
-                  flexDirection: "column",
-                  gap: 8,
-                }}
-              >
-                <label className="checkbox-row" style={{ alignItems: "flex-start" }}>
-                  <input
-                    type="checkbox"
-                    checked={Boolean(studioSettings.allow_vanilla_lan_override)}
-                    disabled={savingSettings}
-                    onChange={(e) =>
-                      handleUpdateSettings(
-                        { allow_vanilla_lan_override: e.target.checked },
-                        e.target.checked
-                          ? "LAN Vanilla Override enabled"
-                          : "LAN Vanilla Safeguard restored",
-                        e.target.checked
-                          ? "Custom decks are now allowed in LAN rooms with vanilla clients."
-                          : "Vanilla LAN rooms will guard against missing custom card files."
-                      )
-                    }
-                    style={{ marginTop: 2 }}
-                  />
-                  <span style={{ fontSize: 12.5, lineHeight: 1.45 }}>
-                    <strong style={{ color: "var(--text-primary)" }}>
-                      Allow custom decks in LAN rooms with vanilla clients
-                    </strong>{" "}
-                    <span style={{ color: "var(--text-secondary)" }}>
-                      (Advanced — off by default; keep off unless your friend
-                      manually installed your card files)
-                    </span>
-                  </span>
-                </label>
-              </div>
-            </div>
-
-            {/* Optional GitHub Client IDs */}
-            <div
-              style={{
-                paddingTop: 12,
-                borderTop: "1px solid var(--border-subtle)",
-                display: "flex",
-                flexDirection: "column",
-                gap: 10,
+      {/* Compat Hash Toolbar (Debug Mode only) */}
+      {debugMode ? (
+        <div className="toolbar-strip">
+          <div className="toolbar-group">
+            <span className="field-label">Compat Hash:</span>
+            <span className="badge badge-cyan mono">
+              {compatHash ? compatHash.slice(0, 12) : "—"}
+            </span>
+            <button
+              type="button"
+              className="btn btn-sm"
+              onClick={() => {
+                setFriendCompatInput("");
+                setCompatModalOpen(true);
               }}
             >
-              <div className="grid-2">
-                <div className="field-group">
-                  <label className="field-label" htmlFor="settings-oauth-client-id">
-                    GitHub OAuth Client ID (optional)
-                  </label>
-                  <input
-                    id="settings-oauth-client-id"
-                    type="text"
-                    className="input mono"
-                    value={oauthClientIdDraft}
-                    onChange={(e) => setOauthClientIdDraft(e.target.value)}
-                    placeholder="Ov23li... (leave blank for built-in default)"
-                  />
-                </div>
-                <div className="field-group">
-                  <label className="field-label" htmlFor="settings-app-client-id">
-                    GitHub App Client ID (optional, for per-repo scope)
-                  </label>
-                  <input
-                    id="settings-app-client-id"
-                    type="text"
-                    className="input mono"
-                    value={appClientIdDraft}
-                    onChange={(e) => setAppClientIdDraft(e.target.value)}
-                    placeholder="Iv23li... (for fine-grained GitHub App Device Flow)"
-                  />
-                </div>
-              </div>
-
-              <div
-                style={{
-                  display: "flex",
-                  alignItems: "center",
-                  justifyContent: "space-between",
-                  flexWrap: "wrap",
-                  gap: 10,
-                }}
-              >
-                <span style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
-                  Optional overrides saved locally in{" "}
-                  <span className="mono">config/edopro_studio.json</span>.
-                </span>
-                <button
-                  type="button"
-                  className="btn btn-cyan btn-sm"
-                  disabled={savingSettings || settingsLoading}
-                  onClick={() =>
-                    handleUpdateSettings(
-                      {
-                        github_oauth_client_id: oauthClientIdDraft.trim(),
-                        github_app_client_id: appClientIdDraft.trim(),
-                      },
-                      "GitHub Client IDs saved"
-                    )
-                  }
-                >
-                  <Save size={13} />
-                  <span>{savingSettings ? "Saving..." : "Save Client IDs"}</span>
-                </button>
-              </div>
-            </div>
-
-            {/* Built-in P2P Tunnel Settings */}
-            <div
-              style={{
-                paddingTop: 12,
-                borderTop: "1px solid var(--border-subtle)",
-                display: "flex",
-                flexDirection: "column",
-                gap: 10,
-              }}
-            >
-              <div className="grid-2">
-                <div className="field-group">
-                  <label className="field-label" htmlFor="settings-p2p-tunnel-mode">
-                    Built-in P2P Tunnel Mode
-                  </label>
-                  <select
-                    id="settings-p2p-tunnel-mode"
-                    className="select"
-                    value={studioSettings.p2p_tunnel_mode || "auto"}
-                    disabled={savingSettings}
-                    onChange={(e) =>
-                      handleUpdateSettings(
-                        { p2p_tunnel_mode: e.target.value as P2PTunnelMode },
-                        "P2P tunnel mode saved"
-                      )
-                    }
-                  >
-                    <option value="auto">
-                      Auto (Use P2P when router UPnP is unavailable)
-                    </option>
-                    <option value="always">
-                      Always (Always embed P2P tunnel in invite codes)
-                    </option>
-                    <option value="off">
-                      Off (UPnP, Tailscale, or LAN only)
-                    </option>
-                  </select>
-                  <span style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
-                    Direct QUIC hole-punching with encrypted relay fallback — no
-                    account or port forwarding needed.
-                  </span>
-                </div>
-
-                <div className="field-group">
-                  <label className="field-label" htmlFor="settings-p2p-relay-urls">
-                    Custom P2P Relay URLs (Optional)
-                  </label>
-                  <input
-                    id="settings-p2p-relay-urls"
-                    type="text"
-                    className="input mono"
-                    value={p2pRelaysDraft}
-                    onChange={(e) => setP2pRelaysDraft(e.target.value)}
-                    placeholder="https://relay.example.com (blank = n0 public relays)"
-                  />
-                  <span style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
-                    Comma-separated URLs. Leave blank to use default free
-                    multi-region public relays; custom URLs are shared inside
-                    host invite codes.
-                  </span>
-                </div>
-              </div>
-
-              <div style={{ display: "flex", justifyContent: "flex-end" }}>
-                <button
-                  type="button"
-                  className="btn btn-cyan btn-sm"
-                  disabled={savingSettings || settingsLoading}
-                  onClick={() =>
-                    handleUpdateSettings(
-                      {
-                        p2p_relay_urls: p2pRelaysDraft
-                          .split(/[\s,;]+/)
-                          .map((s) => s.trim())
-                          .filter(Boolean),
-                      },
-                      "P2P relay settings saved"
-                    )
-                  }
-                >
-                  <Save size={13} />
-                  <span>{savingSettings ? "Saving..." : "Save Relay Settings"}</span>
-                </button>
-              </div>
-            </div>
-
-            {/* Web Mode & Cross-Play Settings */}
-            <div
-              style={{
-                paddingTop: 12,
-                borderTop: "1px solid var(--border-subtle)",
-                display: "flex",
-                flexDirection: "column",
-                gap: 10,
-              }}
-            >
-              <div className="grid-2">
-                <div className="field-group">
-                  <label className="field-label" htmlFor="settings-edge-proxy-url">
-                    Edge Proxy URL (Web Mode GitHub CORS Proxy)
-                  </label>
-                  <input
-                    id="settings-edge-proxy-url"
-                    type="text"
-                    className="input mono"
-                    value={edgeProxyUrlDraft}
-                    onChange={(e) => handleEdgeProxyDraftChange(e.target.value)}
-                    placeholder="https://proxy.example.com (for CORS-blocked GitHub OAuth/Releases)"
-                  />
-                  <span style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
-                    Used in Browser Web Mode to proxy GitHub OAuth device flow
-                    and release downloads.
-                  </span>
-                </div>
-
-                <div className="field-group">
-                  <label className="field-label" htmlFor="settings-web-relay-url">
-                    Web Room Relay URL (Browser &lt;-&gt; Desktop Cross-Play)
-                  </label>
-                  <input
-                    id="settings-web-relay-url"
-                    type="text"
-                    className="input mono"
-                    value={webRelayUrlDraft}
-                    onChange={(e) => setWebRelayUrlDraft(e.target.value)}
-                    placeholder="wss://relay.example.com (blank = default relay)"
-                  />
-                  <span style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
-                    WebSocket room relay URL for Browser &lt;-&gt; Desktop
-                    cross-play duels.
-                  </span>
-                </div>
-              </div>
-
-              <div className="field-group">
-                <label className="field-label" htmlFor="settings-official-art-cdn">
-                  Official Card Art CDN Template
-                </label>
-                <input
-                  id="settings-official-art-cdn"
-                  type="text"
-                  className="input mono"
-                  value={officialArtCdnDraft}
-                  onChange={(e) => setOfficialArtCdnDraft(e.target.value)}
-                  placeholder={OFFICIAL_ART_CDN_TEMPLATE}
-                />
-                <span style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
-                  Template containing <span className="mono">{"{code}"}</span>{" "}
-                  for official YGOPRODeck artwork previews in Web Mode.
-                </span>
-              </div>
-
-              <div style={{ display: "flex", justifyContent: "flex-end" }}>
-                <button
-                  type="button"
-                  className="btn btn-cyan btn-sm"
-                  disabled={savingSettings || settingsLoading}
-                  onClick={() => void handleSaveWebSettings()}
-                >
-                  <Save size={13} />
-                  <span>{savingSettings ? "Saving..." : "Save Web Settings"}</span>
-                </button>
-              </div>
-            </div>
+              <GitCompare size={14} />
+              <span>Compare / Copy</span>
+            </button>
           </div>
-        ) : null}
-      </section>
+        </div>
+      ) : null}
 
       {/* Portable Profile Migration (Website <-> Desktop App) */}
       <section className="panel" style={{ marginBottom: 16 }}>
@@ -2167,7 +1622,7 @@ export function PacksPage({
             <FolderSync size={16} color="var(--accent-amber)" />
             <span>Portable Profile Migration</span>
             <span className="badge badge-cyan">Website &lt;-&gt; Desktop App</span>
-            {webMode && storageInfo ? (
+            {debugMode && webMode && storageInfo ? (
               <span
                 className={`badge ${
                   storageInfo.persisted ? "badge-emerald" : "badge-amber"
@@ -2216,9 +1671,9 @@ export function PacksPage({
                     color: "var(--text-secondary)",
                   }}
                 >
-                  Package your creator keys, workspaces, subscribed packs,
-                  friends, decks, and replays into a portable{" "}
-                  <span className="mono">.edopro-profile.zip</span> archive.
+                  Save a backup copy of your custom packs, decks, friends,
+                  replays, and creator identity into a portable{" "}
+                  <span className="mono">.edopro-profile.zip</span> file.
                 </p>
 
                 <div className="migration-checkbox-grid">
@@ -2228,7 +1683,7 @@ export function PacksPage({
                       checked={exportIncludeKeys}
                       onChange={(e) => setExportIncludeKeys(e.target.checked)}
                     />
-                    <span style={{ fontSize: 12.5 }}>Include keys</span>
+                    <span style={{ fontSize: 12.5 }}>Creator publishing keys</span>
                   </label>
                   <label className="checkbox-row">
                     <input
@@ -2259,19 +1714,23 @@ export function PacksPage({
                 </div>
 
                 <div className="field-group">
-                  <label
-                    className="field-label"
+                  <FieldLabel
                     htmlFor="migration-export-passphrase"
-                  >
-                    Passphrase (optional, encrypts Creator Keypair)
-                  </label>
+                    label="Backup Password"
+                    optional
+                    tooltip={
+                      debugMode
+                        ? "Optional password that encrypts your Ed25519 creator keypair inside the backup file."
+                        : "Optional password that encrypts your creator publishing key inside the backup file."
+                    }
+                  />
                   <input
                     id="migration-export-passphrase"
                     type="password"
                     className="input"
                     value={exportPassphrase}
                     onChange={(e) => setExportPassphrase(e.target.value)}
-                    placeholder="Optional passphrase to encrypt Ed25519 keys"
+                    placeholder="Optional password to protect your creator key"
                   />
                 </div>
 
@@ -2297,7 +1756,7 @@ export function PacksPage({
                     </span>
                   </button>
 
-                  {directorySyncSupported ? (
+                  {debugMode && webMode && directorySyncSupported ? (
                     <button
                       type="button"
                       className="btn btn-cyan btn-sm"
@@ -2328,15 +1787,18 @@ export function PacksPage({
                     color: "var(--text-secondary)",
                   }}
                 >
-                  Inspect a portable bundle before applying it as{" "}
+                  Preview a backup file before applying it as{" "}
                   <strong>Merge</strong> (recommended) or{" "}
                   <strong>Replace</strong>.
                 </p>
 
                 <div className="field-group">
-                  <label className="field-label" htmlFor="migration-import-file">
-                    Bundle Archive (.zip / .edopro-profile.zip)
-                  </label>
+                  <FieldLabel
+                    htmlFor="migration-import-file"
+                    label="Backup File (.edopro-profile.zip)"
+                    optional={false}
+                    tooltip="Select a .edopro-profile.zip backup file exported from EDOPro Studio."
+                  />
                   <input
                     id="migration-import-file"
                     type="file"
@@ -2355,19 +1817,20 @@ export function PacksPage({
 
                 <div className="inline-form">
                   <div className="input-grow">
-                    <label
-                      className="field-label"
+                    <FieldLabel
                       htmlFor="migration-import-passphrase"
-                    >
-                      Passphrase (if keys are encrypted)
-                    </label>
+                      label="Backup Password"
+                      optional
+                      tooltip="Enter the password used when this backup was exported, if its creator keys were encrypted."
+                    />
                     <input
                       id="migration-import-passphrase"
                       type="password"
                       className="input"
+                      style={{ marginTop: 4 }}
                       value={importPassphrase}
                       onChange={(e) => setImportPassphrase(e.target.value)}
-                      placeholder="Optional decryption passphrase"
+                      placeholder="Enter password if backup is protected"
                     />
                   </div>
                   {importBundleB64 ? (
@@ -2408,7 +1871,7 @@ export function PacksPage({
                         alignItems: "center",
                       }}
                     >
-                      <strong>Manifest Summary</strong>
+                      <strong>Backup Contents</strong>
                       <span className="badge mono">
                         {importPreview.workspaces.length} workspace(s)
                       </span>
@@ -2426,17 +1889,17 @@ export function PacksPage({
                       </span>
                     </div>
                     <div style={{ fontSize: 12 }}>
-                      Creator ID:{" "}
+                      Creator:{" "}
                       <span className="mono">
                         {importPreview.creator_identity?.creator_id || "none"}
                       </span>{" "}
-                      • Keys:{" "}
+                      • Publishing Keys:{" "}
                       {importPreview.includes_keys
                         ? importPreview.keys_encrypted
                           ? importPreview.passphrase_valid
-                            ? "Encrypted (passphrase unlocked)"
-                            : "Encrypted (passphrase required)"
-                          : `Included (${importPreview.key_creator_ids.join(", ") || "unencrypted"})`
+                            ? "Password protected (unlocked)"
+                            : "Password protected (enter password above)"
+                          : `Included (${importPreview.key_creator_ids.join(", ") || "ready"})`
                         : "Not included"}
                     </div>
                   </div>
@@ -2444,12 +1907,12 @@ export function PacksPage({
 
                 <div className="grid-2" style={{ gap: 10 }}>
                   <div className="field-group">
-                    <label
-                      className="field-label"
+                    <FieldLabel
                       htmlFor="migration-import-mode"
-                    >
-                      Import Mode
-                    </label>
+                      label="Import Mode"
+                      optional={false}
+                      tooltip="Merge adds items from the backup without deleting existing data. Replace overwrites your current profile."
+                    />
                     <select
                       id="migration-import-mode"
                       className="select"
@@ -2471,7 +1934,10 @@ export function PacksPage({
                       paddingBottom: 6,
                     }}
                   >
-                    <label className="checkbox-row">
+                    <label
+                      className="checkbox-row"
+                      title="When checked, creator publishing keys in the backup replace matching keys already stored on this device."
+                    >
                       <input
                         type="checkbox"
                         checked={overwriteExistingKeys}
@@ -2480,7 +1946,15 @@ export function PacksPage({
                         }
                       />
                       <span style={{ fontSize: 12 }}>
-                        Overwrite existing keys
+                        Replace existing creator keys on this device{" "}
+                        <span className="field-optional-tag">(optional)</span>
+                      </span>
+                      <span
+                        className="field-help-icon"
+                        title="When checked, creator publishing keys in the backup replace matching keys already stored on this device."
+                        aria-label="Replace existing creator keys help"
+                      >
+                        <HelpCircle size={12} />
                       </span>
                     </label>
                   </div>
@@ -2502,8 +1976,9 @@ export function PacksPage({
               </div>
             </div>
 
-            {/* Live Desktop Companion Sync */}
-            <div className="migration-subcard">
+            {/* Live Desktop Companion Sync (Debug Mode only) */}
+            {debugMode ? (
+              <div className="migration-subcard">
               <div
                 style={{
                   display: "flex",
@@ -2667,12 +2142,12 @@ export function PacksPage({
 
                   <div className="grid-2" style={{ gap: 10 }}>
                     <div className="field-group">
-                      <label
-                        className="field-label"
+                      <FieldLabel
                         htmlFor="companion-port-input"
-                      >
-                        Desktop Companion Port or Localhost URL
-                      </label>
+                        label="Desktop Companion Port or Localhost URL"
+                        optional={false}
+                        tooltip="Port or localhost URL of the running Desktop EDOPro Studio app (e.g. 7910 or http://127.0.0.1:7910)."
+                      />
                       <div className="inline-form">
                         <div className="input-grow">
                           <input
@@ -2703,12 +2178,12 @@ export function PacksPage({
                     </div>
 
                     <div className="field-group">
-                      <label
-                        className="field-label"
+                      <FieldLabel
                         htmlFor="companion-code-input"
-                      >
-                        6-Digit Pairing Code (from Desktop App)
-                      </label>
+                        label="6-Digit Pairing Code"
+                        optional={false}
+                        tooltip="Enter the 6-digit pairing code shown in the Desktop App."
+                      />
                       <input
                         id="companion-code-input"
                         type="text"
@@ -2764,7 +2239,8 @@ export function PacksPage({
                   </div>
                 </div>
               )}
-            </div>
+              </div>
+            ) : null}
           </div>
         ) : null}
       </section>
@@ -2807,7 +2283,7 @@ export function PacksPage({
                     <span className="badge">
                       <span>{cardCount} card{cardCount === 1 ? "" : "s"}</span>
                     </span>
-                    {renderTofuBadge(sub)}
+                    {renderTofuBadge(sub, debugMode)}
                     {renderArtBadge(sub, artFailCount)}
                   </div>
 
@@ -2831,28 +2307,39 @@ export function PacksPage({
                       color: "var(--text-muted)",
                     }}
                   >
-                    <div>
-                      Creator:{" "}
-                      <span className="mono" style={{ color: "var(--text-secondary)" }}>
-                        {sub.creator_id}
-                      </span>
-                      {sub.creator_anchor ? (
-                        <span
-                          className="mono"
-                          style={{ marginLeft: 6, color: "var(--accent-emerald)" }}
-                        >
-                          ({sub.creator_anchor})
-                        </span>
-                      ) : null}
-                    </div>
-                    {sub.source_origin ? (
+                    {debugMode ? (
+                      <>
+                        <div>
+                          Creator:{" "}
+                          <span className="mono" style={{ color: "var(--text-secondary)" }}>
+                            {sub.creator_id}
+                          </span>
+                          {sub.creator_anchor ? (
+                            <span
+                              className="mono"
+                              style={{ marginLeft: 6, color: "var(--accent-emerald)" }}
+                            >
+                              ({sub.creator_anchor})
+                            </span>
+                          ) : null}
+                        </div>
+                        {sub.source_origin ? (
+                          <div>
+                            Origin:{" "}
+                            <span className="mono" style={{ color: "var(--text-secondary)" }}>
+                              {sub.source_origin}
+                            </span>
+                          </div>
+                        ) : null}
+                      </>
+                    ) : (
                       <div>
-                        Origin:{" "}
-                        <span className="mono" style={{ color: "var(--text-secondary)" }}>
-                          {sub.source_origin}
+                        Creator:{" "}
+                        <span style={{ color: "var(--text-secondary)", fontWeight: 500 }}>
+                          {sub.creator_handle || sub.creator_id}
                         </span>
                       </div>
-                    ) : null}
+                    )}
                     {sub.synced_at ? (
                       <div>
                         Synced:{" "}
@@ -2874,15 +2361,17 @@ export function PacksPage({
                     <Eye size={13} />
                     <span>Preview Cards</span>
                   </button>
-                  <button
-                    type="button"
-                    className="btn btn-sm btn-ghost"
-                    disabled={isBusy}
-                    onClick={() => handleCheckConflicts(sub.pack_key)}
-                  >
-                    <AlertTriangle size={13} />
-                    <span>Conflicts</span>
-                  </button>
+                  {debugMode ? (
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-ghost"
+                      disabled={isBusy}
+                      onClick={() => handleCheckConflicts(sub.pack_key)}
+                    >
+                      <AlertTriangle size={13} />
+                      <span>Conflicts</span>
+                    </button>
+                  ) : null}
                   <button
                     type="button"
                     className="btn btn-sm btn-ghost"
@@ -2947,9 +2436,13 @@ export function PacksPage({
                 </h2>
                 {previewData ? (
                   <div className="pack-key" style={{ marginTop: 4 }}>
-                    {previewData.pack_key} • Compat{" "}
-                    {previewData.subscription?.compat_sha256?.slice(0, 12) ||
-                      "—"}
+                    {previewData.pack_key}
+                    {debugMode
+                      ? ` • Compat ${
+                          previewData.subscription?.compat_sha256?.slice(0, 12) ||
+                          "—"
+                        }`
+                      : ""}
                   </div>
                 ) : null}
               </div>
@@ -2981,25 +2474,34 @@ export function PacksPage({
                   </div>
                 ) : null}
 
-                <div style={{ position: "relative", marginBottom: 14 }}>
-                  <Search
-                    size={15}
-                    style={{
-                      position: "absolute",
-                      left: 11,
-                      top: "50%",
-                      transform: "translateY(-50%)",
-                      color: "var(--text-muted)",
-                    }}
+                <div style={{ marginBottom: 14 }}>
+                  <FieldLabel
+                    htmlFor="preview-card-search"
+                    label="Filter Cards"
+                    optional
+                    tooltip="Search cards in this pack by card name, passcode, or effect text."
                   />
-                  <input
-                    type="text"
-                    className="input"
-                    style={{ paddingLeft: 34 }}
-                    value={previewSearch}
-                    onChange={(e) => setPreviewSearch(e.target.value)}
-                    placeholder="Filter cards by name, passcode, or effect text..."
-                  />
+                  <div style={{ position: "relative", marginTop: 4 }}>
+                    <Search
+                      size={15}
+                      style={{
+                        position: "absolute",
+                        left: 11,
+                        top: "50%",
+                        transform: "translateY(-50%)",
+                        color: "var(--text-muted)",
+                      }}
+                    />
+                    <input
+                      id="preview-card-search"
+                      type="text"
+                      className="input"
+                      style={{ paddingLeft: 34 }}
+                      value={previewSearch}
+                      onChange={(e) => setPreviewSearch(e.target.value)}
+                      placeholder="Filter cards by name, passcode, or effect text..."
+                    />
+                  </div>
                 </div>
 
                 {filteredPreviewCards.length === 0 ? (
@@ -3014,7 +2516,7 @@ export function PacksPage({
                           packKey={previewData.pack_key}
                           passcode={card.passcode}
                           name={card.name}
-                          officialArtCdnTemplate={officialArtCdnDraft}
+                          officialArtCdnTemplate={officialArtCdnTemplate}
                         />
                         <div style={{ minWidth: 0, flex: 1 }}>
                           <div
@@ -3066,8 +2568,8 @@ export function PacksPage({
         </div>
       )}
 
-      {/* Profile Compat Hash Copy / Compare Modal */}
-      {compatModalOpen ? (
+      {/* Profile Compat Hash Copy / Compare Modal (Debug Mode only) */}
+      {debugMode && compatModalOpen ? (
         <div
           className="modal-backdrop"
           onClick={() => setCompatModalOpen(false)}
@@ -3113,9 +2615,12 @@ export function PacksPage({
             </div>
 
             <div className="field-group">
-              <label className="field-label" htmlFor="friend-compat-input">
-                Paste Friend&apos;s Compat Hash to Compare
-              </label>
+              <FieldLabel
+                htmlFor="friend-compat-input"
+                label="Paste Friend's Compat Hash to Compare"
+                optional
+                tooltip="Paste your friend's SHA-256 compatibility hash to confirm both profiles match."
+              />
               <input
                 id="friend-compat-input"
                 type="text"
@@ -3184,59 +2689,107 @@ export function PacksPage({
 
             {conflictModal.report ? (
               <div className="list-stack">
-                {conflictModal.report.fatal_conflicts?.length > 0 ? (
-                  <div className="callout callout-rose">
-                    <AlertTriangle size={16} style={{ flexShrink: 0 }} />
-                    <div>
-                      <strong>
-                        {conflictModal.report.fatal_conflicts.length} fatal
-                        conflict(s)
-                      </strong>{" "}
-                      found (e.g. overlapping passcodes).
-                    </div>
-                  </div>
-                ) : null}
-                {conflictModal.report.remappable_conflicts?.length > 0 ? (
-                  <div className="callout callout-amber">
-                    <AlertTriangle size={16} style={{ flexShrink: 0 }} />
-                    <div>
-                      <strong>
-                        {conflictModal.report.remappable_conflicts.length}{" "}
-                        remappable ID conflict(s)
-                      </strong>{" "}
-                      (custom Monster Type bits, system IDs, setcodes, or counters).
-                    </div>
-                  </div>
-                ) : null}
-                {[
-                  ...(conflictModal.report.fatal_conflicts || []),
-                  ...(conflictModal.report.remappable_conflicts || []),
-                ].map((c, idx) => (
-                  <div key={idx} className="list-row">
-                    <div>
-                      <span className="badge badge-amber mono">{c.kind}</span>{" "}
-                      <span className="mono" style={{ fontSize: 12 }}>
-                        {String(c.value)}
-                      </span>
-                      {c.with_pack ? (
-                        <span style={{ color: "var(--text-secondary)", fontSize: 12 }}>
-                          {" "}
-                          conflicts with <span className="mono">{c.with_pack}</span>
-                        </span>
-                      ) : null}
-                      {c.reason ? (
-                        <div style={{ fontSize: 12, color: "var(--text-muted)", marginTop: 3 }}>
-                          {c.reason}
+                {debugMode ? (
+                  <>
+                    {conflictModal.report.fatal_conflicts?.length > 0 ? (
+                      <div className="callout callout-rose">
+                        <AlertTriangle size={16} style={{ flexShrink: 0 }} />
+                        <div>
+                          <strong>
+                            {conflictModal.report.fatal_conflicts.length} fatal
+                            conflict(s)
+                          </strong>{" "}
+                          found (e.g. overlapping passcodes).
                         </div>
-                      ) : null}
-                    </div>
-                    {c.suggested !== null && c.suggested !== undefined ? (
-                      <span className="badge badge-cyan mono">
-                        → {String(c.suggested)}
-                      </span>
+                      </div>
                     ) : null}
-                  </div>
-                ))}
+                    {conflictModal.report.remappable_conflicts?.length > 0 ? (
+                      <div className="callout callout-amber">
+                        <AlertTriangle size={16} style={{ flexShrink: 0 }} />
+                        <div>
+                          <strong>
+                            {conflictModal.report.remappable_conflicts.length}{" "}
+                            remappable ID conflict(s)
+                          </strong>{" "}
+                          (custom Monster Type bits, system IDs, setcodes, or
+                          counters).
+                        </div>
+                      </div>
+                    ) : null}
+                    {[
+                      ...(conflictModal.report.fatal_conflicts || []),
+                      ...(conflictModal.report.remappable_conflicts || []),
+                    ].map((c, idx) => (
+                      <div key={idx} className="list-row">
+                        <div>
+                          <span className="badge badge-amber mono">
+                            {c.kind}
+                          </span>{" "}
+                          <span className="mono" style={{ fontSize: 12 }}>
+                            {String(c.value)}
+                          </span>
+                          {c.with_pack ? (
+                            <span
+                              style={{
+                                color: "var(--text-secondary)",
+                                fontSize: 12,
+                              }}
+                            >
+                              {" "}
+                              conflicts with{" "}
+                              <span className="mono">{c.with_pack}</span>
+                            </span>
+                          ) : null}
+                          {c.reason ? (
+                            <div
+                              style={{
+                                fontSize: 12,
+                                color: "var(--text-muted)",
+                                marginTop: 3,
+                              }}
+                            >
+                              {c.reason}
+                            </div>
+                          ) : null}
+                        </div>
+                        {c.suggested !== null && c.suggested !== undefined ? (
+                          <span className="badge badge-cyan mono">
+                            → {String(c.suggested)}
+                          </span>
+                        ) : null}
+                      </div>
+                    ))}
+                  </>
+                ) : (
+                  <>
+                    {conflictModal.report.fatal_conflicts?.length > 0 ? (
+                      <div className="callout callout-rose">
+                        <AlertTriangle size={16} style={{ flexShrink: 0 }} />
+                        <div>
+                          <strong>
+                            {conflictModal.report.fatal_conflicts.length} card
+                            ID conflict(s)
+                          </strong>{" "}
+                          cannot be adjusted automatically because two packs use
+                          the same card ID.
+                        </div>
+                      </div>
+                    ) : null}
+                    {conflictModal.report.remappable_conflicts?.length > 0 ? (
+                      <div className="callout callout-cyan">
+                        <CheckCircle2 size={16} style={{ flexShrink: 0 }} />
+                        <div>
+                          <strong>
+                            {conflictModal.report.remappable_conflicts.length}{" "}
+                            ID overlap(s) handled automatically
+                          </strong>{" "}
+                          so this pack works smoothly alongside your other
+                          installed packs.
+                        </div>
+                      </div>
+                    ) : null}
+                  </>
+                )}
               </div>
             ) : null}
 
@@ -3379,62 +2932,6 @@ export function PacksPage({
         </div>
       ) : null}
 
-      {/* Safe Rollback Confirmation Modal */}
-      {rollbackModalOpen ? (
-        <div
-          className="modal-backdrop"
-          onClick={() => setRollbackModalOpen(false)}
-        >
-          <div
-            className="modal"
-            onClick={(e) => e.stopPropagation()}
-            role="dialog"
-            aria-modal="true"
-            aria-label="Confirm Safe Rollback"
-          >
-            <div className="modal-header">
-              <h2 className="modal-title">Safe Profile Rollback</h2>
-              <button
-                type="button"
-                className="btn btn-ghost btn-sm"
-                onClick={() => setRollbackModalOpen(false)}
-              >
-                <X size={16} />
-              </button>
-            </div>
-            <div className="callout callout-amber" style={{ marginBottom: 12 }}>
-              <AlertTriangle size={16} style={{ flexShrink: 0, marginTop: 2 }} />
-              <div>
-                This removes all Studio-managed packs from this profile,
-                restores your pre-Studio{" "}
-                <span className="mono">user_configs.json</span> backup (if
-                present), and leaves official EDOPro files untouched.
-              </div>
-            </div>
-            <div className="modal-footer">
-              <button
-                type="button"
-                className="btn"
-                onClick={() => setRollbackModalOpen(false)}
-              >
-                Cancel
-              </button>
-              <button
-                type="button"
-                className="btn btn-danger"
-                onClick={handleConfirmRollback}
-                disabled={rollingBack}
-              >
-                <RotateCcw size={14} />
-                <span>
-                  {rollingBack ? "Rolling Back..." : "Confirm Rollback"}
-                </span>
-              </button>
-            </div>
-          </div>
-        </div>
-      ) : null}
-
       {/* Multi-Pack Creator Catalog Drawer */}
       {catalogOpen ? (
         <div
@@ -3484,7 +2981,7 @@ export function PacksPage({
                     ? `@${catalogData.creator_id} • ${catalogData.pack_count} pack${
                         catalogData.pack_count === 1 ? "" : "s"
                       }${
-                        catalogData.fallback_single_pack
+                        debugMode && catalogData.fallback_single_pack
                           ? " (single-pack fallback)"
                           : ""
                       }`

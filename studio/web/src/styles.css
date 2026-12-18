@@ -1055,3 +1055,37 @@ textarea {
   flex-wrap: wrap;
   gap: 10px 16px;
 }
+
+.field-optional-tag {
+  font-size: 10.5px;
+  font-weight: 500;
+  color: var(--text-muted);
+}
+
+.field-help-icon {
+  display: inline-flex;
+  align-items: center;
+  color: var(--text-muted);
+  cursor: help;
+}
+
+.field-help-icon:hover {
+  color: var(--accent-cyan);
+}
+
+.nav-debug-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  width: 100%;
+  padding: 5px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--accent-amber-border);
+  background: var(--accent-amber-dim);
+  color: var(--accent-amber);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+

@@ -9,6 +9,7 @@ import {
   UserCheck,
 } from "lucide-react";
 import { createArtErrorHandler, useArtUrl } from "../../api/useArtUrl";
+import { useDebugMode } from "../../context/DebugModeContext";
 import {
   ATTRIBUTE_DARK,
   ATTRIBUTE_DIVINE,
@@ -68,8 +69,10 @@ export interface CardInspectorData {
   artUrl?: string | null;
   packId?: string | null;
   packKey?: string | null;
+  packDisplayName?: string | null;
   creatorId?: string | null;
   creatorAnchor?: string | null;
+  creatorDisplayName?: string | null;
   sourceUrl?: string | null;
   type?: number;
   atk?: number;
@@ -253,7 +256,10 @@ export function formatAttributeLabel(attribute?: number): string {
   return names.join(" / ");
 }
 
-export function formatRaceLabel(race?: bigint | number | string): string {
+export function formatRaceLabel(
+  race?: bigint | number | string,
+  debugMode = false
+): string {
   if (race === undefined || race === null || race === 0 || race === 0n || race === "0") {
     return "";
   }
@@ -268,7 +274,7 @@ export function formatRaceLabel(race?: bigint | number | string): string {
     if ((val & bit) !== 0n) names.push(label);
   }
   if (names.length === 0 && val > 0n) {
-    return `Custom Type (0x${val.toString(16)})`;
+    return debugMode ? `Custom Type (0x${val.toString(16)})` : "Custom Type";
   }
   return names.join(" / ");
 }
@@ -401,6 +407,7 @@ export function CardInspectorPanel({
   onSubscribePack,
   subscribingPackKey,
 }: CardInspectorPanelProps) {
+  const { debugMode } = useDebugMode();
   const [tab, setTab] = useState<"card" | "mechanics">("card");
 
   const resolvedCard =
@@ -512,7 +519,9 @@ export function CardInspectorPanel({
               <h3 className="inspector-title">
                 {resolvedCard.name || `Card #${resolvedCard.code}`}
               </h3>
-              <div className="inspector-code">#{resolvedCard.code}</div>
+              {debugMode ? (
+                <div className="inspector-code">#{resolvedCard.code}</div>
+              ) : null}
 
               <div
                 style={{
@@ -531,7 +540,7 @@ export function CardInspectorPanel({
                   </span>
                 ) : null}
                 {resolvedCard.race ? (
-                  <span className="badge">{formatRaceLabel(resolvedCard.race)}</span>
+                  <span className="badge">{formatRaceLabel(resolvedCard.race, debugMode)}</span>
                 ) : null}
                 {resolvedCard.rank ? (
                   <span className="badge">Rank {resolvedCard.rank}</span>
@@ -593,7 +602,9 @@ export function CardInspectorPanel({
             <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
               {resolvedCard.counters.map((c) => (
                 <span key={c.type} className="badge badge-cyan">
-                  Counter 0x{c.type.toString(16)}: {c.count}
+                  {debugMode
+                    ? `Counter 0x${c.type.toString(16)}: ${c.count}`
+                    : `Counters: ${c.count}`}
                 </span>
               ))}
             </div>
@@ -660,7 +671,7 @@ export function CardInspectorPanel({
                 <div style={{ fontSize: 12, color: "var(--text-secondary)", lineHeight: 1.45 }}>
                   {mech.summary}
                 </div>
-                {mech.helper ? (
+                {debugMode && mech.helper ? (
                   <div className="mono" style={{ fontSize: 11, color: "var(--text-muted)" }}>
                     {mech.helper}
                   </div>
@@ -706,25 +717,37 @@ export function CardInspectorPanel({
                 )}
               </div>
 
-              {resolvedCard.creatorAnchor || resolvedCard.creatorId ? (
+              {resolvedCard.creatorDisplayName || resolvedCard.creatorAnchor || resolvedCard.creatorId ? (
                 <div style={{ color: "var(--text-secondary)" }}>
                   Creator:{" "}
-                  <span className="mono" style={{ color: "var(--text-primary)" }}>
-                    {resolvedCard.creatorAnchor || resolvedCard.creatorId}
+                  <span
+                    className={debugMode ? "mono" : undefined}
+                    style={{ color: "var(--text-primary)" }}
+                  >
+                    {resolvedCard.creatorDisplayName ||
+                      resolvedCard.creatorAnchor ||
+                      resolvedCard.creatorId}
                   </span>
                 </div>
               ) : null}
 
-              {resolvedCard.packKey || resolvedCard.packId ? (
+              {resolvedCard.packDisplayName || resolvedCard.packKey || resolvedCard.packId ? (
                 <div style={{ color: "var(--text-secondary)" }}>
                   Pack:{" "}
-                  <span className="mono" style={{ color: "var(--accent-cyan)" }}>
-                    {resolvedCard.packKey || resolvedCard.packId}
+                  <span
+                    className={debugMode ? "mono" : undefined}
+                    style={{ color: "var(--accent-cyan)" }}
+                  >
+                    {debugMode
+                      ? resolvedCard.packKey || resolvedCard.packId
+                      : resolvedCard.packDisplayName ||
+                        resolvedCard.packId ||
+                        "Custom Pack"}
                   </span>
                 </div>
               ) : null}
 
-              {resolvedCard.sourceUrl ? (
+              {debugMode && resolvedCard.sourceUrl ? (
                 <div
                   className="mono"
                   style={{

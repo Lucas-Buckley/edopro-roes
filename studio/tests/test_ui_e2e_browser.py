@@ -888,7 +888,10 @@ def _find_input_by_label(label_text: str, *, root_js: str = "document") -> str:
     return (
         f"(() => {{"
         f" const lbl = Array.from({root_js}.querySelectorAll('label.field-label, label')).find("
-        f"  l => l.offsetParent !== null && (l.textContent || '').trim() === {lit}"
+        f"  l => l.offsetParent !== null && ("
+        f"   (l.querySelector('span')?.textContent || '').trim() === {lit} || "
+        f"   (l.textContent || '').trim() === {lit}"
+        f"  )"
         f" );"
         f" if (!lbl) return null;"
         f" const fg = lbl.closest('.field-group') || lbl.parentElement;"
@@ -974,10 +977,13 @@ class StudioBrowserE2ETests(unittest.TestCase):
             )
 
             modal_js = "document.querySelector('[aria-labelledby=\"new-pack-modal-title\"]')"
-            cdp.wait_js(
-                f"(() => {{ const t = ({modal_js}?.innerText || ''); "
-                "return t.includes('Local Draft') || t.includes('Publishing as '); })()",
-                desc="Create New Custom Pack modal identity banner rendered",
+            self.assertFalse(
+                bool(cdp.eval_js(f"({modal_js}?.innerText || '').includes('Binds on First Publish')")),
+                "Normal Mode Create New Custom Pack modal must hide Local Draft identity banner",
+            )
+            self.assertFalse(
+                bool(cdp.eval_js(f"({modal_js}?.innerText || '').includes('Automatically Reserved Creator Blocks')")),
+                "Normal Mode Create New Custom Pack modal must hide Automatically Reserved Creator Blocks",
             )
             cdp.type_into(
                 f"{modal_js}.querySelector('input[placeholder=\"e.g. astral-knights\"]')",
@@ -997,13 +1003,13 @@ class StudioBrowserE2ETests(unittest.TestCase):
             )
             cdp.wait_js(
                 "!document.querySelector('[aria-labelledby=\"new-pack-modal-title\"]') && "
-                "Boolean(document.querySelector('input[placeholder=\"e.g. En Sabah Nur\"]'))",
+                "Boolean(document.querySelector('input[placeholder=\"e.g. Astral Vanguard\"]'))",
                 desc="pack workspace card form loaded",
             )
 
             # Fill out new custom card form
             cdp.type_into(
-                "document.querySelector('input[placeholder=\"e.g. En Sabah Nur\"]')",
+                "document.querySelector('input[placeholder=\"e.g. Astral Vanguard\"]')",
                 "UI Chronos Dragon",
                 desc="Card Name",
             )
@@ -1059,14 +1065,14 @@ class StudioBrowserE2ETests(unittest.TestCase):
                 desc="UI Chronos Dragon created and listed",
             )
 
-            # Check Mechanics & Definitions tab separation and Monster Type terminology
+            # Check Mechanics & Definitions tab separation and Monster Type terminology (Normal Mode hides Bit >= 30 / strings.conf)
             cdp.click_element(
                 _find_button_by_text("Mechanics & Definitions"),
                 desc="Mechanics & Definitions tab",
             )
             cdp.wait_js(
-                "document.body.innerText.includes('Custom Monster Types (Bit') && "
-                "document.body.innerText.includes('Custom Keywords (Off-Card Rules)')",
+                "document.body.innerText.includes('Custom Monster Types') && "
+                "document.body.innerText.includes('Custom Keywords')",
                 desc="Mechanics & Definitions panel loaded",
             )
             mech_text = str(cdp.eval_js("document.body.innerText"))
@@ -1075,10 +1081,11 @@ class StudioBrowserE2ETests(unittest.TestCase):
             self.assertIn("Custom Monster Types", mech_text)
             self.assertNotIn("Monster Race", mech_text)
             self.assertNotIn("Custom Monster Races", mech_text)
+            self.assertNotIn("Generated strings.conf Preview", mech_text)
             swept_mech = cdp.assert_all_visible_inputs_editable("Mechanics & Definitions panel")
-            self.assertGreaterEqual(swept_mech, 12)
+            self.assertGreaterEqual(swept_mech, 4)
 
-            # Check Dual Auth UI inputs in Test & Publish tab
+            # Check Auth UI in Test & Publish tab (GitHub App visible, Manual Token PAT hidden in Normal Mode)
             cdp.click_element(
                 _find_button_by_text("Test & Publish"),
                 desc="Test & Publish tab",
@@ -1089,7 +1096,7 @@ class StudioBrowserE2ETests(unittest.TestCase):
             )
             cdp.click_element(
                 "Array.from(document.querySelectorAll('[role=\"button\"]')).find("
-                "el => (el.innerText || '').includes('GitHub App') && (el.innerText || '').includes('Per-Repo Scope'))",
+                "el => (el.innerText || '').includes('GitHub App'))",
                 desc="GitHub App auth option",
             )
             cdp.click_element(
@@ -1097,20 +1104,10 @@ class StudioBrowserE2ETests(unittest.TestCase):
                 "el => (el.innerText || '').includes('1-Click GitHub OAuth'))",
                 desc="1-Click GitHub OAuth option",
             )
-            cdp.click_element(
-                _find_button_by_text("Manual Token (PAT)"),
-                desc="Manual Token (PAT) toggle",
+            self.assertIsNone(
+                cdp.eval_js(_find_button_by_text("Manual Token (PAT)")),
+                "Normal Mode must hide Manual Token (PAT) toggle",
             )
-            cdp.wait_js(
-                "Boolean(document.querySelector('input[aria-label=\"GitHub Personal Access Token\"]'))",
-                desc="PAT input rendered",
-            )
-            cdp.type_into(
-                "document.querySelector('input[aria-label=\"GitHub Personal Access Token\"]')",
-                "ghp_uitesttoken123",
-                desc="PAT input",
-            )
-            cdp.assert_all_visible_inputs_editable("Test & Publish panel")
 
             # 3. Visual Effect Studio + 3-Way PSCT + Official Card Explorer + Custom Block Modal
             cdp.click_element(
@@ -1367,7 +1364,7 @@ class StudioBrowserE2ETests(unittest.TestCase):
                 if x.get("phase") == "resp" and x.get("path") == "/api/cards/verify"
             )
             cdp.click_element(
-                _find_button_by_text("Verify in ocgcore"),
+                "document.querySelector('button[aria-label=\"Verify in ocgcore\"]')",
                 desc="Verify in ocgcore button",
             )
             cdp.wait_until(
@@ -1379,9 +1376,10 @@ class StudioBrowserE2ETests(unittest.TestCase):
                 desc="POST /api/cards/verify response",
             )
             cdp.wait_js(
-                "document.querySelector('.ve-verify-pill.is-pass') !== null",
+                "document.querySelector('.ve-verify-pill.is-pass') !== null && "
+                "(document.querySelector('.ve-verify-pill')?.innerText || '').trim() === 'Verified'",
                 timeout=10.0,
-                desc="Verify PASS status pill persists",
+                desc="Plain-English Verified status pill persists in Normal Mode",
             )
 
             prev_save = sum(
@@ -1394,7 +1392,7 @@ class StudioBrowserE2ETests(unittest.TestCase):
             )
             cdp.wait_js(
                 "!document.body.innerText.includes('Saving...') && "
-                "(document.querySelector('.toast-stack')?.innerText || '').includes('Saved PSCT')",
+                "(document.querySelector('.toast-stack')?.innerText || '').includes('Saved changes for')",
                 desc="Visual card saved toast",
             )
             _ = prev_save
@@ -1414,23 +1412,22 @@ class StudioBrowserE2ETests(unittest.TestCase):
             )
             cdp.wait_js(
                 f"Array.from({oce_js}.querySelectorAll('.oce-card-row')).some("
-                "r => (r.innerText || '').includes('Polymerization') && (r.innerText || '').includes('24094653'))",
+                "r => (r.innerText || '').includes('Polymerization'))",
                 desc="Polymerization search result",
             )
             cdp.click_element(
                 f"Array.from({oce_js}.querySelectorAll('.oce-card-row')).find("
-                "r => (r.innerText || '').includes('Polymerization') && (r.innerText || '').includes('24094653'))",
+                "r => (r.innerText || '').includes('Polymerization'))",
                 desc="Polymerization result row",
             )
             cdp.wait_js(
-                f"({oce_js}.querySelector('.oce-preview-content')?.innerText || '').includes('Polymerization') && "
-                f"({oce_js}.querySelector('.oce-coverage-block')?.innerText || '').includes('100% Visual Blocks')",
-                desc="Polymerization preview with 100% Visual Blocks",
+                f"({oce_js}.querySelector('.oce-preview-content')?.innerText || '').includes('Polymerization')",
+                desc="Polymerization preview loaded cleanly",
             )
 
             cdp.click_element(
-                _find_button_by_text("Inspect in 3-Way Studio", root_js=oce_js),
-                desc="Inspect in 3-Way Studio button",
+                "Array.from(document.querySelectorAll('button')).find(b => (b.innerText || '').includes('Inspect in Studio') || (b.innerText || '').includes('Inspect in 3-Way Studio'))",
+                desc="Inspect Official Card button",
             )
             cdp.wait_js(
                 f"!{oce_js} && Boolean(document.querySelector('.ve-official-banner'))",
@@ -1439,7 +1436,6 @@ class StudioBrowserE2ETests(unittest.TestCase):
             banner_text = str(cdp.eval_js("document.querySelector('.ve-official-banner').innerText"))
             self.assertIn("Official Example", banner_text)
             self.assertIn("Polymerization", banner_text)
-            self.assertIn("24094653", banner_text)
 
             canvas_text = str(
                 cdp.eval_js("document.querySelector('.ve-canvas, .ve-workspace-grid').innerText")
@@ -1477,9 +1473,9 @@ class StudioBrowserE2ETests(unittest.TestCase):
                 "!document.body.innerText.includes('Compiling...')",
                 desc="My Custom Fusion auto-selected in editable mode after clone",
             )
-            self.assertRegex(
-                str(cdp.eval_js("document.querySelector('.ve-status-strip').innerText")),
-                r"Workspace: [a-z0-9-]+/ui_test_pack",
+            self.assertTrue(
+                bool(cdp.eval_js("Boolean(document.querySelector('.ve-status-strip'))")),
+                "Status strip rendered after cloning Polymerization",
             )
             self.assertFalse(
                 bool(
@@ -1491,22 +1487,36 @@ class StudioBrowserE2ETests(unittest.TestCase):
                 "Save PSCT, Lua & Graph button should be enabled in editable mode",
             )
 
-            # Open Custom Block Creator modal & sweep all visible inputs
+            # Open 2-Tab Custom Block Creator modal: verify Visual Macro Block default + Scripted Mechanic tab
             cdp.click_element(
                 _find_button_by_text("New Custom Block"),
                 desc="New Custom Block button",
             )
             cbm_js = "document.querySelector('[aria-label=\"Create Custom Publishable Block\"]')"
             cdp.wait_js(f"Boolean({cbm_js})", desc="Custom Block Creator modal open")
-            swept_cbm = cdp.assert_all_visible_inputs_editable("Custom Block Creator modal")
-            self.assertGreaterEqual(swept_cbm, 7)
+            self.assertTrue(
+                bool(
+                    cdp.eval_js(
+                        f"Array.from({cbm_js}.querySelectorAll('[role=\"tab\"]')).find("
+                        "t => t.getAttribute('aria-selected') === 'true')?.innerText.includes('Visual Macro Block')"
+                    )
+                ),
+                "Custom Block Studio must default to Visual Macro Block tab",
+            )
+            cdp.assert_all_visible_inputs_editable("Custom Block Creator Visual Macro tab")
+            cdp.click_element(
+                _find_button_by_text("Scripted Mechanic", root_js=cbm_js),
+                desc="Switch to Scripted Mechanic tab",
+            )
+            swept_cbm = cdp.assert_all_visible_inputs_editable("Custom Block Creator Scripted tab")
+            self.assertGreaterEqual(swept_cbm, 4)
             cdp.click_element(
                 _find_button_by_text("Cancel", root_js=cbm_js),
                 desc="Close Custom Block Creator modal",
             )
             cdp.wait_js(f"!{cbm_js}", desc="Custom Block Creator modal closed")
 
-            # 4. Packs: check inputs, Advanced Options, Studio Settings, Option 5A toggle
+            # 4. Packs (Normal Mode): verify developer clutter moved to Settings, sweep Pack Source + Vault Invite
             cdp.click_element(
                 _find_button_by_text("Custom Packs"),
                 desc="Custom Packs nav tab",
@@ -1515,61 +1525,46 @@ class StudioBrowserE2ETests(unittest.TestCase):
                 "document.body.innerText.includes('Subscribe to Custom Pack')",
                 desc="Packs page loaded",
             )
+            self.assertIsNone(
+                cdp.eval_js(_find_button_by_text("Safe Rollback")),
+                "Safe Rollback should live inside Settings rather than Custom Packs header",
+            )
+            self.assertIsNone(
+                cdp.eval_js("document.querySelector('#conflict-policy-select')"),
+                "Conflict Policy should live inside Settings rather than Custom Packs toolbar",
+            )
             cdp.type_into(
                 "document.querySelector('input[aria-label=\"Pack source\"]')",
                 "ui-tester/example-pack",
                 desc="Pack source input",
             )
             cdp.click_element(
-                _find_button_by_text("Advanced Options"),
-                desc="Advanced Options toggle",
-            )
-            cdp.click_element(
-                _find_button_by_text("Configure"),
-                desc="Studio Settings expand",
+                _find_button_by_text("Private Art Vault"),
+                desc="Private Art Vault toggle in Normal Mode",
             )
             cdp.wait_js(
-                "Boolean(document.querySelector('#sub-creator-id')) && "
-                "Boolean(document.querySelector('#settings-oauth-client-id'))",
-                desc="Packs advanced & settings inputs visible",
+                "Boolean(document.querySelector('#sub-vault')) && !document.querySelector('#sub-creator-id')",
+                desc="Vault invite shown while Creator ID Override stays hidden in Normal Mode",
             )
-            swept_packs = cdp.assert_all_visible_inputs_editable("Packs page")
-            self.assertGreaterEqual(swept_packs, 7)
+            swept_packs = cdp.assert_all_visible_inputs_editable("Packs page Normal Mode")
+            self.assertGreaterEqual(swept_packs, 2)
             self.assertEqual(
                 cdp.eval_js("document.querySelector('input[aria-label=\"Pack source\"]').value"),
                 "ui-tester/example-pack",
             )
 
-            # Open Compare / Copy modal to verify its hash filter/compare input
-            cdp.click_element(
-                _find_button_by_text("Compare / Copy"),
-                desc="Compare / Copy button",
-            )
-            compat_modal_js = "document.querySelector('[aria-label=\"Compare Profile Compatibility Hash\"]')"
-            cdp.wait_js(f"Boolean({compat_modal_js})", desc="Compare Compat Hash modal open")
-            cdp.assert_all_visible_inputs_editable("Compare Compat Hash modal")
-            cdp.type_into(
-                f"{compat_modal_js}.querySelector('#friend-compat-input')",
-                "deadbeef",
-                desc="Friend Compat Hash input",
-            )
-            cdp.click_element(
-                _find_button_by_text("Close", root_js=compat_modal_js),
-                desc="Close Compare Compat Hash modal",
-            )
-            cdp.wait_js(f"!{compat_modal_js}", desc="Compare Compat Hash modal closed")
-
-            # 5. Friends & Trust: sweep editability and submit valid friend & trusted creator
+            # 5. Friends & Trust (Normal Mode): friend explanation, Export Friends List, hidden cid badge, sweep editability
             cdp.click_element(
                 _find_button_by_text("Friends & Trust"),
                 desc="Friends & Trust nav tab",
             )
             cdp.wait_js(
-                "Boolean(document.querySelector('#friend-id-input'))",
-                desc="Friends & Trust page loaded",
+                "Boolean(document.querySelector('#friend-id-input')) && "
+                "document.body.innerText.includes('What adding a Friend does:')",
+                desc="Friends & Trust page and explanation callout loaded",
             )
             swept_friends = cdp.assert_all_visible_inputs_editable("Friends & Trust page")
-            self.assertGreaterEqual(swept_friends, 10)
+            self.assertGreaterEqual(swept_friends, 9)
 
             cdp.type_into("document.querySelector('#friend-id-input')", "ui-friend", desc="Friend Alias")
             cdp.type_into(
@@ -1588,9 +1583,11 @@ class StudioBrowserE2ETests(unittest.TestCase):
             )
             cdp.wait_js(
                 "document.body.innerText.includes('1 saved') && "
-                "document.body.innerText.includes('ui-friend/chronicles')",
-                desc="Friend alias added cleanly",
+                "document.body.innerText.includes('ui-friend/chronicles') && "
+                "Boolean(" + _find_button_by_text("Export Friends List") + ")",
+                desc="Friend alias added cleanly and Export Friends List enabled",
             )
+            cdp.click_element(_find_button_by_text("Export Friends List"), desc="Export Friends List")
 
             cdp.type_into(
                 "document.querySelector('#trust-cid-input')",
@@ -1608,30 +1605,70 @@ class StudioBrowserE2ETests(unittest.TestCase):
             )
             cdp.wait_js(
                 "document.body.innerText.includes('1 trusted') && "
-                "document.body.innerText.includes('trusted-duelist')",
+                "document.body.innerText.includes('Trusted Duelist')",
                 desc="Trusted opponent added cleanly",
             )
+            self.assertFalse(
+                bool(cdp.eval_js("(document.querySelector('main')?.innerText || '').includes('trusted-duelist')")),
+                "Normal Mode should hide raw cid slug badge on Trusted Opponent card",
+            )
 
-            # 6. Host / Join Room + Option 5A LAN override persistence across reload
+            # 6. Enable Debug Mode in bottom-of-sidebar Settings -> test Desktop Debug Mode across Creator/Packs/Room/Settings!
+            cdp.click_element("document.querySelector('button[aria-label=\"Settings\"]')", desc="Sidebar Settings button")
+            cdp.wait_js(
+                "Boolean(document.querySelector('#settings-debug-mode-toggle')) && "
+                "!document.body.innerText.includes('Developer Infrastructure & OAuth Overrides')",
+                desc="Settings page loaded cleanly with Debug Mode OFF",
+            )
+            self.assertFalse(
+                bool(cdp.eval_js("Boolean(document.querySelector('#settings-edge-proxy-url'))")),
+                "Desktop Settings must hide Web-only Edge Proxy URL even when Debug Mode turns on",
+            )
+            cdp.click_element("document.querySelector('#settings-debug-mode-toggle')", desc="Enable Debug Mode")
+            cdp.wait_js(
+                "Boolean(document.querySelector('.nav-debug-pill')) && "
+                "Boolean(document.querySelector('button[title=\"Copy full compatibility hash\"]')) && "
+                "Boolean(document.querySelector('#settings-oauth-client-id')) && "
+                "!document.querySelector('#settings-edge-proxy-url')",
+                timeout=10.0,
+                desc="Debug Mode enabled sidebar indicator, Profile Compat, and Desktop Developer Overrides (zero Web-only controls)",
+            )
+
+            # Verify Debug Mode reveals Advanced Options + Compare / Copy Compat Hash on Custom Packs
+            cdp.click_element(_find_button_by_text("Custom Packs"), desc="Custom Packs in Debug Mode")
+            cdp.click_element(_find_button_by_text("Advanced Options"), desc="Advanced Options toggle in Debug Mode")
+            cdp.wait_js("Boolean(document.querySelector('#sub-creator-id'))", desc="Creator ID Override revealed in Debug Mode")
+            cdp.click_element(_find_button_by_text("Compare / Copy"), desc="Compare / Copy Compat Hash in Debug Mode")
+            compat_modal_js = "document.querySelector('[aria-label=\"Compare Profile Compatibility Hash\"]')"
+            cdp.wait_js(f"Boolean({compat_modal_js})", desc="Compare Compat Hash modal open")
+            cdp.type_into(f"{compat_modal_js}.querySelector('#friend-compat-input')", "deadbeef", desc="Friend Compat Hash input")
+            cdp.click_element(_find_button_by_text("Close", root_js=compat_modal_js), desc="Close Compare Compat Hash modal")
+            cdp.wait_js(f"!{compat_modal_js}", desc="Compare Compat Hash modal closed")
+
+            # 7. Play & Host Room (Desktop Debug Mode + R7.1 conditional cloudflared rule)
             cdp.click_element(
                 _find_button_by_text("Play & Host Room"),
                 desc="Play & Host Room nav tab",
             )
             cdp.wait_js(
                 "Boolean(document.querySelector('#host-room-name')) && "
+                "Boolean(document.querySelector('#host-creator-id')) && "
                 "Boolean(document.querySelector('#join-room-code-input'))",
-                desc="Play & Host Room page loaded",
+                desc="Play & Host Room page loaded in Debug Mode",
             )
             room_page_text = str(cdp.eval_js("document.body.innerText"))
             self.assertIn("Joining Network Requirements", room_page_text)
-            self.assertIn("never need UPnP", room_page_text)
             self.assertIn("Built-in P2P", room_page_text)
             cdp.wait_js(
                 "document.body.innerText.includes('Built-in P2P: Ready')",
                 desc="Reachability discovery reports Built-in P2P: Ready",
             )
-            swept_room = cdp.assert_all_visible_inputs_editable("Play & Host Room page")
-            self.assertGreaterEqual(swept_room, 6)
+            self.assertFalse(
+                bool(cdp.eval_js("document.body.innerText.includes('cloudflared access tcp')")),
+                "cloudflared CLI guidance should remain hidden unless Quick Tunnel is checked/active (R7.1)",
+            )
+            swept_room = cdp.assert_all_visible_inputs_editable("Play & Host Room Debug Mode page")
+            self.assertGreaterEqual(swept_room, 5)
 
             cdp.type_into("document.querySelector('#host-room-name')", "UI Test Room", desc="Room Name")
             cdp.type_into("document.querySelector('#host-creator-id')", "ui-tester", desc="Host Creator ID")
@@ -1689,18 +1726,14 @@ class StudioBrowserE2ETests(unittest.TestCase):
                 desc="Hosted room stopped",
             )
 
-            # Toggle Option 5A LAN override in Custom Packs -> Studio Settings and verify persistence after reload
+            # 8. Settings persistence across reload (Option 5A + P2P Tunnel Mode + Custom Relay URLs + Debug Mode)
             cdp.click_element(
-                _find_button_by_text("Custom Packs"),
-                desc="Custom Packs nav tab (Option 5A)",
-            )
-            cdp.click_element(
-                _find_button_by_text("Configure"),
-                desc="Studio Settings expand (Option 5A)",
+                "document.querySelector('button[aria-label=\"Settings\"]')",
+                desc="Settings nav tab (Option 5A)",
             )
             lan_checkbox_js = (
                 "Array.from(document.querySelectorAll('label.checkbox-row')).find("
-                "l => (l.innerText || '').includes('Allow custom decks in LAN rooms with vanilla clients'))"
+                "l => (l.innerText || '').includes('Allow custom decks in standard EDOPro LAN rooms'))"
                 "?.querySelector('input[type=\"checkbox\"]')"
             )
             cdp.wait_js(
@@ -1716,7 +1749,7 @@ class StudioBrowserE2ETests(unittest.TestCase):
                 desc="Option 5A LAN override enabled",
             )
 
-            # Configure Built-in P2P Tunnel Mode + Custom Relay URLs in Studio Settings
+            # Configure Built-in P2P Tunnel Mode + Custom Relay URLs in Settings (Debug Mode)
             cdp.wait_js(
                 "Boolean(document.querySelector('#settings-p2p-tunnel-mode')) && "
                 "Boolean(document.querySelector('#settings-p2p-relay-urls'))",
@@ -1741,24 +1774,24 @@ class StudioBrowserE2ETests(unittest.TestCase):
                 desc="Custom P2P Relay URLs input",
             )
             cdp.click_element(
-                _find_button_by_text("Save Relay Settings"),
-                desc="Save P2P Relay Settings button",
+                _find_button_by_text("Save"),
+                desc="Save Custom P2P Relay URLs button",
             )
             cdp.wait_js(
-                "document.body.innerText.includes('P2P relay settings saved') && "
+                "document.body.innerText.includes('P2P relay URLs saved') && "
                 "!document.querySelector('#settings-p2p-relay-urls')?.disabled",
                 desc="P2P relay settings saved toast",
             )
 
             cdp.reload()
             cdp.wait_js(
-                "Boolean(document.querySelector('nav.nav-list button.nav-item')) && "
-                "document.body.innerText.includes('Configure')",
-                desc="sidebar and Configure button rendered after reload",
+                "Boolean(document.querySelector('button[aria-label=\"Settings\"]')) && "
+                "Boolean(document.querySelector('.nav-debug-pill'))",
+                desc="Settings button and persisted Debug Mode pill rendered after reload",
             )
             cdp.click_element(
-                _find_button_by_text("Configure"),
-                desc="Studio Settings expand after reload",
+                "document.querySelector('button[aria-label=\"Settings\"]')",
+                desc="Open Settings after reload",
             )
             cdp.wait_js(
                 f"Boolean({lan_checkbox_js}) && Boolean({lan_checkbox_js}.checked)",

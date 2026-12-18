@@ -1,17 +1,20 @@
 import {
   Blocks,
+  Bug,
   Check,
   Copy,
   Layers,
   LayoutGrid,
   Package,
   Radio,
+  Settings,
   Sparkles,
   Swords,
   Users,
 } from "lucide-react";
 import { useState } from "react";
 import type { StudioStatus } from "../api/client";
+import { useDebugMode } from "../context/DebugModeContext";
 
 export type StudioTab =
   | "packs"
@@ -20,7 +23,8 @@ export type StudioTab =
   | "decks"
   | "duel"
   | "visual"
-  | "creator";
+  | "creator"
+  | "settings";
 
 interface NavSidebarProps {
   activeTab: StudioTab;
@@ -37,6 +41,7 @@ export function NavSidebar({
   roomActive,
   serverVersion,
 }: NavSidebarProps) {
+  const { debugMode } = useDebugMode();
   const [copiedHash, setCopiedHash] = useState(false);
 
   const packCount = status?.subscription_count ?? 0;
@@ -66,7 +71,7 @@ export function NavSidebar({
             <div className="brand-title">EDOPro Studio</div>
             <div className="brand-subtitle">
               <span>Custom Card Hub</span>
-              {serverVersion ? (
+              {debugMode && serverVersion ? (
                 <span className="mono" style={{ color: "var(--accent-cyan)" }}>
                   v{serverVersion}
                 </span>
@@ -166,33 +171,62 @@ export function NavSidebar({
         </nav>
       </div>
 
-      <div className="sidebar-footer">
-        <div className="sidebar-meta-card">
-          <div className="sidebar-meta-row">
-            <span style={{ fontWeight: 600, color: "var(--text-primary)" }}>
-              Profile Compat
+      <div className="sidebar-footer" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+        {debugMode ? (
+          <button
+            type="button"
+            className="nav-debug-pill"
+            onClick={() => onSelectTab("settings")}
+            title="Debug Mode is enabled. Click to manage in Settings."
+          >
+            <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+              <Bug size={13} />
+              <span>Debug Mode</span>
             </span>
-            {compatHash ? (
-              <button
-                type="button"
-                className="btn btn-ghost btn-sm"
-                onClick={handleCopyHash}
-                title="Copy full compatibility hash"
-                style={{ padding: "2px 6px", fontSize: 11 }}
-              >
-                {copiedHash ? <Check size={12} /> : <Copy size={12} />}
-                <span>{compatHash.slice(0, 10)}</span>
-              </button>
-            ) : (
-              <span className="mono">--</span>
-            )}
-          </div>
-          {status?.profile ? (
-            <div className="sidebar-path" title={status.profile}>
-              {status.profile}
+            <span style={{ fontSize: 10, opacity: 0.85 }}>ON</span>
+          </button>
+        ) : null}
+
+        {debugMode ? (
+          <div className="sidebar-meta-card">
+            <div className="sidebar-meta-row">
+              <span style={{ fontWeight: 600, color: "var(--text-primary)" }}>
+                Profile Compat
+              </span>
+              {compatHash ? (
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-sm"
+                  onClick={handleCopyHash}
+                  title="Copy full compatibility hash"
+                  style={{ padding: "2px 6px", fontSize: 11 }}
+                >
+                  {copiedHash ? <Check size={12} /> : <Copy size={12} />}
+                  <span>{compatHash.slice(0, 10)}</span>
+                </button>
+              ) : (
+                <span className="mono">--</span>
+              )}
             </div>
-          ) : null}
-        </div>
+            {status?.profile ? (
+              <div className="sidebar-path" title={status.profile}>
+                {status.profile}
+              </div>
+            ) : null}
+          </div>
+        ) : null}
+
+        <button
+          type="button"
+          className={`nav-item ${activeTab === "settings" ? "active" : ""}`}
+          onClick={() => onSelectTab("settings")}
+          aria-label="Settings"
+        >
+          <span className="nav-item-left">
+            <Settings size={16} />
+            <span className="nav-item-label">Settings</span>
+          </span>
+        </button>
       </div>
     </aside>
   );

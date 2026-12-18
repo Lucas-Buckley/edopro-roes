@@ -10,6 +10,7 @@ import {
   RefreshCw,
 } from "lucide-react";
 import type { BlockDescriptor } from "../../api/client";
+import { useDebugMode } from "../../context/DebugModeContext";
 
 interface LuaSplitPaneProps {
   luaSource: string;
@@ -60,6 +61,7 @@ export function LuaSplitPane({
   parsing = false,
   isDirtyLua = false,
 }: LuaSplitPaneProps): JSX.Element {
+  const { debugMode } = useDebugMode();
   const [autoSync, setAutoSync] = useState(false);
   const [copied, setCopied] = useState(false);
   const debounceRef = useRef<number | null>(null);
@@ -132,7 +134,9 @@ export function LuaSplitPane({
       <div className="ve-lua-header">
         <div className="ve-lua-title-row">
           <FileCode2 size={15} color="var(--accent-cyan)" />
-          <span className="ve-lua-title">Bidirectional YGOPro Lua</span>
+          <span className="ve-lua-title">
+            {debugMode ? "Bidirectional YGOPro Lua" : "Card Script (Lua)"}
+          </span>
           {compiling ? (
             <span className="badge badge-cyan">
               <RefreshCw size={11} className="spin" />
@@ -194,8 +198,8 @@ export function LuaSplitPane({
         </div>
       </div>
 
-      {/* Auto-bundled helpers & derived blocks attribution */}
-      {(helpers.length > 0 || derivedBlocks.length > 0) && (
+      {/* Auto-bundled helpers & derived blocks attribution (Debug Mode only) */}
+      {debugMode && (helpers.length > 0 || derivedBlocks.length > 0) && (
         <div className="ve-lua-badges-bar">
           {helpers.map((hmod) => (
             <span key={hmod} className="badge badge-emerald">

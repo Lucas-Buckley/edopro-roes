@@ -9,6 +9,8 @@ import {
 } from "lucide-react";
 import { studioApi } from "../../api/client";
 import { createArtErrorHandler, useArtUrl } from "../../api/useArtUrl";
+import { FieldLabel } from "../../components/FieldLabel";
+import { useDebugMode } from "../../context/DebugModeContext";
 
 export interface ArtDropzoneProps {
   packKey: string;
@@ -56,6 +58,7 @@ export function ArtDropzone({
   onArtUpdated,
   onToast,
 }: ArtDropzoneProps) {
+  const { debugMode } = useDebugMode();
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [dragging, setDragging] = useState(false);
   const [uploading, setUploading] = useState(false);
@@ -169,7 +172,9 @@ export function ArtDropzone({
       onArtUpdated(passcode, "fallback");
       onToast(
         "success",
-        `Generated 421x614 copyright-safe fallback frame for ${cardName || passcode}.`
+        debugMode
+          ? `Generated 421x614 copyright-safe fallback frame for ${cardName || passcode}.`
+          : `Generated auto artwork frame for ${cardName || passcode}.`
       );
     } catch (err) {
       onToast(
@@ -199,7 +204,13 @@ export function ArtDropzone({
         {canOperate ? (
           <span className={`badge ${hasArt ? "badge-emerald" : "badge-amber"}`}>
             <CheckCircle2 size={11} />
-            <span>{hasArt ? "Custom PNG/JPG" : "Procedural Fallback"}</span>
+            <span>
+              {hasArt
+                ? "Custom PNG/JPG"
+                : debugMode
+                ? "Procedural Fallback"
+                : "Auto Artwork"}
+            </span>
           </span>
         ) : (
           <span className="badge">Unsaved Card</span>
@@ -249,8 +260,8 @@ export function ArtDropzone({
               fontSize: 12,
             }}
           >
-            Save the new card first to enable live 421x614 artwork preview and
-            import.
+            Save the new card first to enable live{" "}
+            {debugMode ? "421x614 " : ""}artwork preview and import.
           </div>
         )}
       </div>
@@ -326,7 +337,9 @@ export function ArtDropzone({
               : "Drop PNG or JPG artwork here"}
           </div>
           <div style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>
-            Or click to browse local files (native macOS file picker)
+            {debugMode
+              ? "Or click to browse local files (native macOS file picker)"
+              : "Click to browse files"}
           </div>
         </div>
       </div>
@@ -355,11 +368,15 @@ export function ArtDropzone({
           ) : (
             <Sparkles size={13} color="var(--accent-amber)" />
           )}
-          <span>Generate Copyright-Safe Fallback Frame</span>
+          <span>
+            {debugMode
+              ? "Generate Copyright-Safe Fallback Frame"
+              : "Generate Auto Artwork"}
+          </span>
         </button>
       </div>
 
-      {lastUploadInfo ? (
+      {debugMode && lastUploadInfo ? (
         <div
           style={{
             fontSize: 11.5,
@@ -395,16 +412,20 @@ export function ArtDropzone({
           gap: 8,
         }}
       >
-        <label className="checkbox-row">
+        <div className="checkbox-row">
           <input
+            id="art-substantive-checkbox"
             type="checkbox"
             checked={artSubstantive}
             onChange={(e) => onArtSubstantiveChange(e.target.checked)}
           />
-          <span style={{ fontSize: 12.5, fontWeight: 500 }}>
-            Substantive Graphic / Card-Text Change
-          </span>
-        </label>
+          <FieldLabel
+            htmlFor="art-substantive-checkbox"
+            label="Substantive Graphic / Card-Text Change"
+            optional={true}
+            tooltip="Check this if card text or gameplay-relevant artwork details changed so subscribed friends get an update alert."
+          />
+        </div>
 
         {artSubstantive ? (
           <div className="callout callout-amber" style={{ padding: "8px 10px" }}>
@@ -417,9 +438,16 @@ export function ArtDropzone({
         ) : null}
 
         <div className="field-group">
-          <label className="field-label" htmlFor="art-change-note-input">
-            Artwork Change Note (art_change_note)
-          </label>
+          <FieldLabel
+            htmlFor="art-change-note-input"
+            label={
+              debugMode
+                ? "Artwork Change Note (art_change_note)"
+                : "Artwork Update Note"
+            }
+            optional={true}
+            tooltip="Optional short description of what changed in the card artwork, shown to subscribers when substantive changes are flagged."
+          />
           <input
             id="art-change-note-input"
             type="text"

@@ -25,6 +25,7 @@ import {
   type WorkspacePackSummary,
 } from "../api/client";
 import { createArtErrorHandler, useArtUrl } from "../api/useArtUrl";
+import { FieldLabel } from "../components/FieldLabel";
 import { CardFormEditor } from "../components/creator/CardFormEditor";
 import {
   MechanicsEditor,
@@ -34,6 +35,7 @@ import {
   PublishPanel,
   type CardVerifyResult,
 } from "../components/creator/PublishPanel";
+import { useDebugMode } from "../context/DebugModeContext";
 
 type SubView = "cards" | "mechanics" | "publish";
 
@@ -329,6 +331,7 @@ export function CreatorPublishPage(props: {
   const [cards, setCards] = useState<CardRecord[]>([]);
   const [selectedPasscode, setSelectedPasscode] = useState<number | null>(null);
 
+  const { debugMode } = useDebugMode();
   const webMode = isWebMode();
   const quickArtInputRef = useRef<HTMLInputElement | null>(null);
   const [draggingQuickArt, setDraggingQuickArt] = useState(false);
@@ -524,11 +527,14 @@ export function CreatorPublishPage(props: {
       setNewSourceUrl("");
 
       const pb = res.passcode_block as BlockRange | undefined;
+      const displayLabel = newSetTitle.trim() || pid;
       emitToast(
         "success",
-        `Created ${createdKey}${
-          pb ? ` (Passcodes ${pb.start}..${pb.end} reserved)` : ""
-        }!`
+        debugMode
+          ? `Created ${createdKey}${
+              pb ? ` (Passcodes ${pb.start}..${pb.end} reserved)` : ""
+            }!`
+          : `Created custom pack "${displayLabel}"!`
       );
       await loadWorkspaceList(createdKey);
       await loadSelectedPackDetail(createdKey);
@@ -721,10 +727,16 @@ export function CreatorPublishPage(props: {
             <span>Card Creator &amp; Publish</span>
           </h1>
           <p className="page-subtitle">
-            Author custom Yu-Gi-Oh! cards, import drag-and-drop PNG/JPG art or
-            copyright-safe frames, define custom Monster Types &amp; Mechanics, verify
-            in <span className="mono">ocgcore</span>, and publish 1-click to
-            GitHub Releases.
+            {debugMode ? (
+              <>
+                Author custom Yu-Gi-Oh! cards, import drag-and-drop PNG/JPG art or
+                copyright-safe frames, define custom Monster Types &amp; Mechanics,
+                verify in <span className="mono">ocgcore</span>, and publish
+                1-click to GitHub Releases.
+              </>
+            ) : (
+              "Author custom Yu-Gi-Oh! cards, drag-and-drop PNG/JPG art or auto-generated frames, define custom Monster Types & Mechanics, verify card scripts, and publish in 1 click to GitHub Releases."
+            )}
           </p>
         </div>
 
@@ -739,7 +751,9 @@ export function CreatorPublishPage(props: {
             >
               {packs.map((p) => (
                 <option key={p.pack_key} value={p.pack_key}>
-                  {p.display_name} ({p.pack_key}) · {p.card_count} cards
+                  {debugMode
+                    ? `${p.display_name} (${p.pack_key}) · ${p.card_count} cards`
+                    : `${p.display_name} · ${p.card_count} cards`}
                 </option>
               ))}
             </select>
@@ -803,8 +817,9 @@ export function CreatorPublishPage(props: {
             <FolderPlus size={38} color="var(--accent-amber)" />
             <h3>Create Your First Custom Pack</h3>
             <p>
-              Start a local creator workspace pack to automatically reserve your
-              collision-free passcode, setcode, and counter blocks.
+              {debugMode
+                ? "Start a local creator workspace pack to automatically reserve your collision-free passcode, setcode, and counter blocks."
+                : "Start a custom pack workspace to create cards, import artwork, define custom mechanics, and share releases with friends."}
             </p>
             <div style={{ marginTop: 18 }}>
               <button
@@ -858,7 +873,7 @@ export function CreatorPublishPage(props: {
               </button>
             </div>
 
-            {manifest ? (
+            {manifest && (packShareLink || debugMode) ? (
               <div className="toolbar-group">
                 {packShareLink ? (
                   <button
@@ -875,7 +890,7 @@ export function CreatorPublishPage(props: {
                     </span>
                   </button>
                 ) : null}
-                {manifest.passcode_block ? (
+                {debugMode && manifest.passcode_block ? (
                   <span
                     className="badge badge-cyan mono"
                     title="Automatically reserved 1,000-passcode creator block"
@@ -884,7 +899,7 @@ export function CreatorPublishPage(props: {
                     {manifest.passcode_block.end}
                   </span>
                 ) : null}
-                {manifest.setcode_block ? (
+                {debugMode && manifest.setcode_block ? (
                   <span
                     className="badge badge-amber mono"
                     title="Automatically reserved 16-slot setcode block"
@@ -893,7 +908,7 @@ export function CreatorPublishPage(props: {
                     {toHex4(manifest.setcode_block.end)}
                   </span>
                 ) : null}
-                {manifest.counter_block ? (
+                {debugMode && manifest.counter_block ? (
                   <span
                     className="badge badge-emerald mono"
                     title="Automatically reserved 16-slot counter block"
@@ -914,7 +929,7 @@ export function CreatorPublishPage(props: {
                 color="var(--accent-cyan)"
               />
               <p style={{ color: "var(--text-secondary)", marginTop: 10 }}>
-                Loading workspace pack {selectedPackKey}...
+                Loading workspace pack{debugMode ? ` ${selectedPackKey}` : ""}...
               </p>
             </div>
           ) : null}
@@ -1069,7 +1084,7 @@ export function CreatorPublishPage(props: {
                       </span>
                     </div>
 
-                    {!webMode ? (
+                    {debugMode && !webMode ? (
                       <button
                         type="button"
                         className="btn btn-ghost btn-sm"
@@ -1083,20 +1098,30 @@ export function CreatorPublishPage(props: {
                 ) : null}
               </div>
 
-              {!webMode && showPathImport && selectedCard ? (
+              {debugMode && !webMode && showPathImport && selectedCard ? (
                 <form
                   onSubmit={handleQuickArtPathImport}
                   className="inline-form"
-                  style={{ paddingTop: 6, borderTop: "1px solid var(--border-subtle)" }}
+                  style={{
+                    paddingTop: 6,
+                    borderTop: "1px solid var(--border-subtle)",
+                    alignItems: "flex-end",
+                  }}
                 >
-                  <div className="input-grow">
+                  <div className="field-group input-grow">
+                    <FieldLabel
+                      htmlFor="quick-art-path-input"
+                      label="Local Image Path"
+                      optional={false}
+                      tooltip="Absolute path on your computer to a PNG, JPG, or WebP artwork image."
+                    />
                     <input
+                      id="quick-art-path-input"
                       type="text"
                       className="input mono"
                       value={quickArtPath}
                       onChange={(e) => setQuickArtPath(e.target.value)}
                       placeholder="/path/to/card-art.png (Desktop local file path)"
-                      aria-label="Artwork local file path"
                     />
                   </div>
                   <button
@@ -1210,8 +1235,9 @@ export function CreatorPublishPage(props: {
                   Create New Custom Pack
                 </h2>
                 <div style={{ fontSize: 12, color: "var(--text-secondary)", marginTop: 3 }}>
-                  Initializes a local pack workspace and reserves collision-free
-                  passcode, setcode, and counter namespaces.
+                  {debugMode
+                    ? "Initializes a local pack workspace and reserves collision-free passcode, setcode, and counter namespaces."
+                    : "Set up a new custom pack workspace with your title, version, and artwork privacy setting."}
                 </div>
               </div>
               <button
@@ -1225,64 +1251,66 @@ export function CreatorPublishPage(props: {
             </div>
 
             <form onSubmit={handleCreatePack}>
-              {/* Verified Creator Identity Banner */}
-              <div
-                style={{
-                  padding: "10px 12px",
-                  borderRadius: "var(--radius-sm)",
-                  background: creatorIdentity?.verified
-                    ? "var(--accent-emerald-dim)"
-                    : "var(--bg-elevated)",
-                  border: `1px solid ${
-                    creatorIdentity?.verified
-                      ? "var(--accent-emerald-border)"
-                      : "var(--border-subtle)"
-                  }`,
-                  marginBottom: 12,
-                  fontSize: 12,
-                  lineHeight: 1.45,
-                }}
-              >
+              {/* Verified Creator Identity Banner (Debug Mode only) */}
+              {debugMode ? (
                 <div
                   style={{
-                    display: "flex",
-                    alignItems: "center",
-                    justifyContent: "space-between",
-                    gap: 8,
-                    flexWrap: "wrap",
+                    padding: "10px 12px",
+                    borderRadius: "var(--radius-sm)",
+                    background: creatorIdentity?.verified
+                      ? "var(--accent-emerald-dim)"
+                      : "var(--bg-elevated)",
+                    border: `1px solid ${
+                      creatorIdentity?.verified
+                        ? "var(--accent-emerald-border)"
+                        : "var(--border-subtle)"
+                    }`,
+                    marginBottom: 12,
+                    fontSize: 12,
+                    lineHeight: 1.45,
                   }}
                 >
-                  <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                    <ShieldCheck
-                      size={14}
-                      color={
-                        creatorIdentity?.verified
-                          ? "var(--accent-emerald)"
-                          : "var(--accent-cyan)"
-                      }
-                    />
-                    <strong>
-                      {creatorIdentity?.verified
-                        ? `Publishing as ${creatorIdentity.creator_id}`
-                        : `Local Draft (${
-                            creatorIdentity?.creator_id || "auto-assigned"
-                          })`}
-                    </strong>
+                  <div
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 8,
+                      flexWrap: "wrap",
+                    }}
+                  >
+                    <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                      <ShieldCheck
+                        size={14}
+                        color={
+                          creatorIdentity?.verified
+                            ? "var(--accent-emerald)"
+                            : "var(--accent-cyan)"
+                        }
+                      />
+                      <strong>
+                        {creatorIdentity?.verified
+                          ? `Publishing as ${creatorIdentity.creator_id}`
+                          : `Local Draft (${
+                              creatorIdentity?.creator_id || "auto-assigned"
+                            })`}
+                      </strong>
+                    </div>
+                    {creatorIdentity?.creator_anchor ? (
+                      <span className="badge badge-emerald mono">
+                        {creatorIdentity.creator_anchor}
+                      </span>
+                    ) : (
+                      <span className="badge badge-cyan">Binds on First Publish</span>
+                    )}
                   </div>
-                  {creatorIdentity?.creator_anchor ? (
-                    <span className="badge badge-emerald mono">
-                      {creatorIdentity.creator_anchor}
-                    </span>
-                  ) : (
-                    <span className="badge badge-cyan">Binds on First Publish</span>
-                  )}
+                  <div style={{ color: "var(--text-secondary)", marginTop: 4 }}>
+                    {creatorIdentity?.verified
+                      ? "Bound to your verified GitHub account to prevent ID fragmentation and impersonation."
+                      : "Work offline right away — on first publish to GitHub, this draft automatically binds to your verified GitHub identity while preserving all passcodes and playtest decks."}
+                  </div>
                 </div>
-                <div style={{ color: "var(--text-secondary)", marginTop: 4 }}>
-                  {creatorIdentity?.verified
-                    ? "Bound to your verified GitHub account to prevent ID fragmentation and impersonation."
-                    : "Work offline right away — on first publish to GitHub, this draft automatically binds to your verified GitHub identity while preserving all passcodes and playtest decks."}
-                </div>
-              </div>
+              ) : null}
 
               <div
                 style={{
@@ -1293,8 +1321,14 @@ export function CreatorPublishPage(props: {
                 }}
               >
                 <div className="field-group">
-                  <label className="field-label">Pack ID *</label>
+                  <FieldLabel
+                    htmlFor="new-pack-id-input"
+                    label="Pack ID"
+                    optional={false}
+                    tooltip="Short lowercase slug for this pack (letters, numbers, and hyphens, e.g. astral-knights)."
+                  />
                   <input
+                    id="new-pack-id-input"
                     type="text"
                     className="input mono"
                     value={newPackId}
@@ -1305,8 +1339,14 @@ export function CreatorPublishPage(props: {
                 </div>
 
                 <div className="field-group">
-                  <label className="field-label">Set / Pack Title</label>
+                  <FieldLabel
+                    htmlFor="new-set-title-input"
+                    label="Set / Pack Title"
+                    optional={true}
+                    tooltip="Friendly pack name shown in lists and to subscribers. Defaults to your Pack ID if left blank."
+                  />
                   <input
+                    id="new-set-title-input"
                     type="text"
                     className="input"
                     value={newSetTitle}
@@ -1316,8 +1356,14 @@ export function CreatorPublishPage(props: {
                 </div>
 
                 <div className="field-group">
-                  <label className="field-label">Set Code (Card Prefix)</label>
+                  <FieldLabel
+                    htmlFor="new-set-code-input"
+                    label="Set Code (Card Prefix)"
+                    optional={true}
+                    tooltip="Short 3–4 character prefix used when generating card Set IDs (e.g. ASTR-EN001)."
+                  />
                   <input
+                    id="new-set-code-input"
                     type="text"
                     className="input mono"
                     value={newSetCode}
@@ -1327,8 +1373,14 @@ export function CreatorPublishPage(props: {
                 </div>
 
                 <div className="field-group">
-                  <label className="field-label">Initial Version</label>
+                  <FieldLabel
+                    htmlFor="new-pack-version-input"
+                    label="Version"
+                    optional={true}
+                    tooltip="Initial release version number for this pack (defaults to 1.0.0)."
+                  />
                   <input
+                    id="new-pack-version-input"
                     type="text"
                     className="input mono"
                     value={newPackVersion}
@@ -1338,8 +1390,14 @@ export function CreatorPublishPage(props: {
                 </div>
 
                 <div className="field-group" style={{ gridColumn: "1 / -1" }}>
-                  <label className="field-label">Default Art Privacy</label>
+                  <FieldLabel
+                    htmlFor="new-art-privacy-select"
+                    label="Default Art Privacy"
+                    optional={false}
+                    tooltip="Choose whether card artwork is included publicly with releases or kept in a private friends-only vault."
+                  />
                   <select
+                    id="new-art-privacy-select"
                     className="select"
                     value={newArtPrivacy}
                     onChange={(e) =>
@@ -1364,16 +1422,20 @@ export function CreatorPublishPage(props: {
                   style={{ paddingLeft: 2, paddingRight: 8, marginBottom: showAdvancedIdentity ? 8 : 0 }}
                 >
                   <span>
-                    {showAdvancedIdentity
-                      ? "Hide Advanced Identity & Repo Options"
-                      : "Advanced Identity & Repo Options"}
+                    {debugMode
+                      ? showAdvancedIdentity
+                        ? "Hide Advanced Identity & Repo Options"
+                        : "Advanced Identity & Repo Options"
+                      : showAdvancedIdentity
+                      ? "Hide Repository Options"
+                      : "Repository Options"}
                   </span>
                 </button>
                 {showAdvancedIdentity ? (
                   <div
                     style={{
                       display: "grid",
-                      gridTemplateColumns: "1fr 1fr",
+                      gridTemplateColumns: debugMode ? "1fr 1fr" : "1fr",
                       gap: 10,
                       padding: 10,
                       borderRadius: "var(--radius-sm)",
@@ -1381,25 +1443,35 @@ export function CreatorPublishPage(props: {
                       border: "1px solid var(--border-subtle)",
                     }}
                   >
+                    {debugMode ? (
+                      <div className="field-group">
+                        <FieldLabel
+                          htmlFor="new-creator-id-input"
+                          label="Custom Creator ID Override"
+                          optional={true}
+                          tooltip="Optional creator handle override used to derive deterministic passcode, setcode, and counter blocks."
+                        />
+                        <input
+                          id="new-creator-id-input"
+                          type="text"
+                          className="input mono"
+                          value={newCreatorId}
+                          onChange={(e) => setNewCreatorId(e.target.value)}
+                          placeholder={
+                            creatorIdentity?.creator_id || "auto-inherited"
+                          }
+                        />
+                      </div>
+                    ) : null}
                     <div className="field-group">
-                      <label className="field-label">
-                        Custom Creator ID Override (optional)
-                      </label>
-                      <input
-                        type="text"
-                        className="input mono"
-                        value={newCreatorId}
-                        onChange={(e) => setNewCreatorId(e.target.value)}
-                        placeholder={
-                          creatorIdentity?.creator_id || "auto-inherited"
-                        }
+                      <FieldLabel
+                        htmlFor="new-source-url-input"
+                        label="Source Repo URL"
+                        optional={true}
+                        tooltip="GitHub repository URL for this pack. Leave blank to auto-fill when you publish."
                       />
-                    </div>
-                    <div className="field-group">
-                      <label className="field-label">
-                        Source Repo URL (auto-filled on publish)
-                      </label>
                       <input
+                        id="new-source-url-input"
                         type="text"
                         className="input mono"
                         value={newSourceUrl}
@@ -1411,51 +1483,53 @@ export function CreatorPublishPage(props: {
                 ) : null}
               </div>
 
-              {/* Reserved Block Preview */}
-              <div
-                style={{
-                  padding: 12,
-                  borderRadius: "var(--radius-md)",
-                  background: "var(--bg-elevated)",
-                  border: "1px solid var(--border-subtle)",
-                }}
-              >
+              {/* Reserved Block Preview (Debug Mode only) */}
+              {debugMode ? (
                 <div
                   style={{
-                    display: "flex",
-                    alignItems: "center",
-                    gap: 7,
-                    fontSize: 12.5,
-                    fontWeight: 600,
-                    marginBottom: 8,
+                    padding: 12,
+                    borderRadius: "var(--radius-md)",
+                    background: "var(--bg-elevated)",
+                    border: "1px solid var(--border-subtle)",
                   }}
                 >
-                  <Blocks size={14} color="var(--accent-cyan)" />
-                  <span>Automatically Reserved Creator Blocks</span>
+                  <div
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      gap: 7,
+                      fontSize: 12.5,
+                      fontWeight: 600,
+                      marginBottom: 8,
+                    }}
+                  >
+                    <Blocks size={14} color="var(--accent-cyan)" />
+                    <span>Automatically Reserved Creator Blocks</span>
+                  </div>
+                  {previewBlocks ? (
+                    <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
+                      <span className="badge badge-cyan mono">
+                        Passcodes: {previewBlocks.passcode.start}..
+                        {previewBlocks.passcode.end} (Block #
+                        {previewBlocks.passcode.block_index})
+                      </span>
+                      <span className="badge badge-amber mono">
+                        Setcodes: {toHex4(previewBlocks.setcode.start)}..
+                        {toHex4(previewBlocks.setcode.end)}
+                      </span>
+                      <span className="badge badge-emerald mono">
+                        Counters: {toHex4(previewBlocks.counter.start)}..
+                        {toHex4(previewBlocks.counter.end)}
+                      </span>
+                    </div>
+                  ) : (
+                    <div style={{ fontSize: 12, color: "var(--text-muted)" }}>
+                      Enter a Creator ID to preview your deterministic 1,000-card
+                      passcode block, 16 setcodes, and 16 counters.
+                    </div>
+                  )}
                 </div>
-                {previewBlocks ? (
-                  <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
-                    <span className="badge badge-cyan mono">
-                      Passcodes: {previewBlocks.passcode.start}..
-                      {previewBlocks.passcode.end} (Block #
-                      {previewBlocks.passcode.block_index})
-                    </span>
-                    <span className="badge badge-amber mono">
-                      Setcodes: {toHex4(previewBlocks.setcode.start)}..
-                      {toHex4(previewBlocks.setcode.end)}
-                    </span>
-                    <span className="badge badge-emerald mono">
-                      Counters: {toHex4(previewBlocks.counter.start)}..
-                      {toHex4(previewBlocks.counter.end)}
-                    </span>
-                  </div>
-                ) : (
-                  <div style={{ fontSize: 12, color: "var(--text-muted)" }}>
-                    Enter a Creator ID to preview your deterministic 1,000-card
-                    passcode block, 16 setcodes, and 16 counters.
-                  </div>
-                )}
-              </div>
+              ) : null}
 
               <div className="modal-footer">
                 <button

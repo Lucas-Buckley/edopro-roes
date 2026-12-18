@@ -23,6 +23,7 @@ P2P_TUNNEL_MODES = ("auto", "always", "off")
 STUDIO_SETTINGS_DEFAULTS: dict[str, Any] = {
     "conflict_policy": "auto_remap",
     "allow_vanilla_lan_override": False,
+    "debug_mode": False,
     "auto_subscribe_followed_creators": [],
     "github_oauth_client_id": "",
     "github_app_client_id": "",

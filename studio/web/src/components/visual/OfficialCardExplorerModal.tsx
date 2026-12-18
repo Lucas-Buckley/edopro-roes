@@ -22,6 +22,8 @@ import {
   type WorkspacePackSummary,
 } from "../../api/client";
 import { createArtErrorHandler, useArtUrl } from "../../api/useArtUrl";
+import { useDebugMode } from "../../context/DebugModeContext";
+import { FieldLabel } from "../FieldLabel";
 
 export interface OfficialCardExplorerModalProps {
   open: boolean;
@@ -219,6 +221,7 @@ export function OfficialCardExplorerModal({
   onCloned,
   onToast,
 }: OfficialCardExplorerModalProps): JSX.Element | null {
+  const { debugMode } = useDebugMode();
   const [query, setQuery] = useState("");
   const [debouncedQuery, setDebouncedQuery] = useState("");
   const [cardType, setCardType] = useState("all");
@@ -466,7 +469,11 @@ export function OfficialCardExplorerModal({
               <input
                 type="text"
                 className="input oce-search-input"
-                placeholder="Search official card name, effect text, or passcode (e.g. Polymerization, 14558127)..."
+                placeholder={
+                  debugMode
+                    ? "Search official card name, effect text, or passcode (e.g. Polymerization, 14558127)..."
+                    : "Search official card name or effect text (e.g. Polymerization)..."
+                }
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
                 autoFocus
@@ -526,7 +533,7 @@ export function OfficialCardExplorerModal({
                       type="button"
                       className={`oce-staple-chip ${active ? "is-active" : ""}`}
                       onClick={() => void loadInspection(st.passcode)}
-                      title={`${st.name} (${st.passcode})`}
+                      title={debugMode ? `${st.name} (${st.passcode})` : st.name}
                     >
                       <span>{st.staple_title || st.name}</span>
                     </button>
@@ -541,14 +548,27 @@ export function OfficialCardExplorerModal({
         {!available ? (
           <div className="empty-state oce-unavailable">
             <Database size={32} color="var(--accent-amber)" />
-            <h3>Official Card Database (cards.cdb) Unavailable</h3>
-            <p>
-              Could not locate an official EDOPro <span className="mono">cards.cdb</span>{" "}
-              database in <span className="mono">vendor/BabelCDB/cards.cdb</span>,{" "}
-              <span className="mono">expansions/cards.cdb</span>, or{" "}
-              <span className="mono">EDOPRO_OFFICIAL_CDB</span>. Place an
-              official database at one of those locations and reopen the explorer.
-            </p>
+            <h3>
+              {debugMode
+                ? "Official Card Database (cards.cdb) Unavailable"
+                : "Official Card Database Unavailable"}
+            </h3>
+            {debugMode ? (
+              <p>
+                Could not locate an official EDOPro{" "}
+                <span className="mono">cards.cdb</span> database in{" "}
+                <span className="mono">vendor/BabelCDB/cards.cdb</span>,{" "}
+                <span className="mono">expansions/cards.cdb</span>, or{" "}
+                <span className="mono">EDOPRO_OFFICIAL_CDB</span>. Place an
+                official database at one of those locations and reopen the
+                explorer.
+              </p>
+            ) : (
+              <p>
+                The official card catalog is not available in this environment
+                yet. Add an official card database and reopen the explorer.
+              </p>
+            )}
           </div>
         ) : (
           <div className="oce-split-body">
@@ -560,7 +580,7 @@ export function OfficialCardExplorerModal({
                     ? "Searching official cards..."
                     : `${total.toLocaleString()} card(s) matched`}
                 </span>
-                {cdbPath && (
+                {debugMode && cdbPath && (
                   <span className="oce-cdb-pill mono" title={cdbPath}>
                     cards.cdb
                   </span>
@@ -606,9 +626,11 @@ export function OfficialCardExplorerModal({
                       >
                         <div className="oce-card-row-top">
                           <span className="oce-card-row-name">{item.name}</span>
-                          <span className="oce-card-row-code mono">
-                            {item.passcode}
-                          </span>
+                          {debugMode && (
+                            <span className="oce-card-row-code mono">
+                              {item.passcode}
+                            </span>
+                          )}
                         </div>
                         <div className="oce-card-row-meta">
                           <span className="oce-card-row-stats">
@@ -620,13 +642,15 @@ export function OfficialCardExplorerModal({
                                 Staple
                               </span>
                             )}
-                            <span
-                              className={`badge oce-mini-badge ${
-                                item.has_script ? "badge-cyan" : ""
-                              }`}
-                            >
-                              {item.has_script ? "Script" : "Normal"}
-                            </span>
+                            {debugMode && (
+                              <span
+                                className={`badge oce-mini-badge ${
+                                  item.has_script ? "badge-cyan" : ""
+                                }`}
+                              >
+                                {item.has_script ? "Script" : "Normal"}
+                              </span>
+                            )}
                           </div>
                         </div>
                       </button>
@@ -665,7 +689,11 @@ export function OfficialCardExplorerModal({
               {inspecting ? (
                 <div className="oce-preview-state">
                   <RefreshCw size={22} className="spin" color="var(--accent-cyan)" />
-                  <span>Parsing Lua script &amp; computing visual coverage...</span>
+                  <span>
+                    {debugMode
+                      ? "Parsing Lua script & computing visual coverage..."
+                      : "Loading official card example..."}
+                  </span>
                 </div>
               ) : inspectError ? (
                 <div className="callout callout-rose">
@@ -694,9 +722,11 @@ export function OfficialCardExplorerModal({
                         <h3 className="oce-preview-name">
                           {inspection.card.name}
                         </h3>
-                        <span className="badge mono">
-                          id: {inspection.card.passcode}
-                        </span>
+                        {debugMode && (
+                          <span className="badge mono">
+                            id: {inspection.card.passcode}
+                          </span>
+                        )}
                         {inspection.card.is_staple && (
                           <span className="badge badge-amber">Staple</span>
                         )}
@@ -716,7 +746,7 @@ export function OfficialCardExplorerModal({
                       </div>
                     </div>
 
-                    {coverageSummary && (
+                    {debugMode && coverageSummary && (
                       <div className="oce-coverage-block">
                         <span
                           className={`badge ${
@@ -745,32 +775,34 @@ export function OfficialCardExplorerModal({
                     )}
                   </div>
 
-                  {/* Metrics Row */}
-                  <div className="oce-metrics-row">
-                    <div className="oce-metric-pill">
-                      <span className="oce-metric-lbl">Effects</span>
-                      <span className="oce-metric-val mono">{effectCount}</span>
+                  {/* Metrics Row (Debug Mode only) */}
+                  {debugMode && (
+                    <div className="oce-metrics-row">
+                      <div className="oce-metric-pill">
+                        <span className="oce-metric-lbl">Effects</span>
+                        <span className="oce-metric-val mono">{effectCount}</span>
+                      </div>
+                      <div className="oce-metric-pill">
+                        <span className="oce-metric-lbl">Preset Steps</span>
+                        <span className="oce-metric-val mono">
+                          {inspection.coverage.preset_steps} /{" "}
+                          {inspection.coverage.total_steps}
+                        </span>
+                      </div>
+                      <div className="oce-metric-pill">
+                        <span className="oce-metric-lbl">Raw Lua</span>
+                        <span className="oce-metric-val mono">
+                          {inspection.coverage.raw_lua_count}
+                        </span>
+                      </div>
+                      <div className="oce-metric-pill">
+                        <span className="oce-metric-lbl">Script</span>
+                        <span className="oce-metric-val">
+                          {inspection.has_script ? "Available" : "None"}
+                        </span>
+                      </div>
                     </div>
-                    <div className="oce-metric-pill">
-                      <span className="oce-metric-lbl">Preset Steps</span>
-                      <span className="oce-metric-val mono">
-                        {inspection.coverage.preset_steps} /{" "}
-                        {inspection.coverage.total_steps}
-                      </span>
-                    </div>
-                    <div className="oce-metric-pill">
-                      <span className="oce-metric-lbl">Raw Lua</span>
-                      <span className="oce-metric-val mono">
-                        {inspection.coverage.raw_lua_count}
-                      </span>
-                    </div>
-                    <div className="oce-metric-pill">
-                      <span className="oce-metric-lbl">Script</span>
-                      <span className="oce-metric-val">
-                        {inspection.has_script ? "Available" : "None"}
-                      </span>
-                    </div>
-                  </div>
+                  )}
 
                   {/* Official PSCT Card Text */}
                   <div className="oce-psct-box">
@@ -815,10 +847,13 @@ export function OfficialCardExplorerModal({
                     ) : (
                       <div className="oce-clone-form">
                         <div className="field-group">
-                          <label className="field-label">
-                            Target Workspace Pack
-                          </label>
+                          <FieldLabel
+                            htmlFor="oce-target-pack"
+                            label="Target Workspace Pack"
+                            tooltip="Choose which editable pack in your workspace will receive the cloned card."
+                          />
                           <select
+                            id="oce-target-pack"
                             className="select"
                             value={targetWorkspaceKey}
                             onChange={(e) =>
@@ -827,17 +862,23 @@ export function OfficialCardExplorerModal({
                           >
                             {workspacePacks.map((wp) => (
                               <option key={wp.pack_key} value={wp.pack_key}>
-                                {wp.display_name} ({wp.pack_key})
+                                {debugMode
+                                  ? `${wp.display_name} (${wp.pack_key})`
+                                  : wp.display_name}
                               </option>
                             ))}
                           </select>
                         </div>
 
                         <div className="field-group">
-                          <label className="field-label">
-                            Custom Card Name (optional)
-                          </label>
+                          <FieldLabel
+                            htmlFor="oce-custom-name"
+                            label="Custom Card Name"
+                            optional
+                            tooltip="Give your cloned card a custom name, or leave blank to use the original card's name."
+                          />
                           <input
+                            id="oce-custom-name"
                             type="text"
                             className="input"
                             placeholder={`${inspection.card.name} (Clone)`}

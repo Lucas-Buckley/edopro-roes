@@ -32,6 +32,8 @@ import {
   type DependencyUpdateItem,
   type PublishAuthStatus,
 } from "../../api/client";
+import { FieldLabel } from "../../components/FieldLabel";
+import { useDebugMode } from "../../context/DebugModeContext";
 
 export interface CardVerifyResult {
   passcode: number;
@@ -119,6 +121,7 @@ export function PublishPanel({
   onPackUpdated,
   onToast,
 }: PublishPanelProps) {
+  const { debugMode } = useDebugMode();
   // 1. Verify state
   const [verifyingAll, setVerifyingAll] = useState(false);
 
@@ -421,7 +424,9 @@ export function PublishPanel({
       if (failed === 0) {
         onToast(
           "success",
-          `Verified all ${passed} card(s) cleanly in ocgcore.`
+          debugMode
+            ? `Verified all ${passed} card(s) cleanly in ocgcore.`
+            : `Verified all ${passed} card(s) cleanly.`
         );
       } else {
         onToast(
@@ -455,7 +460,13 @@ export function PublishPanel({
       });
       onToast(
         "success",
-        `Rebuilt CDB/strings/lflists and synced ${packKey} into local EDOPro!`
+        webMode
+          ? debugMode
+            ? `Rebuilt CDB/strings/lflists and synced ${packKey} into browser playtest storage!`
+            : `Synced ${packKey} into your browser playtest profile!`
+          : debugMode
+          ? `Rebuilt CDB/strings/lflists and synced ${packKey} into local EDOPro!`
+          : `Synced ${packKey} into your local EDOPro app!`
       );
     } catch (err) {
       onToast(
@@ -782,6 +793,7 @@ export function PublishPanel({
     const effRepo = repoNameInput.trim() || "edopro-custom-packs";
     const effVersion = versionInput.trim() || "1.0.0";
     const effTag = tagInput.trim() || `v${effVersion}`;
+    const effDryRun = debugMode ? dryRun : false;
 
     setPublishing(true);
     try {
@@ -796,7 +808,7 @@ export function PublishPanel({
           artPrivacy === "private_vault"
             ? vaultRepoInput.trim() || `${packId}-art-vault`
             : undefined,
-        dry_run: dryRun,
+        dry_run: effDryRun,
       });
       setPublishResult(res);
       if (typeof res.vault_invite === "string" && res.vault_invite) {
@@ -809,7 +821,7 @@ export function PublishPanel({
       }
       onToast(
         "success",
-        dryRun
+        effDryRun
           ? "Dry-run bundle built & signed successfully!"
           : `Published ${nextKey} ${effTag} to GitHub Releases!`
       );
@@ -977,12 +989,14 @@ export function PublishPanel({
 
       {/* Top Grid: Verify & Local Refresh */}
       <div className="grid-2">
-        {/* 1. Verify Pack Cards (ocgcore) */}
+        {/* 1. Verify Pack Cards */}
         <section className="panel">
           <div className="panel-header">
             <h3 className="panel-title">
               <FlaskConical size={16} color="var(--accent-cyan)" />
-              <span>Test Pack &amp; Cards (ocgcore)</span>
+              <span>
+                {debugMode ? "Test Pack & Cards (ocgcore)" : "Test Pack & Cards"}
+              </span>
             </h3>
             <button
               type="button"
@@ -1004,9 +1018,15 @@ export function PublishPanel({
           </div>
 
           <p style={{ marginTop: 0, fontSize: 12.5, color: "var(--text-secondary)" }}>
-            Compiles temporary CDB/scripts and runs each card inside the headless{" "}
-            <span className="mono">ygopro-core</span> duel engine to catch Lua
-            syntax or registration errors before sharing.
+            {debugMode ? (
+              <>
+                Compiles temporary CDB/scripts and runs each card inside the
+                headless <span className="mono">ygopro-core</span> duel engine
+                to catch Lua syntax or registration errors before sharing.
+              </>
+            ) : (
+              "Checks every card's metadata and effect script before publishing so you can catch issues early."
+            )}
           </p>
 
           {cards.length === 0 ? (
@@ -1016,7 +1036,7 @@ export function PublishPanel({
               <table className="data-table">
                 <thead>
                   <tr>
-                    <th>Passcode</th>
+                    {debugMode ? <th>Passcode</th> : null}
                     <th>Card</th>
                     <th>Status</th>
                     <th>Details</th>
@@ -1025,9 +1045,11 @@ export function PublishPanel({
                 <tbody>
                   {verifyList.map(({ card, result }) => (
                     <tr key={card.passcode}>
-                      <td className="mono" style={{ fontSize: 11.5 }}>
-                        {card.passcode}
-                      </td>
+                      {debugMode ? (
+                        <td className="mono" style={{ fontSize: 11.5 }}>
+                          {card.passcode}
+                        </td>
+                      ) : null}
                       <td style={{ fontWeight: 500 }}>{card.name}</td>
                       <td>
                         {!result ? (
@@ -1036,13 +1058,17 @@ export function PublishPanel({
                           <span className="badge badge-emerald">
                             <CheckCircle2 size={11} />
                             <span>
-                              {result.engine_tested ? "Engine Pass" : "Syntax Pass"}
+                              {debugMode
+                                ? result.engine_tested
+                                  ? "Engine Pass"
+                                  : "Syntax Pass"
+                                : "Verified"}
                             </span>
                           </span>
                         ) : (
                           <span className="badge badge-rose">
                             <XCircle size={11} />
-                            <span>Failed</span>
+                            <span>{debugMode ? "Failed" : "Check Failed"}</span>
                           </span>
                         )}
                       </td>
@@ -1056,7 +1082,11 @@ export function PublishPanel({
                             {result.warnings[0]}
                           </span>
                         ) : result ? (
-                          <span>{result.trace_events} trace events</span>
+                          debugMode ? (
+                            <span>{result.trace_events} trace events</span>
+                          ) : (
+                            <span>Passed</span>
+                          )
                         ) : (
                           "—"
                         )}
@@ -1069,12 +1099,16 @@ export function PublishPanel({
           )}
         </section>
 
-        {/* 2. Refresh My Local EDOPro Client */}
+        {/* 2. Refresh Playtest Profile / Local EDOPro Client */}
         <section className="panel" style={{ marginTop: 0 }}>
           <div className="panel-header">
             <h3 className="panel-title">
               <RefreshCw size={16} color="var(--accent-emerald)" />
-              <span>Refresh My Local EDOPro Client</span>
+              <span>
+                {webMode
+                  ? "Refresh Browser Playtest Profile"
+                  : "Refresh My Local EDOPro Client"}
+              </span>
             </h3>
             <button
               type="button"
@@ -1090,17 +1124,37 @@ export function PublishPanel({
               <span>
                 {refreshingLocal
                   ? "Building & Syncing..."
+                  : webMode
+                  ? "Refresh Browser Profile"
                   : "Refresh Local EDOPro"}
               </span>
             </button>
           </div>
 
           <p style={{ marginTop: 0, fontSize: 12.5, color: "var(--text-secondary)" }}>
-            1-click builds <span className="mono">{packId}.cdb</span>,{" "}
-            <span className="mono">strings.conf</span>,{" "}
-            <span className="mono">lflists</span>, Lua scripts, and artwork, signs
-            your Ed25519 manifest, and syncs straight into your local EDOPro
-            profile (zero CLI).
+            {webMode ? (
+              debugMode ? (
+                <>
+                  1-click builds <span className="mono">{packId}.cdb</span>,{" "}
+                  <span className="mono">strings.conf</span>,{" "}
+                  <span className="mono">lflists</span>, Lua scripts, and
+                  artwork, signs your Ed25519 manifest, and syncs into your
+                  browser playtest profile.
+                </>
+              ) : (
+                "1-click builds your cards, custom mechanics, scripts, and artwork and syncs them into your browser playtest profile."
+              )
+            ) : debugMode ? (
+              <>
+                1-click builds <span className="mono">{packId}.cdb</span>,{" "}
+                <span className="mono">strings.conf</span>,{" "}
+                <span className="mono">lflists</span>, Lua scripts, and artwork,
+                signs your Ed25519 manifest, and syncs straight into your local
+                EDOPro profile (zero CLI).
+              </>
+            ) : (
+              "1-click builds your cards, custom mechanics, scripts, and artwork and syncs them straight into your local EDOPro app."
+            )}
           </p>
 
           {localRefreshResult ? (
@@ -1108,16 +1162,16 @@ export function PublishPanel({
               <div style={{ display: "flex", alignItems: "center", gap: 7, fontWeight: 600 }}>
                 <CheckCircle2 size={15} />
                 <span>
-                  Synced {localRefreshResult.card_count ?? cards.length} card(s) to
-                  local EDOPro
+                  Synced {localRefreshResult.card_count ?? cards.length} card(s) to{" "}
+                  {webMode ? "browser playtest profile" : "local EDOPro"}
                 </span>
               </div>
-              {localRefreshResult.cdb_sha256 ? (
+              {debugMode && localRefreshResult.cdb_sha256 ? (
                 <div className="mono" style={{ fontSize: 11 }}>
                   CDB SHA-256: {localRefreshResult.cdb_sha256.slice(0, 24)}...
                 </div>
               ) : null}
-              {localRefreshResult.profile_compat_sha256 ? (
+              {debugMode && localRefreshResult.profile_compat_sha256 ? (
                 <div className="mono" style={{ fontSize: 11 }}>
                   Profile Compat: {localRefreshResult.profile_compat_sha256.slice(0, 24)}...
                 </div>
@@ -1125,8 +1179,12 @@ export function PublishPanel({
             </div>
           ) : (
             <div className="callout">
-              Click <strong>Refresh Local EDOPro</strong> whenever you edit cards or
-              custom mechanics to playtest immediately in EDOPro.
+              Click{" "}
+              <strong>
+                {webMode ? "Refresh Browser Profile" : "Refresh Local EDOPro"}
+              </strong>{" "}
+              whenever you edit cards or custom mechanics to playtest immediately
+              {webMode ? "." : " in EDOPro."}
             </div>
           )}
         </section>
@@ -1142,7 +1200,7 @@ export function PublishPanel({
               <span>GitHub Publishing Account</span>
             </h3>
             <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-              {ghCliMethod ? (
+              {!webMode && debugMode && ghCliMethod ? (
                 <span
                   className={`badge ${
                     ghCliMethod.available ? "badge-cyan" : ""
@@ -1176,7 +1234,7 @@ export function PublishPanel({
             </div>
           </div>
 
-          {webMode ? (
+          {webMode && debugMode ? (
             <div style={{ display: "flex", flexDirection: "column", gap: 8, marginBottom: 12 }}>
               <div
                 className={`callout ${edgeProxyUrl ? "callout-cyan" : "callout-amber"}`}
@@ -1240,16 +1298,23 @@ export function PublishPanel({
                     borderRadius: "var(--radius-sm)",
                     background: "var(--bg-elevated)",
                     border: "1px solid var(--border-subtle)",
+                    alignItems: "flex-end",
                   }}
                 >
-                  <div className="input-grow">
+                  <div className="field-group input-grow">
+                    <FieldLabel
+                      htmlFor="edge-proxy-url-input"
+                      label="CORS Edge Proxy URL"
+                      optional={true}
+                      tooltip="Cloudflare Worker or proxy endpoint used in Browser Mode to forward GitHub OAuth and Release API requests."
+                    />
                     <input
+                      id="edge-proxy-url-input"
                       type="url"
                       className="input mono"
                       value={edgeProxyDraft}
                       onChange={(e) => setEdgeProxyDraft(e.target.value)}
                       placeholder="https://edopro-edge-proxy.your-worker.workers.dev"
-                      aria-label="CORS Edge Proxy URL"
                     />
                   </div>
                   <button
@@ -1552,33 +1617,48 @@ export function PublishPanel({
                         GitHub App
                       </span>
                       <span className="badge badge-cyan" style={{ fontSize: 10 }}>
-                        Per-Repo Scope
+                        {debugMode ? "Per-Repo Scope" : "Single-Repo Access"}
                       </span>
                     </div>
                     <p style={{ margin: 0, fontSize: 11.5, color: "var(--text-secondary)" }}>
-                      Fine-grained per-repository access via Device Flow. Install
-                      the App on your target repo first (does not create new repos
-                      automatically).
+                      {debugMode
+                        ? "Fine-grained per-repository access via Device Flow. Install the App on your target repo first (does not create new repos automatically)."
+                        : "Limit access to only your chosen pack repository instead of your whole account. Install the App on your target repository first."}
                     </p>
                   </div>
 
                   {githubAppMethod?.needs_client_id &&
                   !githubAppClientIdInput.trim() ? (
-                    <div
-                      onClick={(e) => e.stopPropagation()}
-                      style={{ display: "flex", flexDirection: "column", gap: 6 }}
-                    >
-                      <input
-                        type="text"
-                        className="input mono"
-                        style={{ fontSize: 11.5, padding: "6px 8px" }}
-                        value={githubAppClientIdInput}
-                        onChange={(e) =>
-                          setGithubAppClientIdInput(e.target.value)
-                        }
-                        placeholder="GitHub App Client ID (or set in Settings)"
-                      />
-                    </div>
+                    debugMode ? (
+                      <div
+                        className="field-group"
+                        onClick={(e) => e.stopPropagation()}
+                        style={{ display: "flex", flexDirection: "column", gap: 4 }}
+                      >
+                        <FieldLabel
+                          htmlFor="github-app-client-id-input"
+                          label="GitHub App Client ID"
+                          optional={false}
+                          tooltip="Client ID of your custom GitHub App (can also be saved in Studio Settings)."
+                        />
+                        <input
+                          id="github-app-client-id-input"
+                          type="text"
+                          className="input mono"
+                          style={{ fontSize: 11.5, padding: "6px 8px" }}
+                          value={githubAppClientIdInput}
+                          onChange={(e) =>
+                            setGithubAppClientIdInput(e.target.value)
+                          }
+                          placeholder="GitHub App Client ID (or set in Settings)"
+                        />
+                      </div>
+                    ) : (
+                      <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                        No custom GitHub App is configured yet — use 1-Click
+                        GitHub OAuth on the left, or set one up in Settings.
+                      </div>
+                    )
                   ) : null}
 
                   <div
@@ -1631,74 +1711,82 @@ export function PublishPanel({
                 </div>
               </div>
 
-              {/* Collapsible Manual Token (PAT) Paste Option */}
-              <div
-                style={{
-                  borderTop: "1px solid var(--border-subtle)",
-                  paddingTop: 8,
-                }}
-              >
-                <button
-                  type="button"
-                  className="btn btn-ghost btn-sm"
-                  onClick={() => setShowPatSection((v) => !v)}
-                  style={{ paddingLeft: 4, paddingRight: 8 }}
+              {/* Collapsible Manual Token (PAT) Paste Option (Debug Mode only) */}
+              {debugMode ? (
+                <div
+                  style={{
+                    borderTop: "1px solid var(--border-subtle)",
+                    paddingTop: 8,
+                  }}
                 >
-                  <KeyRound size={13} />
-                  <span>Manual Token (PAT)</span>
-                  {showPatSection ? (
-                    <ChevronUp size={13} />
-                  ) : (
-                    <ChevronDown size={13} />
-                  )}
-                </button>
-
-                {showPatSection ? (
-                  <form
-                    onSubmit={handleSavePat}
-                    style={{
-                      marginTop: 8,
-                      padding: 10,
-                      borderRadius: "var(--radius-sm)",
-                      background: "var(--bg-elevated)",
-                      border: "1px solid var(--border-subtle)",
-                      display: "flex",
-                      flexDirection: "column",
-                      gap: 8,
-                    }}
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-sm"
+                    onClick={() => setShowPatSection((v) => !v)}
+                    style={{ paddingLeft: 4, paddingRight: 8 }}
                   >
-                    <div style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>
-                      Paste a fine-grained (<span className="mono">github_pat_...</span>)
-                      or classic (<span className="mono">ghp_...</span>) Personal
-                      Access Token with release/repo permissions.
-                    </div>
-                    <div className="inline-form">
-                      <div className="input-grow">
-                        <input
-                          type="password"
-                          className="input mono"
-                          value={patInput}
-                          onChange={(e) => setPatInput(e.target.value)}
-                          placeholder="github_pat_... or ghp_..."
-                          aria-label="GitHub Personal Access Token"
-                        />
+                    <KeyRound size={13} />
+                    <span>Manual Token (PAT)</span>
+                    {showPatSection ? (
+                      <ChevronUp size={13} />
+                    ) : (
+                      <ChevronDown size={13} />
+                    )}
+                  </button>
+
+                  {showPatSection ? (
+                    <form
+                      onSubmit={handleSavePat}
+                      style={{
+                        marginTop: 8,
+                        padding: 10,
+                        borderRadius: "var(--radius-sm)",
+                        background: "var(--bg-elevated)",
+                        border: "1px solid var(--border-subtle)",
+                        display: "flex",
+                        flexDirection: "column",
+                        gap: 8,
+                      }}
+                    >
+                      <div style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>
+                        Paste a fine-grained (<span className="mono">github_pat_...</span>)
+                        or classic (<span className="mono">ghp_...</span>) Personal
+                        Access Token with release/repo permissions.
                       </div>
-                      <button
-                        type="submit"
-                        className="btn btn-cyan btn-sm"
-                        disabled={savingPat}
-                      >
-                        {savingPat ? (
-                          <RefreshCw size={13} className="spin" />
-                        ) : (
-                          <KeyRound size={13} />
-                        )}
-                        <span>{savingPat ? "Validating..." : "Save PAT"}</span>
-                      </button>
-                    </div>
-                  </form>
-                ) : null}
-              </div>
+                      <div className="inline-form" style={{ alignItems: "flex-end" }}>
+                        <div className="field-group input-grow">
+                          <FieldLabel
+                            htmlFor="github-pat-input"
+                            label="Personal Access Token"
+                            optional={false}
+                            tooltip="Fine-grained or classic GitHub PAT with repository release permissions."
+                          />
+                          <input
+                            id="github-pat-input"
+                            type="password"
+                            className="input mono"
+                            value={patInput}
+                            onChange={(e) => setPatInput(e.target.value)}
+                            placeholder="github_pat_... or ghp_..."
+                          />
+                        </div>
+                        <button
+                          type="submit"
+                          className="btn btn-cyan btn-sm"
+                          disabled={savingPat}
+                        >
+                          {savingPat ? (
+                            <RefreshCw size={13} className="spin" />
+                          ) : (
+                            <KeyRound size={13} />
+                          )}
+                          <span>{savingPat ? "Validating..." : "Save PAT"}</span>
+                        </button>
+                      </div>
+                    </form>
+                  ) : null}
+                </div>
+              ) : null}
 
               {webMode ? (
                 <div className="callout" style={{ fontSize: 11.5 }}>
@@ -1761,8 +1849,14 @@ export function PublishPanel({
                   Public GitHub Release Art
                 </div>
                 <div style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>
-                  Zero setup — bundles artwork directly into 24/7 GitHub Release
-                  assets alongside <span className="mono">pack.json</span>.
+                  {debugMode ? (
+                    <>
+                      Zero setup — bundles artwork directly into 24/7 GitHub
+                      Release assets alongside <span className="mono">pack.json</span>.
+                    </>
+                  ) : (
+                    "Zero setup — bundles card artwork directly with your public pack release so anyone with the link gets it automatically."
+                  )}
                 </div>
               </div>
             </label>
@@ -1798,8 +1892,9 @@ export function PublishPanel({
                   Friends-Only Private Art Vault
                 </div>
                 <div style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>
-                  Keeps code/CDB public while storing copyrighted PNGs in a private
-                  vault repo; strangers see copyright-safe procedural card frames.
+                  {debugMode
+                    ? "Keeps code/CDB public while storing copyrighted PNGs in a private vault repo; strangers see copyright-safe procedural card frames."
+                    : "Keeps your pack's cards playable publicly while storing custom artwork privately; only invited friends see your custom images."}
                 </div>
               </div>
             </label>
@@ -1816,30 +1911,42 @@ export function PublishPanel({
                   gap: 9,
                 }}
               >
-                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
-                  <div className="field-group">
-                    <label className="field-label">Private Vault Repo Name</label>
-                    <input
-                      type="text"
-                      className="input mono"
-                      value={vaultRepoInput}
-                      onChange={(e) => setVaultRepoInput(e.target.value)}
-                      placeholder={`${packId}-art-vault`}
-                    />
+                {debugMode ? (
+                  <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
+                    <div className="field-group">
+                      <FieldLabel
+                        htmlFor="vault-repo-name-input"
+                        label="Private Vault Repo Name"
+                        optional={false}
+                        tooltip="Name of your private GitHub repository that stores friends-only card artwork."
+                      />
+                      <input
+                        id="vault-repo-name-input"
+                        type="text"
+                        className="input mono"
+                        value={vaultRepoInput}
+                        onChange={(e) => setVaultRepoInput(e.target.value)}
+                        placeholder={`${packId}-art-vault`}
+                      />
+                    </div>
+                    <div className="field-group">
+                      <FieldLabel
+                        htmlFor="vault-read-token-input"
+                        label="Scoped Read Token"
+                        optional={true}
+                        tooltip="Optional read-only GitHub PAT embedded into friend invite codes so friends can download private artwork."
+                      />
+                      <input
+                        id="vault-read-token-input"
+                        type="password"
+                        className="input mono"
+                        value={vaultReadToken}
+                        onChange={(e) => setVaultReadToken(e.target.value)}
+                        placeholder="github_pat_..."
+                      />
+                    </div>
                   </div>
-                  <div className="field-group">
-                    <label className="field-label">
-                      Scoped Read Token (optional)
-                    </label>
-                    <input
-                      type="password"
-                      className="input mono"
-                      value={vaultReadToken}
-                      onChange={(e) => setVaultReadToken(e.target.value)}
-                      placeholder="github_pat_..."
-                    />
-                  </div>
-                </div>
+                ) : null}
                 <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                   <button
                     type="button"
@@ -1892,60 +1999,133 @@ export function PublishPanel({
           ) : null}
         </div>
 
-        <div
-          style={{
-            display: "grid",
-            gridTemplateColumns: "repeat(auto-fit, minmax(175px, 1fr))",
-            gap: 10,
-            marginBottom: 14,
-          }}
-        >
-          <div className="field-group">
-            <label className="field-label">GitHub Owner</label>
-            <input
-              type="text"
-              className="input mono"
-              value={ownerInput}
-              onChange={(e) => setOwnerInput(e.target.value)}
-              placeholder={authStatus?.user?.login || creatorId}
-            />
+        {debugMode ? (
+          <div
+            style={{
+              display: "grid",
+              gridTemplateColumns: "repeat(auto-fit, minmax(175px, 1fr))",
+              gap: 10,
+              marginBottom: 14,
+            }}
+          >
+            <div className="field-group">
+              <FieldLabel
+                htmlFor="publish-owner-input"
+                label="GitHub Owner"
+                optional={true}
+                tooltip="GitHub username or organization that owns the release repository. Defaults to your signed-in GitHub handle."
+              />
+              <input
+                id="publish-owner-input"
+                type="text"
+                className="input mono"
+                value={ownerInput}
+                onChange={(e) => setOwnerInput(e.target.value)}
+                placeholder={authStatus?.user?.login || creatorId}
+              />
+            </div>
+            <div className="field-group">
+              <FieldLabel
+                htmlFor="publish-repo-input"
+                label="GitHub Release Repo"
+                optional={false}
+                tooltip="Target GitHub repository name where releases and pack assets are published."
+              />
+              <input
+                id="publish-repo-input"
+                type="text"
+                className="input mono"
+                value={repoNameInput}
+                onChange={(e) => setRepoNameInput(e.target.value)}
+                placeholder="edopro-custom-packs"
+              />
+            </div>
+            <div className="field-group">
+              <FieldLabel
+                htmlFor="publish-version-input"
+                label="Pack Version"
+                optional={false}
+                tooltip="Semantic version number for this release (e.g. 1.0.0)."
+              />
+              <input
+                id="publish-version-input"
+                type="text"
+                className="input mono"
+                value={versionInput}
+                onChange={(e) => {
+                  setVersionInput(e.target.value);
+                  setTagInput(`v${e.target.value.replace(/^v/, "")}`);
+                }}
+                placeholder="1.0.0"
+              />
+            </div>
+            <div className="field-group">
+              <FieldLabel
+                htmlFor="publish-tag-input"
+                label="Release Tag"
+                optional={false}
+                tooltip="Git tag created on GitHub Releases for this version (typically v1.0.0)."
+              />
+              <input
+                id="publish-tag-input"
+                type="text"
+                className="input mono"
+                value={tagInput}
+                onChange={(e) => setTagInput(e.target.value)}
+                placeholder="v1.0.0"
+              />
+            </div>
           </div>
-          <div className="field-group">
-            <label className="field-label">GitHub Release Repo</label>
-            <input
-              type="text"
-              className="input mono"
-              value={repoNameInput}
-              onChange={(e) => setRepoNameInput(e.target.value)}
-              placeholder="edopro-custom-packs"
-            />
+        ) : (
+          <div
+            style={{
+              display: "flex",
+              flexWrap: "wrap",
+              alignItems: "flex-end",
+              gap: 14,
+              marginBottom: 14,
+            }}
+          >
+            <div className="field-group" style={{ minWidth: 180 }}>
+              <FieldLabel
+                htmlFor="publish-version-input"
+                label="Pack Version"
+                optional={false}
+                tooltip="Version number for this release (for example, 1.0.0)."
+              />
+              <input
+                id="publish-version-input"
+                type="text"
+                className="input mono"
+                value={versionInput}
+                onChange={(e) => {
+                  setVersionInput(e.target.value);
+                  setTagInput(`v${e.target.value.replace(/^v/, "")}`);
+                }}
+                placeholder="1.0.0"
+              />
+            </div>
+            <div
+              className="callout callout-cyan"
+              style={{ flex: "1 1 260px", padding: "8px 12px", fontSize: 12.5 }}
+            >
+              <Globe size={14} style={{ flexShrink: 0 }} />
+              <span>
+                Will publish to{" "}
+                <strong className="mono">
+                  {ownerInput.trim() ||
+                    authStatus?.user?.login ||
+                    creatorId ||
+                    "your-github"}
+                  /{repoNameInput.trim() || "edopro-custom-packs"}
+                </strong>{" "}
+                (<span className="mono">v{(versionInput.trim() || "1.0.0").replace(/^v/, "")}</span>)
+              </span>
+            </div>
           </div>
-          <div className="field-group">
-            <label className="field-label">Pack Version</label>
-            <input
-              type="text"
-              className="input mono"
-              value={versionInput}
-              onChange={(e) => {
-                setVersionInput(e.target.value);
-                setTagInput(`v${e.target.value.replace(/^v/, "")}`);
-              }}
-              placeholder="1.0.0"
-            />
-          </div>
-          <div className="field-group">
-            <label className="field-label">Release Tag</label>
-            <input
-              type="text"
-              className="input mono"
-              value={tagInput}
-              onChange={(e) => setTagInput(e.target.value)}
-              placeholder="v1.0.0"
-            />
-          </div>
-        </div>
+        )}
 
-        {webMode && !dryRun ? (
+        {webMode && debugMode && !dryRun ? (
           <div
             className={`callout ${edgeProxyUrl ? "callout-cyan" : "callout-amber"}`}
             style={{ fontSize: 12, marginBottom: 12 }}
@@ -1979,20 +2159,22 @@ export function PublishPanel({
             display: "flex",
             flexWrap: "wrap",
             alignItems: "center",
-            justifyContent: "space-between",
+            justifyContent: debugMode ? "space-between" : "flex-end",
             gap: 12,
           }}
         >
-          <label className="checkbox-row">
-            <input
-              type="checkbox"
-              checked={dryRun}
-              onChange={(e) => setDryRun(e.target.checked)}
-            />
-            <span style={{ fontSize: 13 }}>
-              Dry Run (build &amp; sign local bundle without uploading to GitHub)
-            </span>
-          </label>
+          {debugMode ? (
+            <label className="checkbox-row">
+              <input
+                type="checkbox"
+                checked={dryRun}
+                onChange={(e) => setDryRun(e.target.checked)}
+              />
+              <span style={{ fontSize: 13 }}>
+                Dry Run (build &amp; sign local bundle without uploading to GitHub)
+              </span>
+            </label>
+          ) : null}
 
           <button
             type="button"
@@ -2007,10 +2189,10 @@ export function PublishPanel({
             )}
             <span>
               {publishing
-                ? dryRun
+                ? debugMode && dryRun
                   ? "Building Bundle..."
                   : "Publishing to GitHub..."
-                : dryRun
+                : debugMode && dryRun
                 ? "Run Dry-Run Bundle"
                 : "Publish Release to GitHub"}
             </span>
@@ -2054,9 +2236,11 @@ export function PublishPanel({
 
             {subscribeLink && !publishResult.dry_run ? (
               <div className="field-group">
-                <label className="field-label">
-                  1-Click Friend Subscribe Link
-                </label>
+                <FieldLabel
+                  label="1-Click Friend Subscribe Link"
+                  optional={false}
+                  tooltip="Share this link with friends so they can subscribe to your pack and receive automatic updates."
+                />
                 <div className="code-box">
                   <span>{subscribeLink}</span>
                   <button
@@ -2081,7 +2265,7 @@ export function PublishPanel({
               </div>
             ) : null}
 
-            {typeof publishResult.public_key === "string" ? (
+            {debugMode && typeof publishResult.public_key === "string" ? (
               <div className="mono" style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>
                 Ed25519 TOFU Key: {publishResult.public_key}
               </div>
@@ -2106,7 +2290,11 @@ export function PublishPanel({
                 >
                   <KeyRound size={16} style={{ flexShrink: 0, marginTop: 1 }} />
                   <div>
-                    <div>Backup Your Creator Signing Key</div>
+                    <div>
+                      {debugMode
+                        ? "Backup Your Creator Signing Key"
+                        : "Back Up Your Creator Profile"}
+                    </div>
                     <div
                       style={{
                         fontWeight: 400,
@@ -2115,13 +2303,25 @@ export function PublishPanel({
                         lineHeight: 1.45,
                       }}
                     >
-                      In Browser Web Mode, your Ed25519 signing key for{" "}
-                      <span className="mono">{creatorId}</span> is stored in
-                      browser IndexedDB/OPFS. Download a{" "}
-                      <span className="mono">.edopro-profile.zip</span> backup
-                      or export your key JSON now so clearing browser data never
-                      locks you out of updating{" "}
-                      <span className="mono">{packKey}</span>.
+                      {debugMode ? (
+                        <>
+                          In Browser Web Mode, your Ed25519 signing key for{" "}
+                          <span className="mono">{creatorId}</span> is stored in
+                          browser IndexedDB/OPFS. Download a{" "}
+                          <span className="mono">.edopro-profile.zip</span>{" "}
+                          backup or export your key JSON now so clearing browser
+                          data never locks you out of updating{" "}
+                          <span className="mono">{packKey}</span>.
+                        </>
+                      ) : (
+                        <>
+                          Your creator credentials and pack workspace are saved
+                          in this browser. Download a{" "}
+                          <span className="mono">.edopro-profile.zip</span>{" "}
+                          backup so clearing browser data won&apos;t stop you from
+                          publishing future updates.
+                        </>
+                      )}
                     </div>
                   </div>
                 </div>
@@ -2143,15 +2343,17 @@ export function PublishPanel({
                         : "Download .edopro-profile.zip Backup"}
                     </span>
                   </button>
-                  <button
-                    type="button"
-                    className="btn btn-cyan btn-sm"
-                    disabled={managingKey}
-                    onClick={handleOpenKeyExportBackup}
-                  >
-                    <KeyRound size={13} />
-                    <span>Export Ed25519 Key JSON</span>
-                  </button>
+                  {debugMode ? (
+                    <button
+                      type="button"
+                      className="btn btn-cyan btn-sm"
+                      disabled={managingKey}
+                      onClick={handleOpenKeyExportBackup}
+                    >
+                      <KeyRound size={13} />
+                      <span>Export Ed25519 Key JSON</span>
+                    </button>
+                  ) : null}
                   {authStatus?.authenticated ? (
                     <button
                       type="button"
@@ -2169,129 +2371,192 @@ export function PublishPanel({
         ) : null}
       </section>
 
-      {/* 5. Creator Identity Anchor, Host Migration (moved_to) & Key Backup */}
-      <section className="panel" style={{ marginTop: 0 }} ref={keyBackupSectionRef}>
-        <div className="panel-header">
-          <h3 className="panel-title">
-            <ShieldCheck size={16} color="var(--accent-emerald)" />
-            <span>Verified Creator Identity &amp; Migration</span>
-          </h3>
-          {creatorAnchor ? (
-            <span className="badge badge-emerald mono">{creatorAnchor}</span>
-          ) : identityLocked ? (
-            <span className="badge badge-cyan">Locked Identity</span>
-          ) : (
-            <span className="badge badge-amber">Local Draft — Binds on Publish</span>
-          )}
-        </div>
-
-        <p style={{ margin: "0 0 12px", fontSize: 12.5, color: "var(--text-secondary)" }}>
-          {creatorAnchor
-            ? "Bound to your verified GitHub account anchor. Leaving Source Repo URL blank auto-fills your canonical repository URL on publish."
-            : "This workspace uses a local draft Creator ID. Your card passcodes stay intact when your first GitHub publish binds it to your verified account."}
-        </p>
-
-        <div>
-          <button
-            type="button"
-            className="btn btn-ghost btn-sm"
-            onClick={() => setShowMigrationAndKeys((v) => !v)}
-            style={{ paddingLeft: 2, paddingRight: 8 }}
-          >
-            <KeyRound size={13} />
-            <span>
-              Migration Redirect (moved_to) &amp; Ed25519 Signing Key Backup
-            </span>
-            {showMigrationAndKeys ? (
-              <ChevronUp size={13} />
+      {/* 5. Creator Identity Anchor, Migration Redirect & Key Backup */}
+      {debugMode ? (
+        <section className="panel" style={{ marginTop: 0 }} ref={keyBackupSectionRef}>
+          <div className="panel-header">
+            <h3 className="panel-title">
+              <ShieldCheck size={16} color="var(--accent-emerald)" />
+              <span>Verified Creator Identity &amp; Migration</span>
+            </h3>
+            {creatorAnchor ? (
+              <span className="badge badge-emerald mono">{creatorAnchor}</span>
+            ) : identityLocked ? (
+              <span className="badge badge-cyan">Locked Identity</span>
             ) : (
-              <ChevronDown size={13} />
+              <span className="badge badge-amber">Local Draft — Binds on Publish</span>
             )}
-          </button>
+          </div>
 
-          {showMigrationAndKeys ? (
-            <div
-              style={{
-                marginTop: 12,
-                display: "flex",
-                flexDirection: "column",
-                gap: 12,
-              }}
+          <p style={{ margin: "0 0 12px", fontSize: 12.5, color: "var(--text-secondary)" }}>
+            {creatorAnchor
+              ? "Bound to your verified GitHub account anchor. Leaving Source Repo URL blank auto-fills your canonical repository URL on publish."
+              : "This workspace uses a local draft Creator ID. Your card passcodes stay intact when your first GitHub publish binds it to your verified account."}
+          </p>
+
+          <div>
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm"
+              onClick={() => setShowMigrationAndKeys((v) => !v)}
+              style={{ paddingLeft: 2, paddingRight: 8 }}
             >
-              <div className="field-group">
-                <label className="field-label" htmlFor="publish-moved-to-url">
-                  Signed Migration Redirect URL (moved_to, optional)
-                </label>
-                <div className="inline-form">
-                  <div className="input-grow">
-                    <input
-                      id="publish-moved-to-url"
-                      type="text"
-                      className="input mono"
-                      value={movedToInput}
-                      onChange={(e) => setMovedToInput(e.target.value)}
-                      placeholder="https://gitlab.com/you/edopro-custom-packs (leave blank to clear)"
-                    />
-                  </div>
-                  <button
-                    type="button"
-                    className="btn btn-cyan btn-sm"
-                    disabled={savingMovedTo}
-                    onClick={async () => {
-                      setSavingMovedTo(true);
-                      try {
-                        await studioApi.setWorkspaceMovedTo(
-                          packKey,
-                          movedToInput.trim()
-                        );
-                        if (onPackUpdated) onPackUpdated(packKey);
-                        onToast(
-                          "success",
-                          movedToInput.trim()
-                            ? "Saved signed migration redirect URL."
-                            : "Cleared migration redirect URL."
-                        );
-                      } catch (err) {
-                        onToast(
-                          "error",
-                          err instanceof Error
-                            ? err.message
-                            : "Failed to save moved_to URL"
-                        );
-                      } finally {
-                        setSavingMovedTo(false);
-                      }
-                    }}
-                  >
-                    <span>{savingMovedTo ? "Saving..." : "Save Redirect"}</span>
-                  </button>
-                </div>
-              </div>
+              <KeyRound size={13} />
+              <span>
+                Migration Redirect (moved_to) &amp; Ed25519 Signing Key Backup
+              </span>
+              {showMigrationAndKeys ? (
+                <ChevronUp size={13} />
+              ) : (
+                <ChevronDown size={13} />
+              )}
+            </button>
 
-              <div className="grid-2">
+            {showMigrationAndKeys ? (
+              <div
+                style={{
+                  marginTop: 12,
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 12,
+                }}
+              >
                 <div className="field-group">
-                  <label className="field-label">
-                    Export Signing Key Backup ({creatorId})
-                  </label>
-                  <div style={{ display: "flex", gap: 8, marginBottom: 6 }}>
+                  <FieldLabel
+                    htmlFor="publish-moved-to-url"
+                    label="Signed Migration Redirect URL (moved_to)"
+                    optional={true}
+                    tooltip="Optional URL to a new pack.json location if you move this pack to another repository or host."
+                  />
+                  <div className="inline-form">
+                    <div className="input-grow">
+                      <input
+                        id="publish-moved-to-url"
+                        type="text"
+                        className="input mono"
+                        value={movedToInput}
+                        onChange={(e) => setMovedToInput(e.target.value)}
+                        placeholder="https://gitlab.com/you/edopro-custom-packs (leave blank to clear)"
+                      />
+                    </div>
                     <button
                       type="button"
-                      className="btn btn-ghost btn-sm"
-                      disabled={managingKey}
+                      className="btn btn-cyan btn-sm"
+                      disabled={savingMovedTo}
                       onClick={async () => {
-                        setManagingKey(true);
+                        setSavingMovedTo(true);
                         try {
-                          const res = await studioApi.exportCreatorKey(creatorId);
-                          setExportedKeyJson(
-                            JSON.stringify(res.keypair, null, 2)
+                          await studioApi.setWorkspaceMovedTo(
+                            packKey,
+                            movedToInput.trim()
                           );
-                          onToast("success", `Exported Ed25519 keypair for ${creatorId}.`);
+                          if (onPackUpdated) onPackUpdated(packKey);
+                          onToast(
+                            "success",
+                            movedToInput.trim()
+                              ? "Saved signed migration redirect URL."
+                              : "Cleared migration redirect URL."
+                          );
                         } catch (err) {
                           onToast(
                             "error",
                             err instanceof Error
                               ? err.message
-                              : "Failed to export signing key"
+                              : "Failed to save moved_to URL"
+                          );
+                        } finally {
+                          setSavingMovedTo(false);
+                        }
+                      }}
+                    >
+                      <span>{savingMovedTo ? "Saving..." : "Save Redirect"}</span>
+                    </button>
+                  </div>
+                </div>
+
+                <div className="grid-2">
+                  <div className="field-group">
+                    <FieldLabel
+                      label={`Export Signing Key Backup (${creatorId})`}
+                      optional={true}
+                      tooltip="Export the raw Ed25519 keypair JSON used to sign releases for this creator ID."
+                    />
+                    <div style={{ display: "flex", gap: 8, marginBottom: 6 }}>
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-sm"
+                        disabled={managingKey}
+                        onClick={async () => {
+                          setManagingKey(true);
+                          try {
+                            const res = await studioApi.exportCreatorKey(creatorId);
+                            setExportedKeyJson(
+                              JSON.stringify(res.keypair, null, 2)
+                            );
+                            onToast("success", `Exported Ed25519 keypair for ${creatorId}.`);
+                          } catch (err) {
+                            onToast(
+                              "error",
+                              err instanceof Error
+                                ? err.message
+                                : "Failed to export signing key"
+                            );
+                          } finally {
+                            setManagingKey(false);
+                          }
+                        }}
+                      >
+                        <KeyRound size={13} />
+                        <span>Load Key Backup JSON</span>
+                      </button>
+                    </div>
+                    {exportedKeyJson ? (
+                      <textarea
+                        className="textarea mono"
+                        readOnly
+                        rows={4}
+                        value={exportedKeyJson}
+                        style={{ fontSize: 11 }}
+                      />
+                    ) : null}
+                  </div>
+
+                  <div className="field-group">
+                    <FieldLabel
+                      htmlFor="import-signing-key-json"
+                      label={`Import Signing Key Backup (${creatorId})`}
+                      optional={true}
+                      tooltip="Paste an exported Ed25519 keypair JSON to restore signing authority on this device."
+                    />
+                    <textarea
+                      id="import-signing-key-json"
+                      className="textarea mono"
+                      rows={3}
+                      value={importKeyJson}
+                      onChange={(e) => setImportKeyJson(e.target.value)}
+                      placeholder='{"creator_id":"...","public_key":"...","private_key":"..."}'
+                      style={{ fontSize: 11, marginBottom: 6 }}
+                    />
+                    <button
+                      type="button"
+                      className="btn btn-amber btn-sm"
+                      disabled={managingKey || !importKeyJson.trim()}
+                      onClick={async () => {
+                        setManagingKey(true);
+                        try {
+                          const parsed = JSON.parse(importKeyJson) as Record<
+                            string,
+                            unknown
+                          >;
+                          await studioApi.importCreatorKey(creatorId, parsed);
+                          setImportKeyJson("");
+                          onToast("success", `Imported Ed25519 signing key for ${creatorId}.`);
+                        } catch (err) {
+                          onToast(
+                            "error",
+                            err instanceof Error
+                              ? err.message
+                              : "Invalid signing key JSON"
                           );
                         } finally {
                           setManagingKey(false);
@@ -2299,67 +2564,76 @@ export function PublishPanel({
                       }}
                     >
                       <KeyRound size={13} />
-                      <span>Load Key Backup JSON</span>
+                      <span>Import Key JSON</span>
                     </button>
                   </div>
-                  {exportedKeyJson ? (
-                    <textarea
-                      className="textarea mono"
-                      readOnly
-                      rows={4}
-                      value={exportedKeyJson}
-                      style={{ fontSize: 11 }}
-                    />
-                  ) : null}
-                </div>
-
-                <div className="field-group">
-                  <label className="field-label">
-                    Import Signing Key Backup ({creatorId})
-                  </label>
-                  <textarea
-                    className="textarea mono"
-                    rows={3}
-                    value={importKeyJson}
-                    onChange={(e) => setImportKeyJson(e.target.value)}
-                    placeholder='{"creator_id":"...","public_key":"...","private_key":"..."}'
-                    style={{ fontSize: 11, marginBottom: 6 }}
-                  />
-                  <button
-                    type="button"
-                    className="btn btn-amber btn-sm"
-                    disabled={managingKey || !importKeyJson.trim()}
-                    onClick={async () => {
-                      setManagingKey(true);
-                      try {
-                        const parsed = JSON.parse(importKeyJson) as Record<
-                          string,
-                          unknown
-                        >;
-                        await studioApi.importCreatorKey(creatorId, parsed);
-                        setImportKeyJson("");
-                        onToast("success", `Imported Ed25519 signing key for ${creatorId}.`);
-                      } catch (err) {
-                        onToast(
-                          "error",
-                          err instanceof Error
-                            ? err.message
-                            : "Invalid signing key JSON"
-                        );
-                      } finally {
-                        setManagingKey(false);
-                      }
-                    }}
-                  >
-                    <KeyRound size={13} />
-                    <span>Import Key JSON</span>
-                  </button>
                 </div>
               </div>
+            ) : null}
+          </div>
+        </section>
+      ) : (
+        <section className="panel" style={{ marginTop: 0 }}>
+          <div className="panel-header" style={{ marginBottom: 8 }}>
+            <h3 className="panel-title">
+              <ArrowRight size={16} color="var(--accent-cyan)" />
+              <span>Pack Forwarding</span>
+            </h3>
+          </div>
+          <div className="field-group">
+            <FieldLabel
+              htmlFor="publish-moved-to-url"
+              label="Forward Subscribers to a New Pack URL"
+              optional={true}
+              tooltip="Use this if you move your pack to a different GitHub repository or host. Subscribers updating from this pack will automatically be redirected to the new pack URL."
+            />
+            <div className="inline-form">
+              <div className="input-grow">
+                <input
+                  id="publish-moved-to-url"
+                  type="text"
+                  className="input mono"
+                  value={movedToInput}
+                  onChange={(e) => setMovedToInput(e.target.value)}
+                  placeholder="https://github.com/you/new-repo/releases/latest/download/pack.json"
+                />
+              </div>
+              <button
+                type="button"
+                className="btn btn-cyan btn-sm"
+                disabled={savingMovedTo}
+                onClick={async () => {
+                  setSavingMovedTo(true);
+                  try {
+                    await studioApi.setWorkspaceMovedTo(
+                      packKey,
+                      movedToInput.trim()
+                    );
+                    if (onPackUpdated) onPackUpdated(packKey);
+                    onToast(
+                      "success",
+                      movedToInput.trim()
+                        ? "Saved pack forwarding URL."
+                        : "Cleared pack forwarding URL."
+                    );
+                  } catch (err) {
+                    onToast(
+                      "error",
+                      err instanceof Error
+                        ? err.message
+                        : "Failed to save pack forwarding URL"
+                    );
+                  } finally {
+                    setSavingMovedTo(false);
+                  }
+                }}
+              >
+                <span>{savingMovedTo ? "Saving..." : "Save Forwarding URL"}</span>
+              </button>
             </div>
-          ) : null}
-        </div>
-      </section>
+          </div>
+        </section>
+      )}
     </div>
   );
 }

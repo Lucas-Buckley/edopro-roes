@@ -49,6 +49,7 @@ import {
   PsctSplitPane,
   type PsctFallbackHighlight,
 } from "../components/visual/PsctSplitPane";
+import { useDebugMode } from "../context/DebugModeContext";
 
 export interface VisualEditorPageProps {
   onToast?: (kind: "success" | "error" | "info", msg: string) => void;
@@ -565,6 +566,7 @@ export function VisualEditorPage({
   activeWorkspaceKey,
   activePasscode,
 }: VisualEditorPageProps): JSX.Element {
+  const { debugMode } = useDebugMode();
   const [viewMode, setViewMode] = useState<EditorViewMode>("three_way");
 
   const [workspacePacks, setWorkspacePacks] = useState<WorkspacePackSummary[]>(
@@ -1639,9 +1641,11 @@ export function VisualEditorPage({
       if (ok) {
         toast(
           "success",
-          engineTested
-            ? `ocgcore verification passed (${traceEvents} trace events)`
-            : "Syntax verification passed"
+          debugMode
+            ? engineTested
+              ? `ocgcore verification passed (${traceEvents} trace events)`
+              : "Syntax verification passed"
+            : "Card verified"
         );
       } else {
         toast("error", `Verification failed with ${errors.length} error(s)`);
@@ -1706,7 +1710,9 @@ export function VisualEditorPage({
       );
       toast(
         "success",
-        `Saved PSCT, Lua & visual graph for ${activeCard.name} (${activeCard.passcode})`
+        debugMode
+          ? `Saved PSCT, Lua & visual graph for ${activeCard.name} (${activeCard.passcode})`
+          : `Saved changes for ${activeCard.name}`
       );
     } catch (err) {
       toast(
@@ -1774,10 +1780,12 @@ export function VisualEditorPage({
       setActiveTarget({ effectIndex: 0, lane: "operations" });
       toast(
         "info",
-        `Inspecting official card: ${inspection.card.name} (${inspection.card.passcode})`
+        debugMode
+          ? `Inspecting official card: ${inspection.card.name} (${inspection.card.passcode})`
+          : `Inspecting official card: ${inspection.card.name}`
       );
     },
-    [toast]
+    [debugMode, toast]
   );
 
   const handleExitOfficialExample = useCallback(() => {
@@ -1821,10 +1829,12 @@ export function VisualEditorPage({
       );
       toast(
         "success",
-        `Cloned "${cloneRes.card.name}" (${cloneRes.passcode}) into ${cloneRes.workspace_key}`
+        debugMode
+          ? `Cloned "${cloneRes.card.name}" (${cloneRes.passcode}) into ${cloneRes.workspace_key}`
+          : `Cloned "${cloneRes.card.name}" into your pack`
       );
     },
-    [selectPackSource, toast]
+    [debugMode, selectPackSource, toast]
   );
 
   const quickCloneTargetPack = useMemo(() => {
@@ -1837,6 +1847,40 @@ export function VisualEditorPage({
     }
     return workspacePacks[0]?.pack_key || "";
   }, [activeWorkspaceKey, selectedPackKey, sourceMode, workspacePacks]);
+
+  const quickCloneTargetPackLabel = useMemo(() => {
+    if (!quickCloneTargetPack) return "";
+    if (debugMode) return quickCloneTargetPack;
+    return (
+      workspacePacks.find((wp) => wp.pack_key === quickCloneTargetPack)
+        ?.display_name || "My Pack"
+    );
+  }, [debugMode, quickCloneTargetPack, workspacePacks]);
+
+  const selectedWorkspaceDisplayName = useMemo(
+    () =>
+      workspacePacks.find((wp) => wp.pack_key === selectedPackKey)
+        ?.display_name || "Workspace Pack",
+    [selectedPackKey, workspacePacks]
+  );
+
+  const selectedSubscribedDisplayName = useMemo(
+    () =>
+      subscribedPacks.find((sp) => sp.pack_key === selectedPackKey)
+        ?.display_name || "Subscribed Pack",
+    [selectedPackKey, subscribedPacks]
+  );
+
+  const activeEffectSteps = useMemo(() => {
+    const eff = program.effects[activeTarget.effectIndex] || program.effects[0];
+    if (!eff) return [];
+    return [
+      ...(eff.conditions || []),
+      ...(eff.costs || []),
+      ...(eff.targets || []),
+      ...(eff.operations || []),
+    ];
+  }, [program.effects, activeTarget.effectIndex]);
 
   const handleQuickCloneFromBanner = useCallback(async () => {
     if (!inspectedOfficial) return;
@@ -1955,12 +1999,20 @@ export function VisualEditorPage({
           <h1 className="page-title" style={{ fontSize: 20 }}>
             <Blocks size={20} color="var(--accent-cyan)" />
             <span>Visual Effect Studio</span>
-            <span className="badge badge-cyan">3-Way PSCT ↔ Nodes ↔ Lua</span>
+            {debugMode && (
+              <span className="badge badge-cyan">3-Way PSCT ↔ Nodes ↔ Lua</span>
+            )}
           </h1>
           <p className="ve-topbar-sub">
-            Live-sync PSCT card text, Scratch + Blender nodes (150+ blocks), and
-            YGOPro Lua with 1-click <span className="mono">ocgcore</span>{" "}
-            verification.
+            {debugMode ? (
+              <>
+                Live-sync PSCT card text, Scratch + Blender nodes (150+
+                blocks), and YGOPro Lua with 1-click{" "}
+                <span className="mono">ocgcore</span> verification.
+              </>
+            ) : (
+              "Build card effects visually with live card text, script preview, and 1-click duel engine testing."
+            )}
           </p>
         </div>
 
@@ -2023,13 +2075,17 @@ export function VisualEditorPage({
               }
             }}
           >
-            <optgroup label="Quick Test Visual Programs">
-              {TEST_PRESETS.map((p) => (
-                <option key={p.id} value={`preset:${p.id}`}>
-                  {p.label}
-                </option>
-              ))}
-            </optgroup>
+            {debugMode ? (
+              <optgroup label="Quick Test Visual Programs">
+                {TEST_PRESETS.map((p) => (
+                  <option key={p.id} value={`preset:${p.id}`}>
+                    {p.label}
+                  </option>
+                ))}
+              </optgroup>
+            ) : sourceMode === "preset" ? (
+              <option value={selectedSourceValue}>Draft Card</option>
+            ) : null}
             {workspacePacks.length > 0 && (
               <optgroup label="Workspace Packs (Editable & Saveable)">
                 {workspacePacks.map((wp) => (
@@ -2040,7 +2096,13 @@ export function VisualEditorPage({
               </optgroup>
             )}
             {subscribedPacks.length > 0 && (
-              <optgroup label="Subscribed Packs (e.g. ROES)">
+              <optgroup
+                label={
+                  debugMode
+                    ? "Subscribed Packs (e.g. ROES)"
+                    : "Subscribed Packs"
+                }
+              >
                 {subscribedPacks.map((sp) => (
                   <option key={sp.pack_key} value={`sub:${sp.pack_key}`}>
                     Pack: {sp.display_name || sp.pack_key} (
@@ -2075,7 +2137,7 @@ export function VisualEditorPage({
               ) : (
                 cardsInPack.map((c) => (
                   <option key={c.passcode} value={String(c.passcode)}>
-                    {c.name} ({c.passcode})
+                    {debugMode ? `${c.name} (${c.passcode})` : c.name}
                   </option>
                 ))
               )}
@@ -2092,15 +2154,17 @@ export function VisualEditorPage({
             <span>Browse Official Cards</span>
           </button>
 
-          <button
-            type="button"
-            className="btn btn-sm btn-ghost"
-            onClick={handleQuickTestCard}
-            title="Reset to a runnable quick test visual program"
-          >
-            <FlaskConical size={13} />
-            <span>Quick Test</span>
-          </button>
+          {debugMode && (
+            <button
+              type="button"
+              className="btn btn-sm btn-ghost"
+              onClick={handleQuickTestCard}
+              title="Reset to a runnable quick test visual program"
+            >
+              <FlaskConical size={13} />
+              <span>Quick Test</span>
+            </button>
+          )}
 
           <button
             type="button"
@@ -2115,6 +2179,10 @@ export function VisualEditorPage({
             type="button"
             className="btn btn-sm ve-btn-verify"
             disabled={verifying}
+            aria-label="Verify in ocgcore"
+            title={
+              debugMode ? "Verify in ocgcore" : "Verify card in duel engine"
+            }
             onClick={() => void handleVerifyInEngine()}
           >
             {verifying ? (
@@ -2122,7 +2190,13 @@ export function VisualEditorPage({
             ) : (
               <Play size={13} />
             )}
-            <span>{verifying ? "Verifying..." : "Verify in ocgcore"}</span>
+            <span>
+              {verifying
+                ? "Verifying..."
+                : debugMode
+                ? "Verify in ocgcore"
+                : "Test Card"}
+            </span>
           </button>
 
           <button
@@ -2131,7 +2205,9 @@ export function VisualEditorPage({
             disabled={saving || !canSaveWorkspace}
             title={
               canSaveWorkspace
-                ? "Save PSCT effect_text, c<passcode>.lua, and visual_program to workspace"
+                ? debugMode
+                  ? "Save PSCT effect_text, c<passcode>.lua, and visual_program to workspace"
+                  : "Save card effect text, visual blocks, and script to your pack"
                 : "Select a Workspace Pack card to save directly"
             }
             onClick={() => void handleSaveToWorkspace()}
@@ -2162,29 +2238,32 @@ export function VisualEditorPage({
             <strong className="ve-official-banner-name">
               {inspectedOfficial.card.name}
             </strong>
-            <span className="badge mono">
-              id: {inspectedOfficial.card.passcode}
-            </span>
-            {inspectedOfficial.coverage.is_fully_visual ? (
-              <span className="badge badge-emerald">
-                <CheckCircle2 size={12} />
-                <span>100% Visual Blocks</span>
-              </span>
-            ) : !inspectedOfficial.has_script &&
-              inspectedOfficial.coverage.total_steps === 0 ? (
-              <span className="badge">Normal / No Script</span>
-            ) : (
-              <span className="badge badge-amber">
-                <AlertTriangle size={12} />
-                <span>
-                  {inspectedOfficial.coverage.visual_coverage_pct}% Visual
-                  Blocks
-                  {inspectedOfficial.coverage.raw_lua_count > 0
-                    ? ` · ${inspectedOfficial.coverage.raw_lua_count} raw Lua`
-                    : ""}
-                </span>
+            {debugMode && (
+              <span className="badge mono">
+                id: {inspectedOfficial.card.passcode}
               </span>
             )}
+            {debugMode &&
+              (inspectedOfficial.coverage.is_fully_visual ? (
+                <span className="badge badge-emerald">
+                  <CheckCircle2 size={12} />
+                  <span>100% Visual Blocks</span>
+                </span>
+              ) : !inspectedOfficial.has_script &&
+                inspectedOfficial.coverage.total_steps === 0 ? (
+                <span className="badge">Normal / No Script</span>
+              ) : (
+                <span className="badge badge-amber">
+                  <AlertTriangle size={12} />
+                  <span>
+                    {inspectedOfficial.coverage.visual_coverage_pct}% Visual
+                    Blocks
+                    {inspectedOfficial.coverage.raw_lua_count > 0
+                      ? ` · ${inspectedOfficial.coverage.raw_lua_count} raw Lua`
+                      : ""}
+                  </span>
+                </span>
+              ))}
           </div>
 
           <div className="ve-official-banner-actions">
@@ -2195,7 +2274,7 @@ export function VisualEditorPage({
               onClick={() => void handleQuickCloneFromBanner()}
               title={
                 quickCloneTargetPack
-                  ? `Clone into ${quickCloneTargetPack} and switch to editing`
+                  ? `Clone into ${quickCloneTargetPackLabel} and switch to editing`
                   : "Open Official Card Explorer to choose a pack"
               }
             >
@@ -2208,7 +2287,7 @@ export function VisualEditorPage({
                 {cloningOfficial
                   ? "Cloning..."
                   : quickCloneTargetPack
-                  ? `Clone into ${quickCloneTargetPack}`
+                  ? `Clone into ${quickCloneTargetPackLabel}`
                   : "Clone into My Pack"}
               </span>
             </button>
@@ -2247,23 +2326,29 @@ export function VisualEditorPage({
             }
             aria-label="Card Name"
           />
-          <span className="badge mono">id: {program.passcode}</span>
+          {debugMode && (
+            <span className="badge mono">id: {program.passcode}</span>
+          )}
           {inspectedOfficial ? (
             <span className="badge badge-cyan">
               Official Example (Read-Only)
             </span>
           ) : sourceMode === "workspace" ? (
             <span className="badge badge-emerald">
-              Workspace: {selectedPackKey}
+              {debugMode
+                ? `Workspace: ${selectedPackKey}`
+                : selectedWorkspaceDisplayName}
             </span>
           ) : sourceMode === "subscribed" ? (
             <span className="badge badge-amber">
-              Read-only Pack ({selectedPackKey})
+              {debugMode
+                ? `Read-only Pack (${selectedPackKey})`
+                : `Read-only: ${selectedSubscribedDisplayName}`}
             </span>
-          ) : (
+          ) : debugMode ? (
             <span className="badge badge-cyan">Sandbox Preset</span>
-          )}
-          {fallbackHighlights.length > 0 && (
+          ) : null}
+          {debugMode && fallbackHighlights.length > 0 && (
             <span className="badge ve-badge-fallback">
               <AlertTriangle size={11} />
               <span>{fallbackHighlights.length} PSCT Fallback(s)</span>
@@ -2283,11 +2368,15 @@ export function VisualEditorPage({
               <AlertTriangle size={14} />
             )}
             <span>
-              {verifyResult.ok
-                ? verifyResult.engine_tested
-                  ? `ocgcore PASS · ${verifyResult.trace_events} trace events`
-                  : "Syntax PASS (engine bridge offline)"
-                : `Verify FAIL · ${verifyResult.errors.length} error(s)`}
+              {debugMode
+                ? verifyResult.ok
+                  ? verifyResult.engine_tested
+                    ? `ocgcore PASS · ${verifyResult.trace_events} trace events`
+                    : "Syntax PASS (engine bridge offline)"
+                  : `Verify FAIL · ${verifyResult.errors.length} error(s)`
+                : verifyResult.ok
+                ? "Verified"
+                : `Verification Failed (${verifyResult.errors.length})`}
             </span>
             {verifyResult.warnings.length > 0 && (
               <span className="ve-verify-warn">
@@ -2414,6 +2503,8 @@ export function VisualEditorPage({
             ? selectedPackKey
             : workspacePacks[0]?.pack_key || ""
         }
+        blocks={blocks}
+        activeEffectSteps={activeEffectSteps}
         onClose={() => setCustomModalOpen(false)}
         onCreated={(_blk, packKey) => {
           void loadBlocks(packKey);

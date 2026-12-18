@@ -21,6 +21,7 @@ import {
   Zap,
 } from "lucide-react";
 import type { BlockDescriptor } from "../../api/client";
+import { useDebugMode } from "../../context/DebugModeContext";
 import type { PsctFallbackHighlight } from "./PsctSplitPane";
 
 export type EffectCategory =
@@ -288,16 +289,120 @@ const CATEGORY_PRESETS = [
   "CATEGORY_CONTROL",
 ];
 
+const LOCATION_FRIENDLY: Record<string, string> = {
+  "0": "None",
+  LOCATION_MZONE: "Monster Zone",
+  LOCATION_SZONE: "Spell & Trap Zone",
+  LOCATION_ONFIELD: "On Field",
+  LOCATION_HAND: "Hand",
+  LOCATION_DECK: "Deck",
+  LOCATION_GRAVE: "Graveyard",
+  LOCATION_REMOVED: "Banished",
+  LOCATION_EXTRA: "Extra Deck",
+  LOCATION_PZONE: "Pendulum Zone",
+  "LOCATION_HAND|LOCATION_GRAVE": "Hand or GY",
+  "LOCATION_DECK|LOCATION_GRAVE": "Deck or GY",
+  "LOCATION_HAND|LOCATION_DECK|LOCATION_GRAVE": "Hand, Deck, or GY",
+  "LOCATION_ONFIELD|LOCATION_GRAVE": "Field or GY",
+};
+
+const EVENT_FRIENDLY: Record<string, string> = {
+  EVENT_FREE_CHAIN: "Free Chain / Quick Effect",
+  EVENT_SUMMON_SUCCESS: "When Normal Summoned",
+  EVENT_SPSUMMON_SUCCESS: "When Special Summoned",
+  EVENT_DESTROYED: "When Destroyed",
+  EVENT_TO_GRAVE: "When Sent to GY",
+  EVENT_REMOVE: "When Banished",
+  EVENT_LEAVE_FIELD: "When Leaving the Field",
+  EVENT_ATTACK_ANNOUNCE: "When Attack Declared",
+  EVENT_BATTLE_DAMAGE: "When Battle Damage Inflicted",
+  EVENT_FLIP_SUMMON_SUCCESS: "When Flip Summoned",
+  EVENT_CHAINING: "When Card/Effect Activated",
+  EVENT_DRAW: "When Card(s) Drawn",
+  "EVENT_PHASE+PHASE_END": "During End Phase",
+  "EVENT_PHASE+PHASE_STANDBY": "During Standby Phase",
+};
+
+const POSITION_FRIENDLY: Record<string, string> = {
+  POS_FACEUP: "Face-Up",
+  POS_FACEUP_ATTACK: "Face-Up Attack",
+  POS_FACEDOWN: "Face-Down",
+  POS_FACEUP_DEFENSE: "Face-Up Defense",
+  POS_FACEDOWN_DEFENSE: "Face-Down Defense",
+};
+
+const CATEGORY_FRIENDLY: Record<string, string> = {
+  CATEGORY_DESTROY: "Destroy",
+  CATEGORY_REMOVE: "Banish",
+  CATEGORY_TOHAND: "Return to Hand",
+  CATEGORY_SEARCH: "Add from Deck",
+  CATEGORY_SPECIAL_SUMMON: "Special Summon",
+  CATEGORY_TOGRAVE: "Send to GY",
+  CATEGORY_TODECK: "Return to Deck",
+  CATEGORY_DRAW: "Draw",
+  CATEGORY_DAMAGE: "Inflict Damage",
+  CATEGORY_RECOVER: "Gain LP",
+  CATEGORY_NEGATE: "Negate",
+  CATEGORY_ATKCHANGE: "Modify ATK",
+  CATEGORY_CONTROL: "Take Control",
+};
+
+function formatLocationLabel(loc: string, debugMode: boolean): string {
+  if (debugMode) return loc;
+  return LOCATION_FRIENDLY[loc] || loc.replace(/LOCATION_/g, "");
+}
+
+function formatEventLabel(ev: string, debugMode: boolean): string {
+  if (debugMode) return ev;
+  return EVENT_FRIENDLY[ev] || ev;
+}
+
+function formatPositionLabel(pos: string, debugMode: boolean): string {
+  if (debugMode) return pos;
+  return POSITION_FRIENDLY[pos] || pos.replace(/POS_/g, "");
+}
+
+function formatCategoryLabel(cat: string, debugMode: boolean): string {
+  if (debugMode) return cat;
+  return CATEGORY_FRIENDLY[cat] || cat.replace(/CATEGORY_/g, "");
+}
+
 const CONJUNCTION_OPTIONS: Array<{
   value: string;
   badge: string;
   label: string;
+  plainLabel: string;
 }> = [
-  { value: "and_if_you_do", badge: "AND IF YOU DO", label: "and if you do (sequential, dependent)" },
-  { value: "then", badge: "THEN", label: "then (sequential, BreakEffect)" },
-  { value: "also", badge: "ALSO", label: "also (simultaneous, independent)" },
-  { value: "also_after_that", badge: "ALSO, AFTER THAT", label: "also, after that (independent, BreakEffect)" },
-  { value: "", badge: "AND", label: "and (simultaneous)" },
+  {
+    value: "and_if_you_do",
+    badge: "AND IF YOU DO",
+    label: "and if you do (sequential, dependent)",
+    plainLabel: "and if you do (sequential, dependent)",
+  },
+  {
+    value: "then",
+    badge: "THEN",
+    label: "then (sequential, BreakEffect)",
+    plainLabel: "then (sequential, independent)",
+  },
+  {
+    value: "also",
+    badge: "ALSO",
+    label: "also (simultaneous, independent)",
+    plainLabel: "also (simultaneous, independent)",
+  },
+  {
+    value: "also_after_that",
+    badge: "ALSO, AFTER THAT",
+    label: "also, after that (independent, BreakEffect)",
+    plainLabel: "also, after that (sequential, independent)",
+  },
+  {
+    value: "",
+    badge: "AND",
+    label: "and (simultaneous)",
+    plainLabel: "and (simultaneous)",
+  },
 ];
 
 const CONJUNCTION_BADGE_MAP: Record<string, string> = {
@@ -697,7 +802,10 @@ function makeUniqueNodeId(eff: VisualEffectGraph, prefix: string): string {
   return `${prefix}_${i}`;
 }
 
-function summarizeFilterChips(fp: FilterPipelineSpec): string[] {
+function summarizeFilterChips(
+  fp: FilterPipelineSpec,
+  debugMode: boolean
+): string[] {
   const chips: string[] = [];
   if (fp.combinator && fp.combinator !== "and") {
     chips.push(String(fp.combinator).toUpperCase());
@@ -705,14 +813,26 @@ function summarizeFilterChips(fp: FilterPipelineSpec): string[] {
   if (fp.controller === "tp") chips.push("You");
   else if (fp.controller === "1-tp") chips.push("Opponent");
   else if (fp.controller === "both") chips.push("Either Player");
-  if (fp.location) chips.push(fp.location.replace(/LOCATION_/g, ""));
-  if (fp.position) chips.push(fp.position.replace(/POS_/g, ""));
+  if (fp.location) {
+    chips.push(
+      debugMode
+        ? fp.location.replace(/LOCATION_/g, "")
+        : formatLocationLabel(fp.location, false)
+    );
+  }
+  if (fp.position) {
+    chips.push(
+      debugMode
+        ? fp.position.replace(/POS_/g, "")
+        : formatPositionLabel(fp.position, false)
+    );
+  }
   if (fp.card_type) chips.push(fp.card_type.replace(/TYPE_/g, ""));
   if (fp.subtype) chips.push(fp.subtype.replace(/TYPE_/g, ""));
   if (fp.attribute) chips.push(fp.attribute.replace(/ATTRIBUTE_/g, ""));
   if (fp.race) chips.push(fp.race.replace(/RACE_/g, ""));
   if (fp.setcode !== undefined && fp.setcode !== "") {
-    chips.push(`Set:${fp.setcode}`);
+    chips.push(`${debugMode ? "Set" : "Archetype"}:${fp.setcode}`);
   }
   if (fp.min_level != null || fp.max_level != null) {
     chips.push(`Lv ${fp.min_level ?? "0"}–${fp.max_level ?? "∞"}`);
@@ -736,9 +856,10 @@ function FilterPipelineBuilder({
   compact = false,
   defaultOpen = false,
 }: FilterPipelineBuilderProps): JSX.Element {
+  const { debugMode } = useDebugMode();
   const [open, setOpen] = useState<boolean>(defaultOpen);
   const fp = value || {};
-  const chips = summarizeFilterChips(fp);
+  const chips = summarizeFilterChips(fp, debugMode);
 
   const patch = (updates: Partial<FilterPipelineSpec>) => {
     const next: FilterPipelineSpec = {
@@ -835,9 +956,13 @@ function FilterPipelineBuilder({
               onChange={(e) => patch({ controller: e.target.value })}
             >
               <option value="">Any</option>
-              <option value="tp">You (tp)</option>
-              <option value="1-tp">Opponent (1-tp)</option>
-              <option value="both">Either (both)</option>
+              <option value="tp">{debugMode ? "You (tp)" : "You"}</option>
+              <option value="1-tp">
+                {debugMode ? "Opponent (1-tp)" : "Opponent"}
+              </option>
+              <option value="both">
+                {debugMode ? "Either (both)" : "Either Player"}
+              </option>
             </select>
           </label>
 
@@ -855,7 +980,9 @@ function FilterPipelineBuilder({
               <option value="">Any Location</option>
               {LOCATION_PRESETS.filter((l) => l !== "0").map((l) => (
                 <option key={l} value={l}>
-                  {l.replace(/LOCATION_/g, "")}
+                  {debugMode
+                    ? l.replace(/LOCATION_/g, "")
+                    : formatLocationLabel(l, false)}
                 </option>
               ))}
               {!hasLocPreset && <option value="__custom__">{locVal}</option>}
@@ -932,19 +1059,21 @@ function FilterPipelineBuilder({
               <option value="">Any Position</option>
               {POSITION_PRESETS.map((p) => (
                 <option key={p} value={p}>
-                  {p.replace(/POS_/g, "")}
+                  {debugMode
+                    ? p.replace(/POS_/g, "")
+                    : formatPositionLabel(p, false)}
                 </option>
               ))}
             </select>
           </label>
 
           <label className="ve-filter-field">
-            <span>Setcode / Archetype</span>
+            <span>{debugMode ? "Setcode / Archetype" : "Archetype"}</span>
             <input
               type="text"
-              className="ve-pill-input mono"
+              className={`ve-pill-input ${debugMode ? "mono" : ""}`}
               value={fp.setcode !== undefined && fp.setcode !== null ? String(fp.setcode) : ""}
-              placeholder="0x0e00 or Name"
+              placeholder={debugMode ? "0x0e00 or Name" : "Archetype name or code"}
               onChange={(e) => patch({ setcode: e.target.value })}
             />
           </label>
@@ -1018,6 +1147,7 @@ export function HybridCanvas({
   onChangeProgram,
   onAddEffect,
 }: HybridCanvasProps): JSX.Element {
+  const { debugMode } = useDebugMode();
   const [nodePositions, setNodePositions] = useState<
     Record<string, { x: number; y: number }>
   >({});
@@ -1155,7 +1285,7 @@ export function HybridCanvas({
           className={`ve-bool-pill ${checked ? "is-true" : "is-false"}`}
           onClick={() => onChange(!checked)}
         >
-          {checked ? "true" : "false"}
+          {debugMode ? (checked ? "true" : "false") : checked ? "Yes" : "No"}
         </button>
       );
     }
@@ -1181,10 +1311,14 @@ export function HybridCanvas({
           value={strVal || "tp"}
           onChange={(e) => onChange(e.target.value)}
         >
-          <option value="tp">You (tp)</option>
-          <option value="1-tp">Opponent (1-tp)</option>
-          <option value="both">Both (both)</option>
-          <option value="PLAYER_ALL">PLAYER_ALL</option>
+          <option value="tp">{debugMode ? "You (tp)" : "You"}</option>
+          <option value="1-tp">
+            {debugMode ? "Opponent (1-tp)" : "Opponent"}
+          </option>
+          <option value="both">{debugMode ? "Both (both)" : "Both Players"}</option>
+          <option value="PLAYER_ALL">
+            {debugMode ? "PLAYER_ALL" : "All Players"}
+          </option>
         </select>
       );
     }
@@ -1197,8 +1331,12 @@ export function HybridCanvas({
           onChange={(e) => onChange(e.target.value)}
         >
           <option value="none">No OPT</option>
-          <option value="soft">Soft OPT</option>
-          <option value="hard">Hard OPT (id)</option>
+          <option value="soft">
+            {debugMode ? "Soft OPT" : "Once per turn (this copy)"}
+          </option>
+          <option value="hard">
+            {debugMode ? "Hard OPT (id)" : "Once per turn (by card name)"}
+          </option>
         </select>
       );
     }
@@ -1212,7 +1350,7 @@ export function HybridCanvas({
         >
           {POSITION_PRESETS.map((p) => (
             <option key={p} value={p}>
-              {p}
+              {formatPositionLabel(p, debugMode)}
             </option>
           ))}
         </select>
@@ -1227,13 +1365,25 @@ export function HybridCanvas({
           onChange={(e) => onChange(e.target.value)}
         >
           <option value="">Any Type</option>
-          <option value="TYPE_MONSTER">Monster (TYPE_MONSTER)</option>
-          <option value="TYPE_SPELL">Spell (TYPE_SPELL)</option>
-          <option value="TYPE_TRAP">Trap (TYPE_TRAP)</option>
+          <option value="TYPE_MONSTER">
+            {debugMode ? "Monster (TYPE_MONSTER)" : "Monster"}
+          </option>
+          <option value="TYPE_SPELL">
+            {debugMode ? "Spell (TYPE_SPELL)" : "Spell"}
+          </option>
+          <option value="TYPE_TRAP">
+            {debugMode ? "Trap (TYPE_TRAP)" : "Trap"}
+          </option>
           <option value="TYPE_SPELL|TYPE_TRAP">Spell/Trap</option>
-          <option value="monster">monster</option>
-          <option value="spell">spell</option>
-          <option value="trap">trap</option>
+          {(debugMode || strVal === "monster") && (
+            <option value="monster">monster</option>
+          )}
+          {(debugMode || strVal === "spell") && (
+            <option value="spell">spell</option>
+          )}
+          {(debugMode || strVal === "trap") && (
+            <option value="trap">trap</option>
+          )}
         </select>
       );
     }
@@ -1331,7 +1481,7 @@ export function HybridCanvas({
           >
             {LOCATION_PRESETS.map((loc) => (
               <option key={loc} value={loc}>
-                {loc}
+                {formatLocationLabel(loc, debugMode)}
               </option>
             ))}
             {!hasPreset && (
@@ -1351,7 +1501,7 @@ export function HybridCanvas({
         >
           {CATEGORY_PRESETS.map((cat) => (
             <option key={cat} value={cat}>
-              {cat}
+              {formatCategoryLabel(cat, debugMode)}
             </option>
           ))}
         </select>
@@ -1372,7 +1522,7 @@ export function HybridCanvas({
         >
           {EVENT_PRESETS.map((ev) => (
             <option key={ev} value={ev}>
-              {ev}
+              {formatEventLabel(ev, debugMode)}
             </option>
           ))}
           {!hasEv && <option value="__custom__">{strVal || "Custom"}</option>}
@@ -1606,18 +1756,24 @@ export function HybridCanvas({
                 {renderConjunctionDivider()}
                 <div
                   className="ve-scratch-block ve-block-psct-fallback"
-                  title={reason}
+                  title={debugMode ? reason : undefined}
                 >
                   <div className="ve-block-head">
                     <div className="ve-block-title-row">
                       <AlertTriangle size={14} color="var(--accent-amber)" />
-                      <span className="ve-block-name">PSCT Fallback</span>
-                      <span className="ve-fallback-lane-badge">
-                        {fallbackLane.toUpperCase()}
+                      <span className="ve-block-name">
+                        {debugMode ? "PSCT Fallback" : "Unrecognized Card Text"}
                       </span>
-                      <span className="badge ve-badge-fallback">
-                        Unparsed Fragment
-                      </span>
+                      {debugMode && (
+                        <span className="ve-fallback-lane-badge">
+                          {fallbackLane.toUpperCase()}
+                        </span>
+                      )}
+                      {debugMode && (
+                        <span className="badge ve-badge-fallback">
+                          Unparsed Fragment
+                        </span>
+                      )}
                     </div>
                     <div className="ve-block-actions">
                       <button
@@ -1667,12 +1823,12 @@ export function HybridCanvas({
                       className="ve-fallback-clause-input"
                       value={rawClause}
                       onChange={(e) => updateStepParam("text", e.target.value)}
-                      title={reason}
-                      placeholder="Preserved raw PSCT fragment..."
+                      title={debugMode ? reason : undefined}
+                      placeholder="Preserved card text fragment..."
                     />
                   </div>
 
-                  {reason && (
+                  {debugMode && reason && (
                     <div className="ve-fallback-reason-line" title={reason}>
                       {reason}
                     </div>
@@ -1699,7 +1855,11 @@ export function HybridCanvas({
                             type="button"
                             className="ve-replace-chip"
                             onClick={() => handleReplaceWithBlock(sugId)}
-                            title={`Replace in-place with ${sugId}`}
+                            title={
+                              debugMode
+                                ? `Replace in-place with ${sugId}`
+                                : `Replace with ${sugLabel}`
+                            }
                           >
                             <Wand2 size={11} />
                             <span>Replace with {sugLabel}</span>
@@ -1736,7 +1896,9 @@ export function HybridCanvas({
                     <div className="ve-block-title-row">
                       <Code2 size={13} color="var(--accent-amber)" />
                       <span className="ve-block-name">{displayName}</span>
-                      <span className="badge badge-amber">Lua Escape Hatch</span>
+                      <span className="badge badge-amber">
+                        {debugMode ? "Lua Escape Hatch" : "Custom Script"}
+                      </span>
                     </div>
                     <div className="ve-block-actions">
                       <button
@@ -1913,7 +2075,7 @@ export function HybridCanvas({
                               kind === opt.value ? "is-active" : ""
                             }`}
                             onClick={() => updateStepParam("kind", opt.value)}
-                            title={opt.label}
+                            title={debugMode ? opt.label : opt.plainLabel}
                           >
                             {opt.badge}
                           </button>
@@ -1978,7 +2140,9 @@ export function HybridCanvas({
                     <div className="ve-block-title-row">
                       <GitBranch size={14} color="var(--accent-cyan)" />
                       <span className="ve-block-name">If / Then / Else</span>
-                      <span className="badge badge-cyan">Branch Node</span>
+                      <span className="badge badge-cyan">
+                        {debugMode ? "Branch Node" : "Conditional"}
+                      </span>
                     </div>
                     <div className="ve-block-actions">
                       {wiringFrom && wiringFrom.effectIndex === effectIndex && (
@@ -2031,12 +2195,16 @@ export function HybridCanvas({
 
                   {/* Condition Socket */}
                   <div className="ve-cond-socket-bar">
-                    <span className="ve-socket-label">CONDITION SOCKET</span>
+                    <span className="ve-socket-label">
+                      {debugMode ? "CONDITION SOCKET" : "IF CONDITION"}
+                    </span>
                     {condEdge ? (
                       <span className="ve-param-wired">
                         <Link2 size={11} />
                         <span>
-                          Wired from {condEdge.from_node}.{condEdge.from_port}
+                          {debugMode
+                            ? `Wired from ${condEdge.from_node}.${condEdge.from_port}`
+                            : "Linked from Value Node"}
                         </span>
                       </span>
                     ) : (
@@ -2224,7 +2392,9 @@ export function HybridCanvas({
                     <div className="ve-block-title-row">
                       <Split size={14} color="var(--accent-amber)" />
                       <span className="ve-block-name">
-                        Player Choice (Duel.SelectOption)
+                        {debugMode
+                          ? "Player Choice (Duel.SelectOption)"
+                          : "Player Choice"}
                       </span>
                       <span className="badge badge-amber">
                         {options.length} Options
@@ -2291,7 +2461,7 @@ export function HybridCanvas({
                         <div className="ve-branch-col-hdr">
                           <div className="ve-opt-meta">
                             <span className="ve-branch-tag ve-tag-opt">
-                              OP {optIdx}
+                              {debugMode ? `OP ${optIdx}` : `Option ${optIdx + 1}`}
                             </span>
                             <input
                               type="text"
@@ -2307,37 +2477,39 @@ export function HybridCanvas({
                                 updateStep({ options: nextOpts });
                               }}
                             />
-                            <span
-                              className="ve-strid-pill"
-                              title="aux.Stringid(id, prompt_idx)"
-                            >
-                              str#
-                              <input
-                                type="number"
-                                min={0}
-                                max={15}
-                                className="ve-strid-num"
-                                value={opt.prompt_idx ?? optIdx + 1}
-                                onClick={(e) => e.stopPropagation()}
-                                onChange={(e) => {
-                                  const nextOpts = options.map((o, j) =>
-                                    j === optIdx
-                                      ? {
-                                          ...o,
-                                          prompt_idx: Math.max(
-                                            0,
-                                            Math.min(
-                                              15,
-                                              Number(e.target.value) || 0
-                                            )
-                                          ),
-                                        }
-                                      : o
-                                  );
-                                  updateStep({ options: nextOpts });
-                                }}
-                              />
-                            </span>
+                            {debugMode && (
+                              <span
+                                className="ve-strid-pill"
+                                title="aux.Stringid(id, prompt_idx)"
+                              >
+                                str#
+                                <input
+                                  type="number"
+                                  min={0}
+                                  max={15}
+                                  className="ve-strid-num"
+                                  value={opt.prompt_idx ?? optIdx + 1}
+                                  onClick={(e) => e.stopPropagation()}
+                                  onChange={(e) => {
+                                    const nextOpts = options.map((o, j) =>
+                                      j === optIdx
+                                        ? {
+                                            ...o,
+                                            prompt_idx: Math.max(
+                                              0,
+                                              Math.min(
+                                                15,
+                                                Number(e.target.value) || 0
+                                              )
+                                            ),
+                                          }
+                                        : o
+                                    );
+                                    updateStep({ options: nextOpts });
+                                  }}
+                                />
+                              </span>
+                            )}
                           </div>
                           <div className="ve-block-actions">
                             <button
@@ -2632,7 +2804,7 @@ export function HybridCanvas({
                   <div className="ve-block-title-row">
                     <span className={`ve-scratch-dot ve-dot-${lane}`} />
                     <span className="ve-block-name">{displayName}</span>
-                    {isPackBlock && blk?.source_pack && (
+                    {debugMode && isPackBlock && blk?.source_pack && (
                       <span
                         className="badge badge-cyan"
                         title="Derived Pack Mechanic"
@@ -2641,7 +2813,8 @@ export function HybridCanvas({
                         <span>{blk.source_pack}</span>
                       </span>
                     )}
-                    {typeof blk?.helper_module === "string" &&
+                    {debugMode &&
+                      typeof blk?.helper_module === "string" &&
                       blk.helper_module && (
                         <span
                           className="badge"
@@ -2650,7 +2823,7 @@ export function HybridCanvas({
                           {blk.helper_module}
                         </span>
                       )}
-                    {step.node_id && (
+                    {debugMode && step.node_id && (
                       <span className="ve-node-id-tag mono">
                         #{step.node_id}
                       </span>
@@ -2662,7 +2835,11 @@ export function HybridCanvas({
                       <button
                         type="button"
                         className="ve-add-filter-btn"
-                        title="Attach a Blender-style composable card filter pipeline"
+                        title={
+                          debugMode
+                            ? "Attach a Blender-style composable card filter pipeline"
+                            : "Attach a card filter"
+                        }
                         onClick={(e) => {
                           e.stopPropagation();
                           updateStepParam("filter_pipeline", {
@@ -2734,7 +2911,11 @@ export function HybridCanvas({
                               spec,
                               step.params?.[spec.name] ?? spec.default,
                               (v) => updateStepParam(spec.name, v),
-                              edge ? `${edge.from_node}.${edge.from_port}` : undefined
+                              edge
+                                ? debugMode
+                                  ? `${edge.from_node}.${edge.from_port}`
+                                  : "Linked Value"
+                                : undefined
                             )}
                             {edge ? (
                               <button
@@ -2762,7 +2943,11 @@ export function HybridCanvas({
                                 <button
                                   type="button"
                                   className="ve-wire-target-btn"
-                                  title={`Wire ${wiringFrom.nodeId} → ${spec.name}`}
+                                  title={
+                                    debugMode
+                                      ? `Wire ${wiringFrom.nodeId} → ${spec.name}`
+                                      : `Connect value to ${spec.name}`
+                                  }
                                   onClick={() => attachWireToStepPort(spec.name)}
                                 >
                                   <Link2 size={10} />
@@ -2881,16 +3066,19 @@ export function HybridCanvas({
           >
             <Sliders size={13} color="var(--accent-cyan)" />
             <span>
-              Blender Value &amp; Filter Nodes ({vnodes.length} nodes,{" "}
-              {edges.length} wires)
+              {debugMode
+                ? `Blender Value & Filter Nodes (${vnodes.length} nodes, ${edges.length} wires)`
+                : `Value & Filter Nodes (${vnodes.length})`}
             </span>
           </button>
 
           <div className="ve-dataflow-actions">
             {wiringFrom && wiringFrom.effectIndex === effectIndex && (
               <span className="badge badge-amber">
-                Wiring {wiringFrom.nodeId}.{wiringFrom.port} → click an input
-                socket (or{" "}
+                {debugMode
+                  ? `Wiring ${wiringFrom.nodeId}.${wiringFrom.port} → click an input socket`
+                  : "Click an input socket to connect"}{" "}
+                (or{" "}
                 <button
                   type="button"
                   className="ve-inline-cancel"
@@ -3019,9 +3207,11 @@ export function HybridCanvas({
                     <div className="ve-blender-node-hdr">
                       <span className="ve-blender-node-title">{spec.label}</span>
                       <div className="ve-block-actions">
-                        <span className="mono ve-node-id-tag">
-                          {vn.node_id}
-                        </span>
+                        {debugMode && (
+                          <span className="mono ve-node-id-tag">
+                            {vn.node_id}
+                          </span>
+                        )}
                         <button
                           type="button"
                           className="ve-icon-btn ve-icon-danger"
@@ -3036,14 +3226,18 @@ export function HybridCanvas({
                       {/* Output Socket */}
                       <div className="ve-socket-out-row">
                         <span className="ve-socket-port-name">
-                          out: {spec.output}
+                          {debugMode ? `out: ${spec.output}` : "Output"}
                         </span>
                         <button
                           type="button"
                           className={`ve-socket-dot ve-socket-out ${
                             wiringFrom?.nodeId === vn.node_id ? "is-active" : ""
                           }`}
-                          title={`Start wire from ${vn.node_id}.${spec.output}`}
+                          title={
+                            debugMode
+                              ? `Start wire from ${vn.node_id}.${spec.output}`
+                              : "Connect output to another block"
+                          }
                           onClick={() =>
                             setWiringFrom(
                               wiringFrom?.nodeId === vn.node_id
@@ -3101,9 +3295,13 @@ export function HybridCanvas({
                                   }`}
                                   title={
                                     incoming
-                                      ? `Connected: ${incoming.from_node}.${incoming.from_port} (click to disconnect)`
+                                      ? debugMode
+                                        ? `Connected: ${incoming.from_node}.${incoming.from_port} (click to disconnect)`
+                                        : "Connected (click to disconnect)"
                                       : wiringFrom
-                                      ? `Plug ${wiringFrom.nodeId} here`
+                                      ? debugMode
+                                        ? `Plug ${wiringFrom.nodeId} here`
+                                        : "Connect here"
                                       : `Input socket: ${iname}`
                                   }
                                   onClick={() => {
@@ -3130,7 +3328,9 @@ export function HybridCanvas({
                                 </span>
                                 {incoming ? (
                                   <span className="ve-param-wired">
-                                    {incoming.from_node}.{incoming.from_port}
+                                    {debugMode
+                                      ? `${incoming.from_node}.${incoming.from_port}`
+                                      : "Connected"}
                                   </span>
                                 ) : (
                                   renderParamInput(
@@ -3200,21 +3400,22 @@ export function HybridCanvas({
               })
             )}
 
-            {/* Summary of edges to Scratch steps */}
-            {edges.some(
-              (ed) => !vnodes.some((v) => v.node_id === ed.to_node)
-            ) && (
-              <div className="ve-step-wires-bar">
-                <span className="ve-socket-label">STEP PARAMETER WIRES:</span>
-                {edges
-                  .filter((ed) => !vnodes.some((v) => v.node_id === ed.to_node))
-                  .map((ed, i) => (
-                    <span key={i} className="badge badge-cyan">
-                      {ed.from_node}.{ed.from_port} → #{ed.to_node}.{ed.to_port}
-                    </span>
-                  ))}
-              </div>
-            )}
+            {/* Summary of edges to Scratch steps (Debug Mode only) */}
+            {debugMode &&
+              edges.some(
+                (ed) => !vnodes.some((v) => v.node_id === ed.to_node)
+              ) && (
+                <div className="ve-step-wires-bar">
+                  <span className="ve-socket-label">STEP PARAMETER WIRES:</span>
+                  {edges
+                    .filter((ed) => !vnodes.some((v) => v.node_id === ed.to_node))
+                    .map((ed, i) => (
+                      <span key={i} className="badge badge-cyan">
+                        {ed.from_node}.{ed.from_port} → #{ed.to_node}.{ed.to_port}
+                      </span>
+                    ))}
+                </div>
+              )}
           </div>
         )}
       </div>
@@ -3227,17 +3428,20 @@ export function HybridCanvas({
         <div className="ve-canvas-title-group">
           <Zap size={15} color="var(--accent-amber)" />
           <span className="ve-canvas-title">
-            Hybrid Effect Pipeline Canvas
+            {debugMode
+              ? "Hybrid Effect Pipeline Canvas"
+              : "Visual Effect Canvas"}
           </span>
           <span className="badge">
             {program.effects.length} effect
             {program.effects.length === 1 ? "" : "s"}
           </span>
-          {program.helpers.map((h) => (
-            <span key={h} className="badge badge-cyan">
-              Helper: {h}
-            </span>
-          ))}
+          {debugMode &&
+            program.helpers.map((h) => (
+              <span key={h} className="badge badge-cyan">
+                Helper: {h}
+              </span>
+            ))}
         </div>
         <button
           type="button"
@@ -3254,9 +3458,19 @@ export function HybridCanvas({
           <Zap size={28} color="var(--accent-amber)" />
           <h3>No Effect Pipelines Yet</h3>
           <p>
-            Click <strong>+ Add Effect Pipeline</strong>, parse PSCT text, or
-            choose any Trigger or ROES Custom Mechanic block from the left Block
-            Palette to begin.
+            {debugMode ? (
+              <>
+                Click <strong>+ Add Effect Pipeline</strong>, parse PSCT text,
+                or choose any Trigger or ROES Custom Mechanic block from the left
+                Block Palette to begin.
+              </>
+            ) : (
+              <>
+                Click <strong>+ Add Effect Pipeline</strong>, enter card effect
+                text, or choose a Trigger or Custom Mechanic block from the left
+                Block Palette to begin.
+              </>
+            )}
           </p>
         </div>
       ) : (
@@ -3278,9 +3492,15 @@ export function HybridCanvas({
                 {/* Effect Header */}
                 <div className="ve-effect-header">
                   <div className="ve-effect-id-row">
-                    <span className="ve-effect-badge mono">
-                      {eff.effect_id}
-                    </span>
+                    {debugMode ? (
+                      <span className="ve-effect-badge mono">
+                        {eff.effect_id}
+                      </span>
+                    ) : (
+                      <span className="ve-effect-badge">
+                        Effect {effectIndex + 1}
+                      </span>
+                    )}
                     <select
                       className="ve-pill-select"
                       value={eff.category}
@@ -3293,7 +3513,9 @@ export function HybridCanvas({
                     >
                       {EFFECT_CATEGORY_LABELS.map((c) => (
                         <option key={c.value} value={c.value}>
-                          {c.label}
+                          {!debugMode && c.value === "quick"
+                            ? "Quick Effect"
+                            : c.label}
                         </option>
                       ))}
                     </select>
@@ -3303,7 +3525,11 @@ export function HybridCanvas({
                         <select
                           className="ve-pill-select"
                           value={eff.range || ""}
-                          title="Activation Range (SetRange)"
+                          title={
+                            debugMode
+                              ? "Activation Range (SetRange)"
+                              : "Active Zone"
+                          }
                           onChange={(e) =>
                             updateEffect(effectIndex, (prev) => ({
                               ...prev,
@@ -3314,7 +3540,7 @@ export function HybridCanvas({
                           <option value="">Default Zone</option>
                           {LOCATION_PRESETS.filter((l) => l !== "0").map((l) => (
                             <option key={l} value={l}>
-                              {l}
+                              {formatLocationLabel(l, debugMode)}
                             </option>
                           ))}
                         </select>
@@ -3331,8 +3557,16 @@ export function HybridCanvas({
                           }
                         >
                           <option value="none">Unlimited</option>
-                          <option value="soft">Soft OPT (1/turn)</option>
-                          <option value="hard">Hard OPT (HOPT)</option>
+                          <option value="soft">
+                            {debugMode
+                              ? "Soft OPT (1/turn)"
+                              : "Once per turn (this copy)"}
+                          </option>
+                          <option value="hard">
+                            {debugMode
+                              ? "Hard OPT (HOPT)"
+                              : "Once per turn (by card name)"}
+                          </option>
                         </select>
 
                         {(eff.category === "quick" ||
@@ -3352,7 +3586,7 @@ export function HybridCanvas({
                           >
                             {EVENT_PRESETS.map((ev) => (
                               <option key={ev} value={ev}>
-                                {ev}
+                                {formatEventLabel(ev, debugMode)}
                               </option>
                             ))}
                           </select>
@@ -3362,7 +3596,7 @@ export function HybridCanvas({
                   </div>
 
                   <div className="ve-block-actions">
-                    {!isCustom && (
+                    {debugMode && !isCustom && (
                       <label
                         className="ve-desc-pill"
                         title="aux.Stringid(id, idx)"
@@ -3434,14 +3668,23 @@ export function HybridCanvas({
                           "operations",
                         ] as VisualLaneKind[])
                     ).map((lane) => {
-                      const laneTitles: Record<VisualLaneKind, string> = {
-                        conditions: "Conditions (If / When)",
-                        costs: "Costs (Pay / Discard / Release)",
-                        targets: "Targets (SelectTarget / Info)",
-                        operations: isCustom
-                          ? "Card Mechanics & Initial Setup"
-                          : "Operations & Branch Flow",
-                      };
+                      const laneTitles: Record<VisualLaneKind, string> = debugMode
+                        ? {
+                            conditions: "Conditions (If / When)",
+                            costs: "Costs (Pay / Discard / Release)",
+                            targets: "Targets (SelectTarget / Info)",
+                            operations: isCustom
+                              ? "Card Mechanics & Initial Setup"
+                              : "Operations & Branch Flow",
+                          }
+                        : {
+                            conditions: "Conditions",
+                            costs: "Costs",
+                            targets: "Targets",
+                            operations: isCustom
+                              ? "Card Mechanics"
+                              : "Effects & Actions",
+                          };
                       const laneList = getStepListAt(eff, lane);
                       const isLaneTarget =
                         activeTarget.effectIndex === effectIndex &&

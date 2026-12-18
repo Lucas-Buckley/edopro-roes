@@ -16,6 +16,7 @@ import {
   Zap,
 } from "lucide-react";
 import type { BlockDescriptor } from "../../api/client";
+import { useDebugMode } from "../../context/DebugModeContext";
 import {
   blockCanonicalId,
   blockDisplayName,
@@ -177,6 +178,7 @@ export function BlockPalette({
   onOpenCustomBlockModal,
   loading = false,
 }: BlockPaletteProps): JSX.Element {
+  const { debugMode } = useDebugMode();
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState<PaletteFilter>("all");
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>(
@@ -190,6 +192,14 @@ export function BlockPalette({
   const filteredBlocks = useMemo(() => {
     const q = query.trim().toLowerCase();
     return blocks.filter((b) => {
+      const sid = b.short_id || b.block_id.replace(/^builtin:/, "");
+      const semCat = String(
+        (b as { semantic_category?: unknown }).semantic_category || b.category
+      );
+      if (!debugMode && (sid === "psct_fallback" || semCat === "fallback")) {
+        return false;
+      }
+
       const isPack = Boolean(b.source_pack && b.source_pack !== "builtin");
       if (filter === "packs" && !isPack) return false;
       if (filter !== "all" && filter !== "packs") {
@@ -215,7 +225,7 @@ export function BlockPalette({
         helper.includes(q)
       );
     });
-  }, [blocks, filter, query]);
+  }, [blocks, debugMode, filter, query]);
 
   const packGroups = useMemo(() => {
     const map = new Map<string, BlockDescriptor[]>();
@@ -289,12 +299,12 @@ export function BlockPalette({
             {icon}
             <span>{name}</span>
           </span>
-          <span className="ve-palette-cat">{semCat}</span>
+          {debugMode && <span className="ve-palette-cat">{semCat}</span>}
         </div>
         {blk.description && (
           <div className="ve-palette-item-desc">{blk.description}</div>
         )}
-        {(derived || helper) && (
+        {debugMode && (derived || helper) && (
           <div className="ve-palette-item-badges">
             {derived && (
               <span className="badge badge-cyan" title="Derived Pack Block">
@@ -321,9 +331,11 @@ export function BlockPalette({
           <span className="ve-palette-title">Block Palette</span>
           <span className="badge">{filteredBlocks.length}</span>
         </div>
-        <div className="ve-palette-target-hint">
-          Insert target: <span className="mono">{targetSummary}</span>
-        </div>
+        {debugMode && (
+          <div className="ve-palette-target-hint">
+            Insert target: <span className="mono">{targetSummary}</span>
+          </div>
+        )}
 
         <div className="ve-palette-quick-actions">
           <button
@@ -349,7 +361,11 @@ export function BlockPalette({
           <input
             type="text"
             className="input ve-search-input"
-            placeholder="Search 150+ blocks, ROES, filters..."
+            placeholder={
+              debugMode
+                ? "Search 150+ blocks, ROES, filters..."
+                : "Search blocks, triggers, filters..."
+            }
             value={query}
             onChange={(e) => setQuery(e.target.value)}
           />

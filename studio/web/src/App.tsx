@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { RefreshCw } from "lucide-react";
 import {
   getStudioTransport,
@@ -6,6 +6,10 @@ import {
   studioApi,
   type StudioStatus,
 } from "./api/client";
+import {
+  BrowserWorkerTransport,
+  type WebBootStatus,
+} from "./api/workerTransport";
 import { NavSidebar, type StudioTab } from "./components/NavSidebar";
 import {
   ToastBanner,
@@ -13,6 +17,7 @@ import {
   type ToastMessage,
 } from "./components/ToastBanner";
 import { WebBootBanner } from "./components/WebBootBanner";
+import { DebugModeProvider } from "./context/DebugModeContext";
 import { CreatorPublishPage } from "./pages/CreatorPublishPage";
 import { DeckBuilderPage } from "./pages/DeckBuilderPage";
 import {
@@ -26,6 +31,7 @@ import {
   PlayRoomPage,
   type CrossPlayDuelSession,
 } from "./pages/PlayRoomPage";
+import { SettingsPage } from "./pages/SettingsPage";
 import { VisualEditorPage } from "./pages/VisualEditorPage";
 
 const VALID_TABS: ReadonlySet<StudioTab> = new Set([
@@ -36,6 +42,7 @@ const VALID_TABS: ReadonlySet<StudioTab> = new Set([
   "duel",
   "visual",
   "creator",
+  "settings",
 ]);
 
 function parseInitialDeepLink(): {
@@ -139,6 +146,12 @@ export function App() {
   const [loading, setLoading] = useState(true);
   const [bootReady, setBootReady] = useState<boolean>(() => !webMode);
   const [bootAttempt, setBootAttempt] = useState(0);
+  const [debugMode, setDebugModeState] = useState(false);
+  const [savingDebugMode, setSavingDebugMode] = useState(false);
+  const [webBootState, setWebBootState] = useState<WebBootStatus | null>(() => {
+    const t = getStudioTransport();
+    return t instanceof BrowserWorkerTransport ? t.getBootStatus() : null;
+  });
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
   const [visualTarget, setVisualTarget] = useState<{
     workspaceKey?: string;
@@ -210,6 +223,9 @@ export function App() {
     try {
       const nextStatus = await studioApi.getStatus();
       setStatus(nextStatus);
+      if (nextStatus?.settings && typeof nextStatus.settings.debug_mode === "boolean") {
+        setDebugModeState(Boolean(nextStatus.settings.debug_mode));
+      }
     } catch (err) {
       notify(
         "error",
@@ -222,6 +238,35 @@ export function App() {
   const handleBootRetry = useCallback(() => {
     setBootAttempt((n) => n + 1);
   }, []);
+
+  useEffect(() => {
+    const t = getStudioTransport();
+    if (!(t instanceof BrowserWorkerTransport)) {
+      return;
+    }
+    return t.onBootStatus(setWebBootState);
+  }, []);
+
+  const setDebugMode = useCallback(async (next: boolean) => {
+    setSavingDebugMode(true);
+    try {
+      const res = await studioApi.updateSettings({ debug_mode: next });
+      setDebugModeState(Boolean(res?.settings?.debug_mode ?? next));
+      const st = await studioApi.getStatus();
+      setStatus(st);
+    } finally {
+      setSavingDebugMode(false);
+    }
+  }, []);
+
+  const debugContextValue = useMemo(
+    () => ({
+      debugMode,
+      setDebugMode,
+      savingDebugMode,
+    }),
+    [debugMode, setDebugMode, savingDebugMode]
+  );
 
   useEffect(() => {
     let cancelled = false;
@@ -239,19 +284,21 @@ export function App() {
         if (cancelled) return;
         setServerVersion(boot.version || "");
         setStatus(st);
+        setDebugModeState(Boolean(st?.settings?.debug_mode));
         setRoomActive(Boolean(room.active));
       } catch (err) {
         if (!cancelled) {
+          const fallbackMsg = webMode
+            ? "Could not load Studio in your browser."
+            : "Could not reach Studio.";
           notify(
             "error",
             webMode
-              ? "Could not initialize Browser Studio runtime"
-              : "Could not connect to Studio backend",
-            err instanceof Error
+              ? "Unable to start Studio"
+              : "Could not connect to Studio",
+            debugMode && err instanceof Error
               ? err.message
-              : webMode
-                ? "Verify browser WebAssembly / IndexedDB access and retry."
-                : "Verify the local Studio server is running."
+              : fallbackMsg
           );
         }
       } finally {
@@ -261,20 +308,29 @@ export function App() {
     return () => {
       cancelled = true;
     };
-  }, [bootAttempt, notify, webMode]);
+  }, [bootAttempt, debugMode, notify, webMode]);
 
   return (
-    <div className="studio-shell">
-      <NavSidebar
-        activeTab={activeTab}
-        onSelectTab={setActiveTab}
-        status={status}
-        roomActive={roomActive}
-        serverVersion={serverVersion}
-      />
+    <DebugModeProvider value={debugContextValue}>
+      <div className="studio-shell">
+        <NavSidebar
+          activeTab={activeTab}
+          onSelectTab={setActiveTab}
+          status={status}
+          roomActive={roomActive}
+          serverVersion={serverVersion}
+        />
 
-      <main className="main-content">
-        {webMode ? <WebBootBanner onRetry={handleBootRetry} /> : null}
+        <main
+          className="main-content"
+          data-studio-runtime={webMode ? "web" : "desktop"}
+          data-studio-boot-ready={bootReady && !loading ? "1" : "0"}
+          data-studio-compat-loaded={status?.profile_compat_sha256 ? "1" : "0"}
+          data-studio-official-db={webBootState?.webAssets?.cdbReady ? "1" : "0"}
+          data-studio-ocgcore-wasm={webBootState?.webAssets?.wasmReady ? "1" : "0"}
+          data-studio-debug-mode={debugMode ? "1" : "0"}
+        >
+          {webMode ? <WebBootBanner onRetry={handleBootRetry} /> : null}
 
         {!webMode && loading && !status ? (
           <div className="panel" style={{ textAlign: "center", padding: 48 }}>
@@ -349,10 +405,18 @@ export function App() {
             onOpenVisualEditor={handleOpenVisualEditor}
           />
         )}
+
+        {bootReady && activeTab === "settings" && (
+          <SettingsPage
+            onRefreshStatus={refreshStatus}
+            notify={notify}
+          />
+        )}
       </main>
 
       <ToastBanner toasts={toasts} onDismiss={dismissToast} />
     </div>
+    </DebugModeProvider>
   );
 }
 
