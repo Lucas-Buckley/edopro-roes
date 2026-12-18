@@ -1552,6 +1552,61 @@ class StudioBrowserE2ETests(unittest.TestCase):
                 "ui-tester/example-pack",
             )
 
+            # Verify `?` help icon supports hold-to-reveal, left-click pin, and outside-click dismiss
+            help_info = cdp.wait_until(
+                lambda: cdp._locate_box(
+                    "document.querySelector('.field-help-icon')",
+                    "Packs field help icon",
+                ),
+                timeout=12.0,
+                desc="clickable Packs field help icon",
+            )
+            hx, hy = float(help_info["cx"]), float(help_info["cy"])
+            # Hold left button on `?` and drag away: remains open while held, closes on outside release
+            cdp.send_cmd(
+                "Input.dispatchMouseEvent",
+                {"type": "mouseMoved", "x": hx, "y": hy, "button": "none"},
+            )
+            cdp.send_cmd(
+                "Input.dispatchMouseEvent",
+                {"type": "mousePressed", "x": hx, "y": hy, "button": "left", "clickCount": 1},
+            )
+            cdp.wait_js(
+                "Boolean(document.querySelector('.field-help-popover')?.textContent?.trim())",
+                desc="Help popover reveals when held",
+            )
+            cdp.send_cmd(
+                "Input.dispatchMouseEvent",
+                {"type": "mouseMoved", "x": 10, "y": 10, "button": "left"},
+            )
+            self.assertTrue(
+                cdp.eval_js("Boolean(document.querySelector('.field-help-popover'))"),
+                "Help popover should stay open while left mouse button is still held",
+            )
+            cdp.send_cmd(
+                "Input.dispatchMouseEvent",
+                {"type": "mouseReleased", "x": 10, "y": 10, "button": "left", "clickCount": 1},
+            )
+            cdp.wait_js(
+                "!document.querySelector('.field-help-popover')",
+                desc="Held help popover closes once released after dragging away",
+            )
+            # Left-click `?` and move pointer away: stays pinned until left-clicking elsewhere
+            cdp.click_at(hx, hy)
+            cdp.send_cmd(
+                "Input.dispatchMouseEvent",
+                {"type": "mouseMoved", "x": 10, "y": 10, "button": "none"},
+            )
+            cdp.wait_js(
+                "Boolean(document.querySelector('.field-help-popover')?.textContent?.trim())",
+                desc="Help popover stays pinned after left click",
+            )
+            cdp.click_at(10, 10)
+            cdp.wait_js(
+                "!document.querySelector('.field-help-popover')",
+                desc="Pinned help popover dismisses on outside left click",
+            )
+
             # 5. Friends & Trust (Normal Mode): friend explanation, Export Friends List, hidden cid badge, sweep editability
             cdp.click_element(
                 _find_button_by_text("Friends & Trust"),
