@@ -2474,7 +2474,6 @@ export function PacksPage({
                   <FieldLabel
                     htmlFor="preview-card-search"
                     label="Filter Cards"
-                    optional
                     tooltip="Search cards in this pack by card name, passcode, or effect text."
                   />
                   <div style={{ position: "relative", marginTop: 4 }}>
