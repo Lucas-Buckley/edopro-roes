@@ -66,10 +66,11 @@ jobs:
       - name: Build Studio Python runtime bundle
         run: python3 studio/packaging/build_web_bundle.py
 
-      - name: Build Studio Web frontend
+      - name: Build Studio desktop & web frontends
         working-directory: studio/web
         run: |
           npm ci
+          npm run build
           VITE_STUDIO_MODE=web npm run build -- --outDir dist-web
 
       - name: Verify built web bundle outputs

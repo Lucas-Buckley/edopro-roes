@@ -664,7 +664,8 @@ class WebModeAndArenaBrowserE2ETests(unittest.TestCase):
             search_input_js = "document.querySelector('input[aria-label=\"Search official and custom cards\"]')"
             cdp.type_into(search_input_js, "E2E Solar Knight", desc="Search custom card")
             add_custom_btn_js = "document.querySelector('button[aria-label=\"Add E2E Solar Knight to Main Deck\"]')"
-            cdp.wait_js(f"Boolean({add_custom_btn_js})", desc="E2E Solar Knight search result")
+            cdp.wait_js(f"Boolean({add_custom_btn_js}) && !document.body.innerText.includes('Searching...')", desc="E2E Solar Knight search result settled")
+            time.sleep(0.35)
             for expected_count in (1, 2, 3):
                 cdp.click_element(add_custom_btn_js, desc=f"Add E2E Solar Knight to Main Deck (#{expected_count})")
                 cdp.wait_js(
@@ -676,7 +677,8 @@ class WebModeAndArenaBrowserE2ETests(unittest.TestCase):
             # Add 3x official Level 4 card (Alexandrite Dragon)
             cdp.type_into(search_input_js, "Alexandrite Dragon", desc="Search official card")
             add_official_btn_js = "document.querySelector('button[aria-label=\"Add Alexandrite Dragon to Main Deck\"]')"
-            cdp.wait_js(f"Boolean({add_official_btn_js})", desc="Alexandrite Dragon search result")
+            cdp.wait_js(f"Boolean({add_official_btn_js}) && !document.body.innerText.includes('Searching...')", desc="Alexandrite Dragon search result settled")
+            time.sleep(0.35)
             for expected_count in (4, 5, 6):
                 cdp.click_element(add_official_btn_js, desc=f"Add Alexandrite Dragon to Main Deck (#{expected_count})")
                 cdp.wait_js(

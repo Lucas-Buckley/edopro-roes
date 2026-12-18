@@ -495,8 +495,10 @@ class RealPyodideWebsiteE2ETests(unittest.TestCase):
         cdp.click_element(_find_button_by_text("Test & Publish"), desc="Test & Publish tab")
         cdp.wait_js(
             "document.body.innerText.includes('GitHub Publishing Account') && "
-            "!document.body.innerText.includes('CORS Edge Proxy Active')",
-            desc="Publish panel hides internal CORS Edge Proxy banner in Normal Mode",
+            "!document.body.innerText.includes('CORS Edge Proxy Active') && "
+            "Boolean(" + _find_button_by_text("Sign in with OAuth") + ")",
+            timeout=15.0,
+            desc="Publish panel shows Sign in with OAuth and hides internal CORS Edge Proxy banner in Normal Mode",
         )
         cdp.click_element(
             _find_button_by_text("Sign in with OAuth"),
@@ -504,7 +506,7 @@ class RealPyodideWebsiteE2ETests(unittest.TestCase):
         )
         cdp.wait_js(
             "document.body.innerText.includes('E2E9-WEB1')",
-            timeout=15.0,
+            timeout=25.0,
             desc="Edge CORS Proxy returned GitHub Device Flow user_code E2E9-WEB1",
         )
         self.assertTrue(
@@ -620,7 +622,8 @@ class RealPyodideWebsiteE2ETests(unittest.TestCase):
         search_input_js = "document.querySelector('input[aria-label=\"Search official and custom cards\"]')"
         cdp.type_into(search_input_js, "Web Pyodide Knight", desc="Search custom card")
         add_custom_js = "document.querySelector('button[aria-label=\"Add Web Pyodide Knight to Main Deck\"]')"
-        cdp.wait_js(f"Boolean({add_custom_js})", desc="Web Pyodide Knight search result")
+        cdp.wait_js(f"Boolean({add_custom_js}) && !document.body.innerText.includes('Searching...')", desc="Web Pyodide Knight search result settled")
+        time.sleep(0.35)
         for expected_count in (1, 2, 3):
             cdp.click_element(add_custom_js, desc=f"Add custom card #{expected_count}")
             cdp.wait_js(
@@ -631,7 +634,8 @@ class RealPyodideWebsiteE2ETests(unittest.TestCase):
 
         cdp.type_into(search_input_js, "Alexandrite Dragon", desc="Search official card in cards-web.cdb")
         add_official_js = "document.querySelector('button[aria-label=\"Add Alexandrite Dragon to Main Deck\"]')"
-        cdp.wait_js(f"Boolean({add_official_js})", desc="Alexandrite Dragon result from cards-web.cdb")
+        cdp.wait_js(f"Boolean({add_official_js}) && !document.body.innerText.includes('Searching...')", desc="Alexandrite Dragon result settled")
+        time.sleep(0.35)
         for expected_count in (4, 5, 6):
             cdp.click_element(add_official_js, desc=f"Add official card #{expected_count}")
             cdp.wait_js(

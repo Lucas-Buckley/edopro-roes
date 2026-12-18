@@ -1377,10 +1377,13 @@ class StudioBrowserE2ETests(unittest.TestCase):
             )
             cdp.wait_js(
                 "document.querySelector('.ve-verify-pill.is-pass') !== null && "
-                "(document.querySelector('.ve-verify-pill')?.innerText || '').trim() === 'Verified'",
+                "(document.querySelector('.ve-verify-pill')?.innerText || '').trim() === 'Verified' && "
+                "!document.body.innerText.includes('Verifying...') && "
+                "!document.body.innerText.includes('Compiling...')",
                 timeout=10.0,
                 desc="Plain-English Verified status pill persists in Normal Mode",
             )
+            cdp.dismiss_toasts()
 
             prev_save = sum(
                 1 for x in cdp.api_history
