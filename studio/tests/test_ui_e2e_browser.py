@@ -1541,13 +1541,9 @@ class StudioBrowserE2ETests(unittest.TestCase):
                 "ui-tester/example-pack",
                 desc="Pack source input",
             )
-            cdp.click_element(
-                _find_button_by_text("Private Art Vault"),
-                desc="Private Art Vault toggle in Normal Mode",
-            )
             cdp.wait_js(
                 "Boolean(document.querySelector('#sub-vault')) && !document.querySelector('#sub-creator-id')",
-                desc="Vault invite shown while Creator ID Override stays hidden in Normal Mode",
+                desc="Vault invite always visible while Creator ID Override stays hidden in Normal Mode",
             )
             swept_packs = cdp.assert_all_visible_inputs_editable("Packs page Normal Mode")
             self.assertGreaterEqual(swept_packs, 2)

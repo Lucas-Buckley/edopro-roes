@@ -1371,22 +1371,16 @@ export function PacksPage({
             <Plus size={16} color="var(--accent-amber)" />
             <span>Subscribe to Custom Pack</span>
           </h2>
-          <button
-            type="button"
-            className="btn btn-ghost btn-sm"
-            onClick={() => setShowAdvanced((v) => !v)}
-          >
-            <SlidersHorizontal size={13} />
-            <span>
-              {showAdvanced
-                ? debugMode
-                  ? "Hide Options"
-                  : "Hide Vault Invite"
-                : debugMode
-                  ? "Advanced Options"
-                  : "Private Art Vault"}
-            </span>
-          </button>
+          {debugMode ? (
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm"
+              onClick={() => setShowAdvanced((v) => !v)}
+            >
+              <SlidersHorizontal size={13} />
+              <span>{showAdvanced ? "Hide Options" : "Advanced Options"}</span>
+            </button>
+          ) : null}
         </div>
 
         <form onSubmit={(e) => handleSubscribe(e)}>
@@ -1440,85 +1434,87 @@ export function PacksPage({
             </button>
           </div>
 
-          {showAdvanced ? (
+          <div
+            className="field-group"
+            style={{
+              marginTop: 12,
+              paddingTop: 12,
+              borderTop: "1px solid var(--border-subtle)",
+            }}
+          >
+            <FieldLabel
+              htmlFor="sub-vault"
+              label="Private Art Vault Invite"
+              optional
+              tooltip="Paste an EDOPRO-VAULT-... invite code if the creator shares private card artwork separately."
+            />
+            <input
+              id="sub-vault"
+              type="text"
+              className="input mono"
+              value={vaultInviteInput}
+              onChange={(e) => setVaultInviteInput(e.target.value)}
+              placeholder="EDOPRO-VAULT-..."
+            />
+          </div>
+
+          {debugMode && showAdvanced ? (
             <div
-              className={debugMode ? "grid-2" : undefined}
+              className="grid-2"
               style={{
                 marginTop: 12,
                 paddingTop: 12,
                 borderTop: "1px solid var(--border-subtle)",
               }}
             >
-              {debugMode ? (
-                <>
-                  <div className="field-group">
-                    <FieldLabel
-                      htmlFor="sub-creator-id"
-                      label="Creator ID Override"
-                      optional
-                      tooltip="Optional override for the creator slug instead of using the pack's declared creator_id."
-                    />
-                    <input
-                      id="sub-creator-id"
-                      type="text"
-                      className="input"
-                      value={creatorIdOverride}
-                      onChange={(e) => setCreatorIdOverride(e.target.value)}
-                      placeholder="e.g. lucas-buckley"
-                    />
-                  </div>
-                  <div className="field-group">
-                    <FieldLabel
-                      htmlFor="sub-pack-id"
-                      label="Pack ID Override"
-                      optional
-                      tooltip="Optional override for the pack slug stored in your profile."
-                    />
-                    <input
-                      id="sub-pack-id"
-                      type="text"
-                      className="input"
-                      value={packIdOverride}
-                      onChange={(e) => setPackIdOverride(e.target.value)}
-                      placeholder="e.g. roes"
-                    />
-                  </div>
-                </>
-              ) : null}
               <div className="field-group">
                 <FieldLabel
-                  htmlFor="sub-vault"
-                  label="Private Art Vault Invite"
+                  htmlFor="sub-creator-id"
+                  label="Creator ID Override"
                   optional
-                  tooltip="Paste an EDOPRO-VAULT-... invite code if the creator shares private card artwork separately."
+                  tooltip="Optional override for the creator slug instead of using the pack's declared creator_id."
                 />
                 <input
-                  id="sub-vault"
+                  id="sub-creator-id"
                   type="text"
-                  className="input mono"
-                  value={vaultInviteInput}
-                  onChange={(e) => setVaultInviteInput(e.target.value)}
-                  placeholder="EDOPRO-VAULT-..."
+                  className="input"
+                  value={creatorIdOverride}
+                  onChange={(e) => setCreatorIdOverride(e.target.value)}
+                  placeholder="e.g. lucas-buckley"
                 />
               </div>
-              {debugMode ? (
-                <div className="field-group">
-                  <FieldLabel
-                    htmlFor="sub-pic-url"
-                    label="Custom Artwork Base URL"
-                    optional
-                    tooltip="Optional base URL override for downloading card artwork images."
-                  />
-                  <input
-                    id="sub-pic-url"
-                    type="text"
-                    className="input"
-                    value={picUrlInput}
-                    onChange={(e) => setPicUrlInput(e.target.value)}
-                    placeholder="https://raw.githubusercontent.com/..."
-                  />
-                </div>
-              ) : null}
+              <div className="field-group">
+                <FieldLabel
+                  htmlFor="sub-pack-id"
+                  label="Pack ID Override"
+                  optional
+                  tooltip="Optional override for the pack slug stored in your profile."
+                />
+                <input
+                  id="sub-pack-id"
+                  type="text"
+                  className="input"
+                  value={packIdOverride}
+                  onChange={(e) => setPackIdOverride(e.target.value)}
+                  placeholder="e.g. roes"
+                />
+              </div>
+              <div className="field-group" style={{ gridColumn: "1 / -1" }}>
+                <FieldLabel
+                  htmlFor="sub-pic-url"
+                  label="Custom Artwork Base URL"
+                  optional
+                  tooltip="Optional base URL override for downloading card artwork images."
+                />
+                <input
+                  id="sub-pic-url"
+                  type="text"
+                  className="input"
+                  value={picUrlInput}
+                  onChange={(e) => setPicUrlInput(e.target.value)}
+                  placeholder="https://raw.githubusercontent.com/..."
+                />
+              </div>
             </div>
           ) : null}
         </form>
